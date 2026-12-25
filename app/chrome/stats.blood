@@ -1,0 +1,151 @@
+/// The panel with the numbers of the drawing and of what is selected. Port of `components/Stats`. The website's own rows,
+/// its version and its storage, are left out.
+namespace chrome
+
+pub struct StatsState {
+    /// Its box, to ask where it is.
+    priv panel: u64 = 0
+    /// The field with the keyboard, which the editor remembers the selection for.
+    priv typing_in: Option<editor.StatsProperty> = .None
+}
+
+priv const STATS_WIDTH: f64 = 204.0
+
+fn describe_stats(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    if !e.state.stats.open || e.state.zen_mode_enabled || !p.shows_toolbar(e) {
+        p.stats = StatsState {}
+        return
+    }
+    let r = p.regions
+    let panel = e.stats_panel()
+    let look = widget.Style { base: widget.Look { fill: ui.theme.island_bg, ink: ui.theme.icon_fill }, radii: raster.Radii.all(8.0), shadow: .Island }
+    let place = widget.Pin { l: r.area.x2 - STATS_WIDTH, t: r.side_top }
+    let b = widget.Box { key: "stats", role: .Region, name: p.t("stats.title"), w: .Px(STATS_WIDTH), pin: .Some(place), max_h: r.stats_bottom - r.side_top, style: .Some(look), is_solid: true }
+    let typing_in: Option<editor.StatsProperty> = .None
+    p.stats.panel = ui.id("stats")
+    ui.column(b) { ui =>
+        ui.scroll(widget.Box { key: "inside", w: .Fill, shrink: true, pad: widget.Pad.all(12.0) }, false) { ui =>
+            ui.row(w: .Fill, justify: .Between) { ui =>
+                ui.text(p.t("stats.title"), size: 18.0, weight: .Bold, role: .Heading)
+                if close_button(mut p, mut ui) { let _ = p.run_named(mut e, .Stats) }
+            }
+            ui.block(h: .Px(12.0))
+            section(mut p, mut e, mut ui, .General, "stats.generalStats") { p, e, ui =>
+                row_title(mut ui, p.t("stats.scene"), 4.0)
+                pair(mut ui, p.t("stats.shapes"), "${panel.shapes}")
+                pair(mut ui, p.t("stats.width"), model.js_number_str(panel.width))
+                pair(mut ui, p.t("stats.height"), model.js_number_str(panel.height))
+                if panel.grid_step is .Some(step) {
+                    row_title(mut ui, p.t("app.canvas"), 4.0)
+                    stats_field(mut p, mut e, mut ui, step, mut typing_in)
+                }
+            }
+            if panel.selection is .Some(s) {
+                ui.block(h: .Px(12.0))
+                section(mut p, mut e, mut ui, .Element, "stats.elementProperties") { p, e, ui => selection_rows(mut p, mut e, mut ui, s, mut typing_in) }
+            }
+        }
+    }
+    // After the field that was left had its say.
+    if typing_in is .Some(property) { if p.stats.typing_in != typing_in { p.tell_stats(mut e, .Focus(property)) } }
+    p.stats.typing_in = typing_in
+    p.regions.covered.x2 = geo.js.max(p.regions.covered.x2, ui.screen().w - r.area.x2 + STATS_WIDTH)
+}
+
+priv fn close_button(mut p: Parts, mut ui: widget.Ui) -> bool {
+    let base = widget.Look { ink: ui.theme.icon_fill }
+    let look = widget.Style { base, focus: .Some(ui.theme.focus_ring(base)), radii: raster.Radii.all(2.0) }
+    ui.control(widget.Box { name: p.t("buttons.close"), w: .Px(16.0), h: .Px(16.0), style: .Some(look), cursor: .Pointer }, widget.Control {}) { ui => ui.icon(widget.Icon.Close, size: 16.0) }
+}
+
+priv fn section(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, part: editor.StatsSection, title: str, body: (mut Parts, mut editor.Editor, mut widget.Ui) -> ()) {
+    let bit = if part is .General { model.STATS_PANEL_GENERAL } else { model.STATS_PANEL_ELEMENT_PROPERTIES }
+    let was_open = e.state.stats.panels & bit != 0
+    let is_open = ui.collapsible(p.t(title), was_open) { ui => ui.column(w: .Fill, gap: 5.0) { ui => body(mut p, mut e, mut ui) } }
+    if is_open != was_open { p.tell_stats(mut e, .Toggle(part)) }
+}
+
+fn Parts.tell_stats(mut p: Parts, mut e: editor.Editor, move input: editor.StatsInput) { p.requests.append_move(e.handle(.Stats(move input), p.now)) }
+
+priv fn row_title(mut ui: widget.Ui, words: str, margin: f64) {
+    ui.row(w: .Fill, justify: .Center, pad: widget.Pad.xy(0.0, margin)) { ui => ui.text(words, size: 12.0, weight: .Bold) }
+}
+
+priv fn pair(mut ui: widget.Ui, name: str, value: str) {
+    ui.row(w: .Fill, gap: 4.0) { ui =>
+        ui.text(name, size: 12.0, grow: 1.0, w: .Px(0.0))
+        ui.text(value, size: 12.0, grow: 1.0, w: .Px(0.0), align: .End)
+    }
+}
+
+priv fn selection_rows(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, s: editor.StatsSelection, mut typing_in: Option<editor.StatsProperty>) {
+    if s.uncropped is .Some(whole) {
+        row_title(mut ui, p.t("labels.unCroppedDimension"), 4.0)
+        pair(mut ui, p.t("stats.width"), model.js_number_str(whole.width))
+        pair(mut ui, p.t("stats.height"), model.js_number_str(whole.height))
+    }
+    match s.heading {
+        .None => {}
+        .Cropping => row_title(mut ui, p.t("labels.imageCropping"), 5.0)
+        .Element(ty) => row_title(mut ui, p.t("element.${ty.name()}"), 5.0)
+        .Group => row_title(mut ui, p.t("element.group"), 4.0)
+    }
+    if s.count > 1 { ui.row(w: .Fill, pad: widget.Pad.xy(0.0, 5.0)) { ui => pair(mut ui, p.t("stats.shapes"), "${s.count}") } }
+    let arcs: Vec<editor.StatsField> = [f for f in s.fields if f.property is .ArcSweep | .ArcStart]
+    for f in s.fields {
+        if f.property is .ArcStart { continue }
+        if f.property is .ArcSweep {
+            ui.row(w: .Fill, gap: 4.0) { ui =>
+                for arc in arcs { ui.stack(w: .Px(88.0)) { ui => stats_field(mut p, mut e, mut ui, arc, mut typing_in) } }
+            }
+            continue
+        }
+        stats_field(mut p, mut e, mut ui, f, mut typing_in)
+    }
+}
+
+/// The name of a field, and what is on the label that can be dragged.
+priv fn label_of(property: editor.StatsProperty) -> (str, Option<widget.Icon>) {
+    match property {
+        .X => ("X", .None)
+        .Y => ("Y", .None)
+        .Width => ("W", .None)
+        .Height => ("H", .None)
+        .Angle => ("A", .Some(widget.Icon.Angle))
+        .ArcSweep => ("Sweep", .Some(widget.Icon.ArcSweep))
+        .ArcStart => ("Start", .Some(widget.Icon.ArcStart))
+        .FontSize => ("F", .Some(widget.Icon.FontSize))
+        .GridStep => ("Grid step", .None)
+    }
+}
+
+/// `StatsDragInput`: a number to type, or to drag by its label.
+priv fn stats_field(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, f: editor.StatsField, mut typing_in: Option<editor.StatsProperty>) {
+    let (name, icon) = label_of(f.property)
+    let is_arc = f.property is .ArcSweep | .ArcStart
+    let in_percent = e.ellipse_arc.unit is .Percent
+    let full_turn: f64 = if in_percent { 100.0 } else { 360.0 }
+    let tooltip = match f.property {
+        .Angle => p.t("stats.angle")
+        .FontSize => p.t("labels.fontSize")
+        .ArcSweep | .ArcStart => t_with(p.lang, if in_percent { "stats.arcShowInDegrees" } else { "stats.arcShowInPercent" }, [("property", p.t(if f.property is .ArcSweep { "stats.arcSweep" } else { "stats.arcStart" }))])
+        _ => ""
+    }
+    let sensitivity = if f.property is .GridStep { 8.0 } else { 1.0 }
+    let reply = ui.number_input(name, f.value, widget.NumberStyle {
+        label: name.clone()
+        icon
+        tooltip
+        unit: if !is_arc { "" } else if in_percent { "%" } else { "°" }
+        empty: if f.property is .ArcSweep { full_turn } else { 0.0 }
+        sensitivity
+    })
+    if ui.is_focused_inside(ui.last()) { typing_in = .Some(f.property) }
+    if reply.typed is .Some(value) { p.tell_stats(mut e, .Commit { property: f.property, text: model.js_number_str(value), by_enter: false }) }
+    if reply.started {
+        p.tell_stats(mut e, .DragStart(f.property))
+        p.tell_stats(mut e, .Drag { x: 0.0, shift: false })
+    }
+    if reply.dragged is .Some((total, _)) { p.tell_stats(mut e, .Drag { x: total * sensitivity, shift: reply.is_stepped }) }
+    if reply.ended { p.tell_stats(mut e, .DragEnd) }
+}

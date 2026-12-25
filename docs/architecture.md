@@ -98,13 +98,13 @@ The proof is the real `App`, driven in upstream's own vitest setup, against `Edi
 }
 ```
 
-`elements` and `state` start the case. `wait` is how many milliseconds pass before the step, 0 if left out, and timers that fall due run first. `after` has one entry for each step, and each holds only what is different from the entry before it: changed properties by element id, `null` for one that was removed, the order of the elements, the watched state, and the lengths of the two stacks.
+`elements` and `state` start the case. `wait` is how many milliseconds pass before the step, 0 if left out, and timers that fall due run first. `after` has one entry for each step, and each holds only what is different from the entry before it: changed properties by element id, `null` for one that was removed, the order of the elements, the watched state, and the lengths of the two stacks. It also has the `seeds` of new elements, since how rough a line looks decides where it is hit. An id in the state that never was in the scene, like that of a preview, is `unseen`.
 
 | `do` | Fields |
 |---|---|
 | `down`, `move`, `up`, `cancel` | `x`, `y`, `button` (0 to 5), `device` (`mouse`, `pen`, `touch`), `id`, `mods`, `pressure`, `clicks` (2 for the second press of a double click), `buttons` where the presses before do not tell what is held |
 | `wheel` | `x`, `y`, `dx`, `dy`, `mods`, `buttons` |
-| `key` | `key`, `code`, `mods`, `up` for the release |
+| `key` | `key`, `code`, `mods`, `up` for the release, `repeat` for a key that is held |
 | `tool` | `tool`, `locked` |
 | `action` | `name` |
 | `type`, `write` | `text`: typed over the selection of the edited text, or over all of it |
@@ -128,7 +128,7 @@ To record, set `EXCALIDRAW_APP` to a copy of upstream with its dependencies inst
 - **Upstream's own tests.** `run.ts --upstream move element/resize` runs those test files and writes down the events they fire, as `upstream-<name>.json`. A case ends where its test leaves the canvas.
 - **Playing.** Add `test "<suite>" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("<suite>")? } }` to the file of your part, as `replay_core_tests.blood` does.
 - **What jsdom lacks.** It has no layout, so `Recorder.isOverTyping` finds out whether a press goes to the text area or the canvas, and the text area does not place its caret by a press, move it by keys or scroll. `text_editing_tests.blood` covers that part.
-- **A new kind of step** is a method that calls `Recorder.step` and an arm in `play` of `replay_tests.blood`. Everything a browser fires as an event of its own is a function of its own there: React handles one before the next. More state to watch is a line in `Recorder.state` and one in `state_json`; state to set, one in `patch_state`.
+- **A new kind of step** is a method that calls `Recorder.step` and an arm in `play` of `replay_tests.blood`. Everything a browser fires as an event of its own is a function of its own there: React handles one before the next. More state to watch is a line in `Recorder.state` and one in `state_json`; state to set, one in `patch_state`, which also takes `imageSizes` (the natural size of each image that has loaded) and `arcUnit`.
 
 ## Widget
 

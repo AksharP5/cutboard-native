@@ -80,6 +80,33 @@ fn Chrome.describe(mut c: Chrome, mut e: editor.Editor) {
     c.parts.has_drawn = true
     if e.state.zen_mode_enabled { c.parts.was_zen = true }
     e.ui.insets = c.parts.regions.insets(c.ui.is_rtl)
+    e.ui.panels = c.side_panels(e)
+    e.ui.keeps_sidebar = c.parts.docked > 0.0
+}
+
+/// `getSideUIRect` of what a text is kept clear of. The styles panel reserves its side while nothing is selected.
+priv fn Chrome.side_panels(c: Chrome, e: editor.Editor) -> editor.SidePanels {
+    let w = c.screen.w - e.state.offset_left
+    let is_rtl = c.ui.is_rtl
+    let docked = if c.parts.device.is_phone() { 0.0 } else { c.parts.docked }
+    let styles: Option<geo.Bounds> = if c.parts.device.styles_panel is .Full && !e.state.zen_mode_enabled {
+        let shown = c.panel(e, c.parts.styles_id)
+        let top: f64 = if shown is .Some(b) { b.y1 } else { 0.0 }
+        let bottom: f64 = if shown is .Some(b) { b.y2 } else { 0.0 }
+        let reach = c.parts.styles_reach
+        .Some(if is_rtl { geo.Bounds { x1: w - reach, y1: top, x2: w, y2: bottom } } else { geo.Bounds { x1: 0.0, y1: top, x2: reach, y2: bottom } })
+    } else { .None }
+    let sidebar: Option<geo.Bounds> = if docked > 0.0 {
+        .Some(if is_rtl { geo.Bounds { x1: 0.0, y1: 0.0, x2: docked, y2: c.screen.h } } else { geo.Bounds { x1: w - docked, y1: 0.0, x2: w, y2: c.screen.h } })
+    } else { .None }
+    editor.SidePanels { sidebar, stats: c.panel(e, c.parts.stats.panel), styles }
+}
+
+/// Where a panel is on the canvas, while it is shown.
+priv fn Chrome.panel(c: Chrome, e: editor.Editor, id: u64) -> Option<geo.Bounds> {
+    let b = c.ui.rect(id)?
+    let (dx, dy) = (e.state.offset_left, e.state.offset_top)
+    .Some(geo.Bounds { x1: b.x1 - dx, y1: b.y1 - dy, x2: b.x2 - dx, y2: b.y2 - dy })
 }
 
 priv fn draw_frame(mut ui: widget.Ui, mut p: Parts, mut fonts: typeface.Fonts, mut e: editor.Editor, screen: widget.Screen) {
@@ -88,7 +115,14 @@ priv fn draw_frame(mut ui: widget.Ui, mut p: Parts, mut fonts: typeface.Fonts, m
 }
 
 priv fn Chrome.set_device(mut c: Chrome, mut e: editor.Editor) {
+    let was_full = c.parts.device.styles_panel is .Full
     c.parts.device = Device.of(c.screen.w, c.screen.h, c.parts.prefers_compact)
+    if !e.state.preferred_selection_tool.initialized {
+        let lasso = c.parts.device.is_phone()
+        e.state.preferred_selection_tool = model.PreferredSelectionTool { lasso, initialized: true }
+        if lasso && e.state.active_tool.ty is .Selection { e.state.active_tool.ty = .Lasso }
+    }
+    if !was_full && c.parts.device.styles_panel is .Full { e.state.preferred_selection_tool = model.PreferredSelectionTool { lasso: false, initialized: true } }
     e.ui.form_factor = c.parts.device.form_factor
     c.ui.theme = widget.Theme.of(e.state.theme is .Dark)
     c.ui.metrics = widget.Metrics.of(geo.js.max(c.display_width, c.screen.w), c.parts.device.is_phone())

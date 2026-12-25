@@ -1,0 +1,469 @@
+/// Draws block diagrams. Port of Pele's `diagrams/block/render.ts`.
+namespace mermaid
+
+/// Checking every line against every block is quadratic, so large diagrams go without it.
+const OBSTACLE_BUDGET: u64 = 2000000
+const STACK_GAP: f64 = 4.0
+
+/// A line between two views. `points` has two points for a straight line, three for a bend and none for a loop, whose number among the loops of
+/// its block is `loops`. `key` is the same for all lines between the same two blocks, `total` is how many those are and `nth` which one this is.
+/// `leg` is the part of the route that the label is on.
+struct BlockRoute { edge: u64, src: u64, dst: u64, key: u64, total: u64, nth: u64, label: Label, points: Vec<f64> = [], loops: u64 = 0, leg: Vec<f64> = [], lx: f64 = 0.0, ly: f64 = 0.0 }
+
+/// `widths` are the widths that the blocks need by themselves. Lines keep off `obstacles`, and labels also off `titles`. `labelled` are the keys of
+/// the lines with a label among them.
+struct BlockDrawing {
+    db: BlockDb
+    look: Look
+    gap: f64
+    edge_size: f64
+    views: Vec<BlockView> = []
+    widths: Vec<f64> = []
+    obstacles: Vec<BlockObstacle> = []
+    titles: Vec<BlockObstacle> = []
+    routes: Vec<BlockRoute> = []
+    labelled: Map<u64, bool>
+    check: bool = false
+    width: f64 = 0.0
+    height: f64 = 0.0
+}
+
+priv fn block_shape(type: str) -> str {
+    match type {
+        "round" => "rounded"
+        "circle" => "circle"
+        "doublecircle" => "dbl-circ"
+        "diamond" => "diam"
+        "hexagon" => "hex"
+        "stadium" => "stadium"
+        "subroutine" => "fr-rect"
+        "cylinder" => "cyl"
+        "rect_left_inv_arrow" => "odd"
+        "lean_right" => "lean-r"
+        "lean_left" => "lean-l"
+        "trapezoid" => "trap-b"
+        "inv_trapezoid" => "trap-t"
+        _ => "rect"
+    }
+}
+
+/// Shapes that keep their own size in a larger cell, where the others stretch to fill it.
+priv fn is_fixed_shape(shape: str) -> bool { shape is "circle" | "dbl-circ" | "diam" }
+/// Shapes that only widen, because their slants and curves are set by their height.
+priv fn is_wide_shape(shape: str) -> bool { shape is "stadium" | "hex" | "odd" | "lean-r" | "lean-l" | "trap-b" | "trap-t" }
+
+fn BlockDb.style_of(db: BlockDb, block: Block) -> ResolvedStyle {
+    let styles: Vec<str> = []
+    let names: Vec<str> = if block.classes.is_empty() { ["default"] } else { block.classes.clone() }
+    for name in names { if db.classes.lookup(name) is .Some(found) { styles.append_move(found.clone()) } }
+    styles.append_move(block.styles.clone())
+    let declarations: Vec<str> = []
+    // Styles are split at commas only, so one can still hold several declarations.
+    for style in styles { declarations.append_move(split(style, ";")) }
+    resolve_style(declarations)
+}
+
+priv fn text_bits(style: ResolvedStyle) -> u8 { (if style.bold { STYLE_BOLD } else { 0 }) | (if style.italic { STYLE_ITALIC } else { 0 }) }
+
+fn BlockDrawing.view(d: BlockDrawing, id: u64, parent: u64) -> BlockView needs { Widths } {
+    let block = d.db.blocks[id]
+    let kind: BlockKind = match block.type {
+        "space" => .Space
+        "composite" => .Composite
+        "block_arrow" => .Arrow
+        _ => .Leaf
+    }
+    let style = if kind is .Space { ResolvedStyle {} } else { d.db.style_of(block) }
+    let size = style.font_size ?? d.look.size
+    let label = layout_label(block.label, false, d.look.face, size, if kind is .Composite { 4000.0 } else { 200.0 }, text_bits(style))
+    let v = BlockView {
+        block: id
+        kind
+        shape: if kind is .Leaf { block_shape(block.type) } else { "" }
+        mask: if kind is .Arrow { arrow_mask(block.directions) } else { 0 }
+        parent
+        columns: block.columns
+        span: block.span
+        head: 0.0
+        nw: 0.0
+        nh: 0.0
+        dx: 0.0
+        dy: 0.0
+        style
+        label
+    }
+    match kind {
+        .Space => {}
+        .Composite => {
+            v.head = if v.label.height > 0.0 { v.label.height + 4.0 } else { 0.0 }
+            v.nw = v.label.width + 2.0 * d.gap
+            v.nh = v.head + 2.0 * d.gap
+        }
+        .Arrow => {
+            let blank = true
+            for line in v.label.lines { for part in line { if !trim(part.text).is_empty() { blank = false } } }
+            let (w, h, dx, dy) = if blank { arrow_size(v.mask, 0.0, 0.0) } else { arrow_size(v.mask, v.label.width, v.label.height) }
+            v.nw = w
+            v.nh = h
+            v.dx = dx
+            v.dy = dy
+        }
+        .Leaf => {
+            let s = shape_size(v.shape, v.label.width, v.label.height)
+            v.nw = s.w
+            // A cylinder's caps deepen as it widens, so it is sized for the deepest ones.
+            v.nh = if v.shape == "cyl" { geo.js.max(s.h, v.label.height + 40.0) } else { s.h }
+            v.dy = s.dy
+        }
+    }
+    v
+}
+
+/// Makes a view of each block, each after its container.
+fn BlockDrawing.collect(mut d: BlockDrawing) needs { Widths } {
+    let root = d.view(0, NONE)
+    root.nw = 0.0
+    root.nh = 0.0
+    root.head = 0.0
+    d.views.push(root)
+    let i: u64 = 0
+    while i < d.views.len() {
+        if d.views[i].kind is .Composite {
+            for kid in d.db.blocks[d.views[i].block].kids.clone() {
+                let v = d.view(kid, i)
+                d.views[i].kids.push(d.views.len())
+                d.views.push(v)
+            }
+        }
+        i += 1
+    }
+    for v in d.views { d.widths.push(v.nw) }
+}
+
+/// Sets the size as drawn for the cell that the block has.
+fn BlockView.size_drawn(mut v: BlockView) {
+    if v.kind is .Leaf && is_fixed_shape(v.shape) {
+        v.bw = v.nw
+        v.bh = v.nh
+        return
+    }
+    if v.kind is .Arrow {
+        v.bw = if v.span > 1 { v.w } else { v.nw }
+        v.bh = v.nh
+        return
+    }
+    v.bw = v.w
+    v.bh = if v.kind is .Leaf && is_wide_shape(v.shape) { v.nh } else { v.h }
+    if v.is_shape("cyl") { v.dy = cap_height(v.bw) / 2.0 }
+}
+
+/// Lays the blocks out, with the gaps that they have by now.
+fn BlockDrawing.place(mut d: BlockDrawing) fails { Fault } {
+    for i in 0..d.views.len() { d.views[i].nw = d.widths[i] }
+    layout_blocks(mut d.views, d.gap)?
+    d.width = d.views[0].w
+    d.height = d.views[0].h
+    d.obstacles = []
+    d.titles = []
+    for i in 0..d.views.len() {
+        d.views[i].size_drawn()
+        let v = d.views[i]
+        if v.kind is .Leaf | .Arrow {
+            d.obstacles.push(BlockObstacle { view: i, x: v.x, y: v.y, bw: v.bw, bh: v.bh })
+        } else if v.head > 0.0 {
+            d.titles.push(BlockObstacle { view: NONE, x: v.x, y: v.y - v.h / 2.0 + (v.head + d.gap) / 2.0 + 2.0, bw: v.label.width, bh: v.label.height })
+        }
+    }
+}
+
+/// Finds the lines whose two blocks are there.
+fn BlockDrawing.connect(mut d: BlockDrawing) needs { Widths } {
+    let ids: Map<str, u64> = Map.new()
+    for i in 1..d.views.len() { if !(d.views[i].kind is .Space) { ids.insert(d.db.blocks[d.views[i].block].id.clone(), i) } }
+    let pairs: Map<u64, u64> = Map.new()
+    for i in 0..d.db.edges.len() {
+        let e = d.db.edges[i].clone()
+        let src = ids.lookup(e.src) ?? NONE
+        let dst = ids.lookup(e.dst) ?? NONE
+        if src == NONE || dst == NONE { continue }
+        let key = std.num.min(src, dst) * d.views.len() + std.num.max(src, dst)
+        let nth = pairs.lookup(key) ?? 0
+        pairs.insert(key, nth + 1)
+        if !e.label.is_empty() { d.labelled.insert(key, true) }
+        d.routes.push(BlockRoute { edge: i, src, dst, key, total: 0, nth, label: layout_label(e.label, false, d.look.face, d.edge_size, 200.0, 0), loops: if src == dst { nth + 1 } else { 0 } })
+    }
+    for i in 0..d.routes.len() { d.routes[i].total = pairs.lookup(d.routes[i].key) ?? 1 }
+    d.check = d.routes.len() * d.obstacles.len() <= OBSTACLE_BUDGET
+}
+
+/// Lines between the same two blocks are spread apart instead of drawn on top of each other.
+fn BlockDrawing.route(mut d: BlockDrawing) {
+    let obstacles: Option<Vec<BlockObstacle>> = if d.check { .Some(d.obstacles.clone()) } else { .None }
+    for i in 0..d.routes.len() {
+        let r = d.routes[i].clone()
+        if r.loops > 0 {
+            let arc = d.views[r.src].loop_arc(r.loops)
+            d.routes[i].lx = arc.x + arc.r + 6.0 + r.label.width / 2.0
+            d.routes[i].ly = arc.y - arc.r / 2.0
+            continue
+        }
+        let step = if d.labelled.contains(r.key) { geo.js.round(d.edge_size * 1.5) + 2.0 } else { 14.0 }
+        let p = route_block_edge(d.views, r.src, r.dst, (r.nth.to_f64() - (r.total.to_f64() - 1.0) / 2.0) * step, obstacles)
+        let n = p.len()
+        // The label goes on the longer leg.
+        let first = (p[2] - p[0]).abs() + (p[3] - p[1]).abs()
+        let last = (p[n - 2] - p[n - 4]).abs() + (p[n - 1] - p[n - 3]).abs()
+        let from: u64 = if n == 6 && last > first { 2 } else { 0 }
+        let leg = std.slice.to_vec(p[from..from + 4])
+        let spot = if r.label.width > 0.0 { label_spot(leg, r.label.width + 8.0, r.label.height, r.src, r.dst, obstacles) } else { 0.5 }
+        d.routes[i].lx = leg[0] + (leg[2] - leg[0]) * spot
+        d.routes[i].ly = leg[1] + (leg[3] - leg[1]) * spot
+        d.routes[i].points = p
+        d.routes[i].leg = leg
+    }
+}
+
+/// Stacks the overlapping labels of `stack` along the line they share, if they fit between its markers and cover nothing. The result is how much
+/// longer the line has to be for them to fit.
+fn BlockDrawing.stack_labels(mut d: BlockDrawing, stack: [u64], blocked: [BlockObstacle]) -> f64 {
+    let first = d.routes[stack[0]].leg.clone()
+    let upright = first[0] == first[2]
+    let lo = -std.f64.INFINITY
+    let hi = std.f64.INFINITY
+    let need = -STACK_GAP
+    let crowded = false
+    for a in 0..stack.len() {
+        let p = d.routes[stack[a]].clone()
+        if (if upright { p.leg[0] != p.leg[2] } else { p.leg[1] != p.leg[3] }) { return 0.0 }
+        let k: u64 = if upright { 1 } else { 0 }
+        lo = geo.js.max(lo, geo.js.min(p.leg[k], p.leg[k + 2]))
+        hi = geo.js.min(hi, geo.js.max(p.leg[k], p.leg[k + 2]))
+        need += (if upright { p.label.height } else { p.label.width + 8.0 }) + STACK_GAP
+        for b in 0..a {
+            let q = d.routes[stack[b]]
+            if (p.lx - q.lx).abs() < (p.label.width + q.label.width) / 2.0 + 8.0 && (p.ly - q.ly).abs() < (p.label.height + q.label.height) / 2.0 { crowded = true }
+        }
+    }
+    if !crowded { return 0.0 }
+    if need > hi - lo - 2.0 * ARROW { return need - (hi - lo - 2.0 * ARROW) }
+    let along: Vec<f64> = []
+    let next = (lo + hi - need) / 2.0
+    for i in stack {
+        let r = d.routes[i]
+        let size = if upright { r.label.height } else { r.label.width + 8.0 }
+        let middle = next + size / 2.0
+        if covers_any(if upright { r.lx } else { middle }, if upright { middle } else { r.ly }, r.label.width + 8.0, r.label.height, r.src, r.dst, blocked) { return 0.0 }
+        along.push(middle)
+        next += size + STACK_GAP
+    }
+    for k in 0..stack.len() { if upright { d.routes[stack[k]].ly = along[k] } else { d.routes[stack[k]].lx = along[k] } }
+    0.0
+}
+
+/// Widens a gap in the container nearest to both `s` and `t`. `base` is the drawing with the gaps as they were when the labels were measured.
+fn BlockDrawing.widen(mut d: BlockDrawing, s: u64, t: u64, upright: bool, short: f64, base: [BlockView]) -> bool {
+    let around: Vec<bool> = std.Vec.filled(d.views.len(), false)
+    let v = s
+    while v != NONE {
+        around[v] = true
+        v = d.views[v].parent
+    }
+    let tb = NONE
+    let box = t
+    while box != NONE && !around[box] {
+        tb = box
+        box = d.views[box].parent
+    }
+    if box == NONE || tb == NONE || box == s { return false }
+    let sb = s
+    while d.views[sb].parent != box { sb = d.views[sb].parent }
+    let (a, b) = (d.views[sb].clone(), d.views[tb].clone())
+    let place = if upright {
+        if a.row == b.row { return false }
+        std.num.max(a.row, b.row) - 1
+    } else {
+        let (l, r) = if a.col < b.col { (a, b) } else { (b, a) }
+        if r.col < l.col + l.span { return false }
+        r.col - 1
+    }
+    let gaps = if upright { d.views[box].row_gaps.clone() } else { d.views[box].col_gaps.clone() }
+    while gaps.len() <= place { gaps.push(0.0) }
+    gaps[place] = geo.js.max(gaps[place], value_or_zero(if upright { base[box].row_gaps } else { base[box].col_gaps }, place) + short)
+    if upright { d.views[box].row_gaps = gaps } else { d.views[box].col_gaps = gaps }
+    true
+}
+
+/// Routes the lines and moves labels apart; true when `grow` and there are now wider gaps for labels that need them.
+fn BlockDrawing.settle(mut d: BlockDrawing, grow: bool) -> bool {
+    d.route()
+    let blocked: Vec<BlockObstacle> = []
+    if d.check {
+        blocked = d.obstacles.clone()
+        blocked.append_move(d.titles.clone())
+    }
+    let stacks: Vec<Vec<u64>> = []
+    let places: Map<u64, u64> = Map.new()
+    for i in 0..d.routes.len() {
+        let r = d.routes[i]
+        if r.loops > 0 || r.label.width <= 0.0 || r.total < 2 { continue }
+        if places.lookup(r.key) is .Some(k) {
+            stacks[k].push(i)
+        } else {
+            places.insert(r.key, stacks.len())
+            stacks.push([i])
+        }
+    }
+    let base = d.views.clone()
+    let grown = false
+    for stack in stacks {
+        if stack.len() < 2 { continue }
+        let short = d.stack_labels(stack, blocked)
+        let first = d.routes[stack[0]].clone()
+        if grow && short > 0.0 && d.widen(first.src, first.dst, first.leg[0] == first.leg[2], std.f64.ceil(short), base) { grown = true }
+    }
+    grown
+}
+
+/// The area in which labels cover each other.
+fn BlockDrawing.overlap(d: BlockDrawing) -> f64 {
+    let area: f64 = 0.0
+    for i in 0..d.routes.len() {
+        let p = d.routes[i]
+        for j in i + 1..d.routes.len() {
+            let q = d.routes[j]
+            let pw = (p.label.width + 8.0) / 2.0
+            let qw = (q.label.width + 8.0) / 2.0
+            let w = geo.js.min(p.lx + pw, q.lx + qw) - geo.js.max(p.lx - pw, q.lx - qw)
+            let h = geo.js.min(p.ly + p.label.height / 2.0, q.ly + q.label.height / 2.0) - geo.js.max(p.ly - p.label.height / 2.0, q.ly - q.label.height / 2.0)
+            if p.label.width > 0.0 && q.label.width > 0.0 && w > 0.0 && h > 0.0 { area += w * h }
+        }
+    }
+    area
+}
+
+fn BlockDrawing.bounds(d: BlockDrawing) -> Bounds {
+    let b = Bounds { x0: 0.0, y0: 0.0, x1: d.width, y1: d.height }
+    for r in d.routes {
+        if r.loops > 0 {
+            let arc = d.views[r.src].loop_arc(r.loops)
+            let half = (2.0 * arc.r + 2.0) / 2.0
+            b.grow(arc.x - half, arc.y - half, arc.x + half, arc.y + half)
+        }
+        let half = (r.label.width + 8.0) / 2.0
+        if r.label.width > 0.0 { b.grow(r.lx - half, r.ly - r.label.height / 2.0, r.lx + half, r.ly + r.label.height / 2.0) }
+    }
+    b
+}
+
+/// Places blocks, lines and labels. Where labels cover each other the gaps between blocks may grow, if that helps.
+fn BlockDrawing.solve(mut d: BlockDrawing) needs { Widths } fails { Fault } {
+    d.collect()
+    d.place()?
+    d.connect()
+    if !d.settle(d.routes.len() * d.routes.len() <= OBSTACLE_BUDGET) { return }
+    let before = d.overlap()
+    // A container stretched by its row gives some of a new gap back, so the gap may take a few rounds.
+    for round in 0..3 {
+        d.place()?
+        if !d.settle(round < 2) { break }
+    }
+    if d.overlap() <= before - 1.0 { return }
+    for i in 0..d.views.len() {
+        d.views[i].row_gaps = []
+        d.views[i].col_gaps = []
+    }
+    d.place()?
+    let _ = d.settle(false)
+}
+
+fn BlockDrawing.cluster_svg(d: BlockDrawing, v: BlockView, names: str, id: str) -> str {
+    let top = v.y - v.h / 2.0
+    let faint = if sets_fill(v.style.shape) { "" } else { " fill-opacity=\"0.5\"" }
+    cat([
+        "<g class=\"pele-cluster$names\" data-id=\"$id\"><rect x=\"${num(v.x - v.w / 2.0)}\" y=\"${num(top)}\" width=\"${num(v.w)}\" height=\"${num(v.h)}\" fill=\"var(--_a)\"$faint stroke=\"var(--_b)\"${rounded(v.style.shape)}/>"
+        label_svg(v.label, v.x, top + (v.head + d.gap) / 2.0 + 2.0, " class=\"pele-cluster-label\"${ink_fill(v.style, "var(--_m)")}${v.style.text}"), "</g>"
+    ])
+}
+
+fn BlockDrawing.block_svg(d: BlockDrawing, v: BlockView, names: str, id: str) -> str needs { Widths } {
+    let arrow = v.kind is .Arrow
+    let label = v.label.clone()
+    // Text that was wrapped gets the room of a wider cell.
+    if v.span > 1 && label.width > 0.0 && label.lines.len() > 1 && v.bw > v.nw && (arrow || !is_fixed_shape(v.shape)) {
+        label = layout_label(d.db.blocks[v.block].label, false, d.look.face, label.size, label.width + (v.bw - v.nw), text_bits(v.style))
+    }
+    let attrs = " fill=\"var(--_s)\" stroke=\"var(--_b)\"${v.style.shape}"
+    let ink = if arrow || shape_filled(v.shape) { ink_fill(v.style) } else { "" }
+    cat([
+        "<g class=\"pele-node pele-shape-${if arrow { "block-arrow" } else { v.shape }}$names\" data-id=\"$id\" transform=\"translate(${xy(v.x, v.y)})\">"
+        if arrow { draw_arrow(v.mask, v.bw, v.bh, attrs) } else { draw_shape(v.shape, v.bw, v.bh, attrs, " stroke=\"var(--_b)\"${v.style.line}") }
+        label_svg(label, v.dx, v.dy, " class=\"pele-label\"$ink${v.style.text}"), "</g>"
+    ])
+}
+
+/// The marker at the end of a link that has `sign` there.
+priv fn link_marker(sign: str, point: str) -> str { if sign == "x" { "arrow_cross" } else if sign == "o" { "arrow_circle" } else if sign == point { "arrow_point" } else { "" } }
+
+fn render_block(db: BlockDb, config: Conf, look: Look) -> Drawing needs { Widths } fails { Fault } {
+    let d = BlockDrawing { db: db.clone(), look: look.clone(), gap: bounded_setting(config.get("block"), "padding", 12.0, 0.0, 200.0), edge_size: geo.js.round(look.size * 0.875), labelled: Map.new() }
+    d.solve()?
+    let b = d.bounds()
+    let title = title_label(db.title, look.face, look.size, 4000.0)
+    let title_height = if title.height > 0.0 { title.height + 12.0 } else { 0.0 }
+    let inner = geo.js.max(b.x1 - b.x0, title.width)
+    let ox = PAD - b.x0 + (inner - (b.x1 - b.x0)) / 2.0
+    let oy = PAD + title_height - b.y0
+    for i in 0..d.views.len() {
+        d.views[i].x += ox
+        d.views[i].y += oy
+    }
+
+    let clusters = ""
+    let nodes = ""
+    let fills: Vec<Fill> = []
+    for i in 1..d.views.len() {
+        let v = d.views[i].clone()
+        if v.kind is .Space { continue }
+        let names = class_names(join(db.blocks[v.block].classes, " "))
+        let id = esc_text(db.blocks[v.block].id)
+        if v.kind is .Composite {
+            let top = v.y - v.h / 2.0
+            if paints(v.style.shape) { fills.push(Fill { box: (v.x - v.w / 2.0, top, v.x + v.w / 2.0, top + v.h), shape: v.style.shape.clone() }) }
+            clusters.push(d.cluster_svg(v, names, id))
+        } else {
+            nodes.push(d.block_svg(v, names, id))
+        }
+    }
+
+    let casings = ""
+    let edges = ""
+    let labels = ""
+    for r in d.routes {
+        let edge = db.edges[r.edge]
+        let start = link_marker(edge.link[..1], "<")
+        let end = link_marker(edge.link[edge.link.len() - 1..], ">")
+        let path = if r.loops > 0 {
+            d.views[r.src].loop_arc(r.loops).path(marker_trim(start), marker_trim(end))
+        } else {
+            let points = r.points.clone()
+            for k in 0..points.len() { points[k] += if k % 2 == 0 { ox } else { oy } }
+            trace_route(points, marker_trim(start), marker_trim(end))
+        }
+        let thick = edge.link.contains("==")
+        let over = over_fills(path.d, [path.sx, path.sy, path.ex, path.ey], fills)
+        if over == .Some("") { casings.push(edge_casing(path, start, end, "", thick)) }
+        let color = over ?? ""
+        edges.push("<g class=\"pele-edge\" data-id=\"${esc_text(edge.id)}\"${if color.is_empty() { "" } else { " stroke=\"$color\"" }}><path d=\"${path.d}\"${if thick { " stroke-width=\"2.5\"" } else { "" }}")
+        edges.push("${if edge.link.contains(".-") { " stroke-dasharray=\"3 4\"" } else { "" }}/>${end_markers(path, start, end, if color.is_empty() { "var(--_l)" } else { color })}</g>")
+        if r.label.width > 0.0 { labels.push(edge_label_svg(edge.id, r.label, r.lx + ox, r.ly + oy, "")) }
+    }
+
+    let width = std.f64.ceil(inner + 2.0 * PAD)
+    let content = top_title(title, width)
+    if !clusters.is_empty() { content.push("<g class=\"pele-clusters\">$clusters</g>") }
+    content.push(casings_svg(casings))
+    if !edges.is_empty() { content.push("<g class=\"pele-edges\" fill=\"none\" stroke=\"var(--_l)\" stroke-linecap=\"round\">$edges</g>") }
+    content.push("<g class=\"pele-nodes\">$nodes</g>")
+    if !labels.is_empty() { content.push("<g class=\"pele-edge-labels\" font-size=\"${number_text(d.edge_size)}\">$labels</g>") }
+    svg_document("block", width, std.f64.ceil(b.y1 - b.y0 + title_height + 2.0 * PAD), look, Accessible {}, content)
+}

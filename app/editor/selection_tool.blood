@@ -120,7 +120,8 @@ priv fn grab_handle(mut e: Editor, mut p: Press, event: Pointer, selected: [u64]
     p.resize.handle = .Some(grabbed.handle)
     p.resize.is_resizing = true
     p.resize.offset = shape.get_resize_offset_xy(.Some(grabbed.handle), e.scene, selected, p.origin)
-    p.originals = .Some(shape.Originals.of(e.scene, selected))
+    // Undoing can leave another image being cropped than the one that is selected.
+    p.originals = .Some(if e.find(e.state.cropping_element_id) is .Some(i) { shape.Originals.of(e.scene, [i]) } else { shape.Originals.of(e.scene, selected) })
     if selected.len() == 1 {
         let x = e.scene.elements[selected[0]]
         if x.is_linear() && x.points.len() == 2 { p.resize.arrow_direction = shape.get_resize_arrow_direction(.Some(grabbed.handle), x) }
@@ -201,7 +202,8 @@ priv fn selection_pointer_up(mut e: Editor, p: Press, event: Pointer, was_resizi
         }
     }
 
-    if is_lasso || !is_click || was_resizing { return false }
+    // The move that pulls a new point out of a line is no drag yet, but no click either.
+    if is_lasso || !is_click || was_resizing || p.hit.pulled_midpoint { return false }
     if hit is .Some(i) { if e.scene.elements[i].is_elbow_arrow() { return false } }
     let hits_only_box = if hit is .Some(i) {
         let threshold = e.get_element_hit_threshold(i)
