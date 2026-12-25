@@ -2,14 +2,12 @@
 /// `components/FileDropOverlay.tsx` and `LoadingMessage.tsx`.
 namespace chrome
 
-/// What letting go would do. Files whose kind the system does not tell may be a library too.
-@derive(Copy, Eq, Show)
-enum DropSays { Replace, Add, Import }
-
-fn describe_file_drop(p: Parts, mut ui: widget.Ui, says: DropSays, is_unknown: bool) {
+/// The system tells what kind of files they are only when they are dropped, so this is what upstream says for unknown ones.
+fn describe_file_drop(p: Parts, e: editor.Editor, mut ui: widget.Ui) {
+    let .Some(drag) = e.file_drag() else { return }
     let t = ui.theme
     let is_low = ui.screen().h <= 420.0
-    let title = p.t(match says { .Replace => "fileDrop.replace", .Add => "fileDrop.add", .Import => "fileDrop.importLibrary" })
+    let title = p.t(match drag { .Replace => "fileDrop.replace", .Add => "fileDrop.add" })
     let f = widget.Float { margin: 0.0, flip: false, z: 9, dismiss: false, focus: false }
     let veil = widget.Style { base: widget.Look { fill: t.overlay_bg }, enter: .Fade(120.0) }
     let _ = ui.float(true, f, widget.Box { key: "file drop", w: .Fill, h: .Fill, pad: widget.Pad.all(16.0), align: .Center, justify: .Center, style: .Some(veil) }) { ui =>
@@ -20,21 +18,19 @@ fn describe_file_drop(p: Parts, mut ui: widget.Ui, says: DropSays, is_unknown: b
             ui.block(h: .Px(8.0))
             let faint = widget.Style { base: widget.Look { opacity: 0.7 } }
             ui.column(w: .Fill, style: .Some(faint)) { ui =>
-                if says is .Replace {
+                if drag is .Replace {
                     rich(mut ui, p.t("fileDrop.replaceHint"), size: 14.0, line: 24.5, justify: .Center)
                 } else {
                     ui.text(p.t("fileDrop.keepHint"), size: 14.0, line: 24.5, w: .Fill, align: .Center, wrap: true)
                 }
             }
-            if is_unknown {
-                let fainter = widget.Style { base: widget.Look { opacity: 0.45 } }
-                ui.column(w: .Fill, style: .Some(fainter)) { ui => ui.text("(${p.t("fileDrop.libraryHint")})", size: 12.0, line: 21.0, w: .Fill, align: .Center, wrap: true) }
-            }
+            let fainter = widget.Style { base: widget.Look { opacity: 0.45 } }
+            ui.column(w: .Fill, style: .Some(fainter)) { ui => ui.text("(${p.t("fileDrop.libraryHint")})", size: 12.0, line: 21.0, w: .Fill, align: .Center, wrap: true) }
             ui.block(h: .Px(if is_low { 12.0 } else { 28.0 }))
             let w = geo.js.min(430.0, ui.screen().w - 82.0)
             let scale = if is_low { 0.72 } else { 0.96 }
             let h = if is_low { 112.0 } else { 160.0 }
-            ui.draw(.Px(w), .Px(h), std.hash.wyhash("files $w $h ${t.is_dark}", if says is .Replace { 1 } else { 0 })) { list => draw_files(mut list, t, geo.pt(w / 2.0, 8.0), scale, says is .Replace) }
+            ui.draw(.Px(w), .Px(h), std.hash.wyhash("files $w $h ${t.is_dark}", if drag is .Replace { 1 } else { 0 })) { list => draw_files(mut list, t, geo.pt(w / 2.0, 8.0), scale, drag is .Replace) }
         }
     }
 }
