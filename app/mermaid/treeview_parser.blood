@@ -120,17 +120,17 @@ priv fn read_box_drawing(input: str) -> Option<Vec<TreeLine>> fails { Fault } {
 /// Where a place in the rewritten text is in the input.
 priv fn before_box_drawing(input: str, text: str, lines: [TreeLine], offset: u64) -> u64 {
     let end = trimmed_len(text)
-    let at = if end > 0 && offset > end { end } else { offset }
+    let place = if end > 0 && offset > end { end } else { offset }
     let row: u64 = 0
     let from: u64 = 0
-    while row + 1 < lines.len() && at > from + lines[row].text.len() {
+    while row + 1 < lines.len() && place > from + lines[row].text.len() {
         from += lines[row].text.len() + 1
         row += 1
     }
     let start: u64 = 0
     for _ in 0..lines[row].line { start = index_or_end(input, "\n", start) + 1 }
-    if lines[row].indent == 0 { return start + (at - from) }
-    let wanted = lines[row].skip + (if at - from > lines[row].indent { at - from - lines[row].indent } else { 0 })
+    if lines[row].indent == 0 { return start + (place - from) }
+    let wanted = lines[row].skip + (if place - from > lines[row].indent { place - from - lines[row].indent } else { 0 })
     let line_end = index_or_end(input, "\n", start)
     let i = start
     let n: u64 = 0
@@ -158,10 +158,6 @@ fn parse_treeview(source: str, title: str) -> TreeViewDb fails { Fault } {
             db.heading = db.heading.or(title)
             db
         }
-        .Err(e) => {
-            let moved = e
-            moved.at = before_box_drawing(source, text, lines, e.at.to_u64()).to_i64()
-            fail moved
-        }
+        .Err(e) => fail e.moved(before_box_drawing(source, text, lines, e.at.to_u64()))
     }
 }

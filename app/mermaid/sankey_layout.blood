@@ -1,0 +1,255 @@
+/// Places the nodes and bands of a Sankey diagram. Port of Pele's `diagrams/sankey/layout.ts`.
+namespace mermaid
+
+/// `label_height` is that of a label line; thin nodes are kept at least this far apart where there is room.
+struct SankeyRoom { width: f64, height: f64, node_width: f64, gap: f64, label_height: f64, alignment: str }
+
+/// `value` is the total flow through it, `flow` the same in proportion to the largest band, and `margin` the room kept clear above and below.
+struct SankeyBar { layer: u64 = 0, value: f64 = 0.0, flow: f64 = 0.0, x: f64 = 0.0, y: f64 = 0.0, height: f64 = 0.0, margin: f64 = 0.0, incoming: Vec<u64> = [], outgoing: Vec<u64> = [] }
+
+/// The offsets are those of the band's middle from the top of the bar at either end.
+struct SankeyBand { source: u64, target: u64, value: f64, thickness: f64 = 0.0, source_offset: f64 = 0.0, target_offset: f64 = 0.0 }
+
+struct SankeyLayout { room: SankeyRoom, bars: Vec<SankeyBar> = [], bands: Vec<SankeyBand> = [], columns: Vec<Vec<u64>> = [] }
+
+/// How far each bar is from the first and from the last ones along the longest way, in numbers of bands.
+struct SankeyDepths { depth: Vec<u64>, reach: Vec<u64>, layers: u64 }
+
+/// Fails when bands go around in a circle.
+fn SankeyLayout.depths(l: SankeyLayout, names: [str]) -> SankeyDepths fails { Fault } {
+    let n = l.bars.len()
+    let depth: Vec<u64> = std.Vec.filled(n, 0)
+    let reach: Vec<u64> = std.Vec.filled(n, 0)
+    let pending: Vec<u64> = []
+    let order: Vec<u64> = []
+    for i in 0..n {
+        pending.push(l.bars[i].incoming.len())
+        if pending[i] == 0 { order.push(i) }
+    }
+    let q: u64 = 0
+    while q < order.len() {
+        let i = order[q]
+        q += 1
+        for k in l.bars[i].outgoing {
+            let t = l.bands[k].target
+            depth[t] = std.num.max<u64>(depth[t], depth[i] + 1)
+            pending[t] -= 1
+            if pending[t] == 0 { order.push(t) }
+        }
+    }
+    if order.len() < n {
+        // Every bar left over has one before it that is left over too, and walking back finds the circle.
+        let stuck: u64 = 0
+        while pending[stuck] == 0 { stuck += 1 }
+        let seen: Vec<bool> = std.Vec.filled(n, false)
+        while !seen[stuck] {
+            seen[stuck] = true
+            for k in l.bars[stuck].incoming {
+                if pending[l.bands[k].source] > 0 {
+                    stuck = l.bands[k].source
+                    break
+                }
+            }
+        }
+        fail plain_fault("Sankey diagrams cannot have circular links, and \"${names[stuck]}\" is part of one.", .Semantic)
+    }
+    let layers: u64 = 1
+    for d in depth { layers = std.num.max<u64>(layers, d + 1) }
+    for q in 0..n {
+        let i = order[n - 1 - q]
+        for k in l.bars[i].outgoing { reach[i] = std.num.max<u64>(reach[i], reach[l.bands[k].target] + 1) }
+    }
+    SankeyDepths { depth, reach, layers }
+}
+
+fn SankeyLayout.layer_of(l: SankeyLayout, d: SankeyDepths, i: u64) -> u64 {
+    let bar = l.bars[i]
+    match l.room.alignment {
+        "left" => d.depth[i]
+        "right" => d.layers - 1 - d.reach[i]
+        "center" => {
+            if !bar.incoming.is_empty() || bar.outgoing.is_empty() { return d.depth[i] }
+            let layer = d.layers
+            for k in bar.outgoing { layer = std.num.min<u64>(layer, d.depth[l.bands[k].target] - 1) }
+            layer
+        }
+        _ => if bar.outgoing.is_empty() { d.layers - 1 } else { d.depth[i] }
+    }
+}
+
+/// Whether every column has room when bars are `scale` high per flow and each keeps at least `claim`.
+fn SankeyLayout.fits(l: SankeyLayout, scale: f64, claim: f64, gap: f64) -> bool {
+    for column in l.columns {
+        let extent = (column.len().to_f64() - 1.0) * gap
+        for i in column { extent += geo.js.max(l.bars[i].flow * scale, claim) }
+        if extent > l.room.height + 0.000001 { return false }
+    }
+    true
+}
+
+fn SankeyLayout.center(l: SankeyLayout, i: u64) -> f64 { l.bars[i].y + l.bars[i].height / 2.0 }
+
+/// Bands leave and enter a bar in the order of where they go, so they do not cross at it.
+fn SankeyLayout.stack_out(mut l: SankeyLayout, i: u64) {
+    let list = l.bars[i].outgoing.clone()
+    list.sort_by { a, b => compare(l.center(l.bands[a].target), l.center(l.bands[b].target)).then(compare(a.to_f64(), b.to_f64())) }
+    let y: f64 = 0.0
+    for k in list {
+        l.bands[k].source_offset = y + l.bands[k].thickness / 2.0
+        y += l.bands[k].thickness
+    }
+    l.bars[i].outgoing = move list
+}
+
+fn SankeyLayout.stack_in(mut l: SankeyLayout, i: u64) {
+    let list = l.bars[i].incoming.clone()
+    list.sort_by { a, b => compare(l.center(l.bands[a].source), l.center(l.bands[b].source)).then(compare(a.to_f64(), b.to_f64())) }
+    let y: f64 = 0.0
+    for k in list {
+        l.bands[k].target_offset = y + l.bands[k].thickness / 2.0
+        y += l.bands[k].thickness
+    }
+    l.bars[i].incoming = move list
+}
+
+fn SankeyLayout.stack_all(mut l: SankeyLayout) {
+    for i in 0..l.bars.len() {
+        l.stack_out(i)
+        l.stack_in(i)
+    }
+}
+
+/// Moves each bar of a column towards where its bands would run level, then restores the order and the gaps. `forward` looks at the bands coming
+/// in, otherwise at those going out.
+fn SankeyLayout.settle(mut l: SankeyLayout, c: u64, pull: f64, forward: bool, gap: f64) {
+    let column = l.columns[c].clone()
+    for i in column {
+        if (if forward { l.bars[i].incoming.is_empty() } else { l.bars[i].outgoing.is_empty() }) { continue }
+        if forward { l.stack_in(i) } else { l.stack_out(i) }
+        let list = if forward { l.bars[i].incoming.clone() } else { l.bars[i].outgoing.clone() }
+        let weighted: f64 = 0.0
+        let weight: f64 = 0.0
+        let plain: f64 = 0.0
+        for k in list {
+            let band = l.bands[k].clone()
+            let other = if forward { band.source } else { band.target }
+            let level = if forward { l.bars[other].y + band.source_offset - band.target_offset } else { l.bars[other].y + band.target_offset - band.source_offset }
+            weighted += level * band.thickness
+            weight += band.thickness
+            plain += l.center(other) - l.bars[i].height / 2.0
+        }
+        let wanted = if weight > 0.0 { weighted / weight } else { plain / list.len().to_f64() }
+        l.bars[i].y += (wanted - l.bars[i].y) * pull
+    }
+    column.sort_by { a, b => compare(l.center(a), l.center(b)).then(compare(a.to_f64(), b.to_f64())) }
+    let y: f64 = 0.0
+    for i in column {
+        let margin = l.bars[i].margin
+        if l.bars[i].y - margin < y { l.bars[i].y = y + margin }
+        y = l.bars[i].y + l.bars[i].height + margin + gap
+    }
+    y = l.room.height
+    for k in 0..column.len() {
+        let i = column[column.len() - 1 - k]
+        let margin = l.bars[i].margin
+        if l.bars[i].y + l.bars[i].height + margin > y { l.bars[i].y = y - l.bars[i].height - margin }
+        y = l.bars[i].y - margin - gap
+    }
+    l.columns[c] = move column
+}
+
+/// Adds up the flows of a bar. They are scaled to the largest one, so that sums of huge values stay finite.
+fn SankeyLayout.weigh(mut l: SankeyLayout, i: u64, unit: f64) {
+    let into: f64 = 0.0
+    let out: f64 = 0.0
+    let value_in: f64 = 0.0
+    let value_out: f64 = 0.0
+    for k in l.bars[i].incoming {
+        into += l.bands[k].value * unit
+        value_in += l.bands[k].value
+    }
+    for k in l.bars[i].outgoing {
+        out += l.bands[k].value * unit
+        value_out += l.bands[k].value
+    }
+    l.bars[i].flow = geo.js.max(into, out)
+    l.bars[i].value = geo.js.max(value_in, value_out)
+}
+
+/// How high a bar is per flow, and the least room that each one gets for its label. Where every column can afford it, that is a label's height,
+/// and the flows are scaled down to make that fit.
+fn SankeyLayout.scale(l: SankeyLayout, gap: f64) -> (f64, f64) {
+    let scale: f64 = std.f64.INFINITY
+    for column in l.columns {
+        let sum: f64 = 0.0
+        for i in column { sum += l.bars[i].flow }
+        if sum > 0.0 { scale = geo.js.min(scale, (l.room.height - (column.len().to_f64() - 1.0) * gap) / sum) }
+    }
+    if !std.f64.is_finite(scale) || scale < 0.0 { scale = 0.0 }
+    let claim = geo.js.max(0.0, l.room.label_height - gap)
+    if claim <= 0.0 || l.fits(scale, claim, gap) { return (scale, claim) }
+    if !l.fits(0.0, claim, gap) { return (scale, 0.0) }
+    let low: f64 = 0.0
+    for _ in 0..40 {
+        let mid = (low + scale) / 2.0
+        if l.fits(mid, claim, gap) { low = mid } else { scale = mid }
+    }
+    (low, claim)
+}
+
+/// Places bars in columns by their distance from a first one, sizes them by their flow, and then lets each column settle next to its neighbours so
+/// that the bands cross less.
+priv fn layout_sankey(db: SankeyDb, move room: SankeyRoom) -> SankeyLayout fails { Fault } {
+    let l = SankeyLayout { room }
+    let n = db.nodes.len()
+    for _ in 0..n { l.bars.push(SankeyBar {}) }
+    let largest: f64 = 0.0
+    for k in 0..db.links.len() {
+        let link = db.links[k]
+        let value = if link.value > 0.0 { link.value } else { 0.0 }
+        largest = geo.js.max(largest, value)
+        l.bands.push(SankeyBand { source: link.source, target: link.target, value })
+        l.bars[link.source].outgoing.push(k)
+        l.bars[link.target].incoming.push(k)
+    }
+    let depths = l.depths(db.nodes)?
+    let layers = depths.layers
+    for _ in 0..layers { l.columns.push([]) }
+    let unit = if largest > 0.0 { 1.0 / largest } else { 0.0 }
+    let step = if layers > 1 { (l.room.width - l.room.node_width) / (layers - 1).to_f64() } else { 0.0 }
+    for i in 0..n {
+        let layer = l.layer_of(depths, i)
+        l.weigh(i, unit)
+        l.bars[i].layer = layer
+        l.bars[i].x = layer.to_f64() * step
+        l.columns[layer].push(i)
+    }
+    let tallest: u64 = 1
+    for column in l.columns { tallest = std.num.max<u64>(tallest, column.len()) }
+    let gap = if tallest > 1 { geo.js.min(l.room.gap, l.room.height / (tallest - 1).to_f64()) } else { l.room.gap }
+    let (scale, claim) = l.scale(gap)
+    for k in 0..l.bands.len() { l.bands[k].thickness = l.bands[k].value * unit * scale }
+    for column in l.columns.clone() {
+        let y: f64 = 0.0
+        for i in column {
+            let height = l.bars[i].flow * scale
+            let margin = geo.js.max(0.0, claim - height) / 2.0
+            l.bars[i].height = height
+            l.bars[i].margin = margin
+            l.bars[i].y = y + margin
+            y += height + 2.0 * margin + gap
+        }
+        // Spare room is shared out between the bars of a column.
+        let spare = (l.room.height - y + gap) / (column.len() + 1).to_f64()
+        for k in 0..column.len() { l.bars[column[k]].y += spare * (k + 1).to_f64() }
+    }
+    l.stack_all()
+    for pass in 0..6 {
+        let pull = std.f64.pow(0.99, pass.to_f64())
+        for k in 1..layers { l.settle(layers - 1 - k, pull, false, gap) }
+        l.stack_all()
+        for c in 1..layers { l.settle(c, pull, true, gap) }
+        l.stack_all()
+    }
+    l
+}

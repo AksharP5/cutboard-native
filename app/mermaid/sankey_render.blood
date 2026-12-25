@@ -1,0 +1,205 @@
+/// Draws Sankey diagrams. Port of Pele's `diagrams/sankey/render.ts`.
+namespace mermaid
+
+const SANKEY_LABEL_GAP: f64 = 6.0
+/// Labels keep clear of each other in charts with at most this many nodes.
+const CAREFUL: u64 = 300
+
+/// `after` is whether it is to the right of its bar.
+struct SankeyLabel { value: str, width: f64, after: bool, left: f64, y: f64 }
+
+struct SankeyDrawing {
+    db: SankeyDb
+    layout: SankeyLayout
+    small: f64
+    line_h: f64
+    labels: Vec<SankeyLabel> = []
+    /// The labels near each line, by its number. A label moves at most one line, so it is kept with two on each side.
+    lines: Map<i64, Vec<u64>>
+    min_x: f64 = 0.0
+    max_x: f64
+    min_y: f64 = 0.0
+    max_y: f64
+}
+
+/// A setting that is at least `min`, and at most `max` or else that.
+priv fn capped_setting(conf: Conf, key: str, fallback: f64, min: f64, max: f64) -> f64 {
+    if conf.get(key) is .Number(x) && x >= min { geo.js.min(x, max) } else { fallback }
+}
+
+priv fn affix_setting(conf: Conf, key: str) -> str {
+    match conf.get(key) {
+        .Text(s) => decode_entities(s)
+        .Number(x) => if std.f64.is_finite(x) { number_text(x) } else { "" }
+        _ => ""
+    }
+}
+
+/// Two decimals, as Mermaid shows values; numbers too large for that are left as they are.
+priv fn sankey_value(value: f64) -> str { number_text(if value.abs() < 1000000000000000.0 { geo.js.round(value * 100.0) / 100.0 } else { value }) }
+
+/// A color of the configuration as an inline style.
+priv fn fill_style(color: Conf) -> str { if color is .Text(c) { resolve_style(["fill:$c"]).shape } else { "" } }
+
+fn SankeyDrawing.line_of(d: SankeyDrawing, y: f64) -> i64 { std.f64.floor(y / d.line_h).to_i64() }
+
+/// Labels sit beside the bars, on the side that faces the middle of the chart.
+fn SankeyDrawing.set_labels(mut d: SankeyDrawing, look: Look, show_values: bool, prefix: str, suffix: str, outlined: bool) needs { Widths } {
+    let central: u64 = 0
+    let most: f64 = 0.0
+    for bar in d.layout.bars {
+        if bar.value > most {
+            most = bar.value
+            central = bar.layer
+        }
+    }
+    let node_w = d.layout.room.node_width
+    for i in 0..d.layout.bars.len() {
+        let bar = d.layout.bars[i]
+        let name = decode_entities(d.db.nodes[i])
+        let value = if show_values { "$prefix${sankey_value(bar.value)}$suffix" } else { "" }
+        let width = text_width(if value.is_empty() { name[..].clone() } else { "$name $value" }, d.small, 0, look.face)
+        let after = if outlined { bar.layer >= central } else { bar.x < d.layout.room.width / 2.0 }
+        let left = if after { bar.x + node_w + SANKEY_LABEL_GAP } else { bar.x - SANKEY_LABEL_GAP - width }
+        let y = bar.y + bar.height / 2.0
+        d.min_x = geo.js.min(d.min_x, if after { bar.x + node_w + SANKEY_LABEL_GAP } else { left })
+        d.max_x = geo.js.max(d.max_x, if after { left + width } else { bar.x - SANKEY_LABEL_GAP })
+        d.min_y = geo.js.min(d.min_y, y - d.small * 0.75)
+        d.max_y = geo.js.max(d.max_y, y + d.small * 0.75)
+        d.labels.push(SankeyLabel { value, width, after, left, y })
+    }
+    if d.labels.len() > CAREFUL { return }
+    for i in 0..d.labels.len() {
+        let line = d.line_of(d.labels[i].y)
+        for k: i64 in 0..5 {
+            let near = d.lines.lookup(line - 2 + k) ?? []
+            near.push(i)
+            d.lines.insert(line - 2 + k, near)
+        }
+    }
+}
+
+fn SankeyDrawing.overlaps_label(d: SankeyDrawing, i: u64, left: f64, y: f64) -> bool {
+    for k in d.lines.lookup(d.line_of(y)) ?? [] {
+        let other = d.labels[k]
+        if k != i && (other.y - y).abs() < d.line_h && left < other.left + other.width + SANKEY_LABEL_GAP && left + d.labels[i].width > other.left - SANKEY_LABEL_GAP { return true }
+    }
+    false
+}
+
+/// Whether the label of bar `i` could be in a place: inside the chart, over nothing else, and nearer its own bar than any other in the column.
+fn SankeyDrawing.is_free(d: SankeyDrawing, i: u64, left: f64, y: f64) -> bool {
+    let right = left + d.labels[i].width
+    let half = d.small * 0.75
+    if d.overlaps_label(i, left, y) || left < d.min_x || right > d.max_x || y - half < d.min_y || y + half > d.max_y { return false }
+    let node = d.layout.bars[i]
+    let own = geo.js.max(geo.js.max(0.0, node.y - y), y - node.y - node.height)
+    for k in 0..d.layout.bars.len() {
+        if k == i { continue }
+        let bar = d.layout.bars[k]
+        if left < bar.x + d.layout.room.node_width + SANKEY_LABEL_GAP && right > bar.x - SANKEY_LABEL_GAP && y - half < bar.y + bar.height && y + half > bar.y { return false }
+        if bar.x == node.x && geo.js.max(geo.js.max(0.0, bar.y - y), y - bar.y - bar.height) <= own { return false }
+    }
+    true
+}
+
+/// Tries the other side for a label that overlaps another, then an adjacent line when both sides are crowded.
+fn SankeyDrawing.clear_label(mut d: SankeyDrawing, i: u64) {
+    let label = d.labels[i].clone()
+    if d.labels.len() > CAREFUL || !d.overlaps_label(i, label.left, label.y) { return }
+    let bar_x = d.layout.bars[i].x
+    let steps: [f64; 3] = [0.0, -d.line_h, d.line_h]
+    for dy in steps {
+        for after in [label.after, !label.after] {
+            let left = if after { bar_x + d.layout.room.node_width + SANKEY_LABEL_GAP } else { bar_x - SANKEY_LABEL_GAP - label.width }
+            if !d.is_free(i, left, label.y + dy) { continue }
+            d.labels[i].left = left
+            d.labels[i].y = label.y + dy
+            d.labels[i].after = after
+            return
+        }
+    }
+}
+
+fn SankeyDrawing.label_text(d: SankeyDrawing, i: u64, outlined: bool) -> str {
+    let id = d.db.nodes[i]
+    let label = d.labels[i]
+    let bar = d.layout.bars[i]
+    let x = if label.after { bar.x + d.layout.room.node_width + SANKEY_LABEL_GAP } else { bar.x - SANKEY_LABEL_GAP }
+    let position = " x=\"${num(x)}\" y=\"${num(label.y + d.small * 0.35)}\" text-anchor=\"${if label.after { "start" } else { "end" }}\""
+    let value = if label.value.is_empty() { "" } else { " <tspan class=\"pele-sankey-value\" fill=\"var(--_m)\">${esc(label.value)}</tspan>" }
+    let outline = if outlined {
+        "<text$position fill=\"none\" stroke=\"var(--_bg)\" stroke-width=\"3\" stroke-linejoin=\"round\">${esc_text(id)}${if label.value.is_empty() { "" } else { " ${esc(label.value)}" }}</text>"
+    } else {
+        ""
+    }
+    "<g class=\"pele-label\" data-id=\"${esc_text(id)}\">$outline<text$position>${esc_text(id)}$value</text></g>"
+}
+
+fn SankeyDrawing.link(d: SankeyDrawing, band: SankeyBand, paint: str, prefix: str, suffix: str) -> str {
+    let half = geo.js.max(band.thickness, 1.0) / 2.0
+    let x0 = d.layout.bars[band.source].x + d.layout.room.node_width
+    let x1 = d.layout.bars[band.target].x
+    let y0 = d.layout.bars[band.source].y + band.source_offset
+    let y1 = d.layout.bars[band.target].y + band.target_offset
+    let mid = num((x0 + x1) / 2.0)
+    let from = esc_text(d.db.nodes[band.source])
+    let to = esc_text(d.db.nodes[band.target])
+    let path = "M${xy(x0, y0 - half)}C$mid,${num(y0 - half)} $mid,${num(y1 - half)} ${xy(x1, y1 - half)}L${xy(x1, y1 + half)}C$mid,${num(y1 + half)} $mid,${num(y0 + half)} ${xy(x0, y0 + half)}Z"
+    "<path class=\"pele-sankey-link\" data-id=\"$from-&gt;$to\" d=\"$path\" $paint><title>$from → $to: ${esc(prefix)}${sankey_value(band.value)}${esc(suffix)}</title></path>"
+}
+
+fn render_sankey(db: SankeyDb, config: Conf, look: Look) -> Drawing needs { Widths } fails { Fault } {
+    let conf = config.get("sankey")
+    let least = geo.js.round(look.size * 0.625)
+    let small = geo.js.max(least, geo.js.round(look.size * 0.875))
+    let width = capped_setting(conf, "width", 600.0, 1.0, 10000.0)
+    let height = capped_setting(conf, "height", 400.0, 1.0, 10000.0)
+    let show_values = !conf.get("showValues").is_false()
+    let prefix = affix_setting(conf, "prefix")
+    let suffix = affix_setting(conf, "suffix")
+    let outlined = conf.get("labelStyle").text() == .Some("outlined")
+    let link_color = conf.get("linkColor").text() ?? "gradient"
+    let room = SankeyRoom { width, height, node_width: geo.js.min(capped_setting(conf, "nodeWidth", 10.0, 1.0, 200.0), width), gap: capped_setting(conf, "nodePadding", 12.0, 0.0, 200.0) + (if show_values { 15.0 } else { 0.0 }),
+                            label_height: small * 1.15, alignment: conf.get("nodeAlignment").text() ?? "" }
+    let layout = layout_sankey(db, room.clone())?
+    // Labels shrink with the most crowded column, so each keeps nearly two lines.
+    let fullest: u64 = 1
+    for column in layout.columns { fullest = std.num.max<u64>(fullest, column.len()) }
+    let crowded = geo.js.max(least, geo.js.round(height / fullest.to_f64() / 1.8))
+    if crowded < small {
+        small = crowded
+        room.label_height = small * 1.15
+        layout = layout_sankey(db, room)?
+    }
+    let d = SankeyDrawing { db: db.clone(), layout, small, line_h: small * 1.5, lines: Map.new(), max_x: width, max_y: height }
+    d.set_labels(look, show_values, prefix, suffix, outlined)
+
+    let own_styles: Vec<str> = []
+    for id in db.nodes { own_styles.push(fill_style(conf.get("nodeColors").get(id))) }
+    let labels = ""
+    let nodes = ""
+    for i in 0..db.nodes.len() {
+        let bar = d.layout.bars[i]
+        let bar_h = geo.js.max(bar.height, 1.0)
+        nodes.push("<rect class=\"pele-sankey-node\" data-id=\"${esc_text(db.nodes[i])}\" x=\"${num(bar.x)}\" y=\"${num(bar.y)}\" width=\"${num(d.layout.room.node_width)}\" height=\"${num(bar_h)}\" rx=\"${num(geo.js.min(2.0, bar_h / 2.0))}\" fill=\"${series_color(i.to_i64())}\"${own_styles[i]}/>")
+        d.clear_label(i)
+        labels.push(d.label_text(i, outlined))
+    }
+    let fixed = if link_color is "gradient" | "source" | "target" { "" } else { fill_style(.Text(link_color.clone())) }
+    let links = ""
+    for band in d.layout.bands {
+        let end = if link_color == "target" { band.target } else { band.source }
+        links.push(d.link(band, "fill=\"${series_color(end.to_i64())}\"${if fixed.is_empty() { own_styles[end] } else { fixed }}", prefix, suffix))
+    }
+
+    let title = title_label(db.title, look.face, look.size, 4000.0)
+    let title_h = if title.height > 0.0 { title.height + 12.0 } else { 0.0 }
+    let inner = geo.js.max(d.max_x - d.min_x, title.width)
+    let total_w = std.f64.ceil(inner + 2.0 * PAD)
+    let content = cat([
+        top_title(title, total_w), "<g transform=\"translate(${xy(PAD - d.min_x + (inner - (d.max_x - d.min_x)) / 2.0, PAD + title_h - d.min_y)})\">"
+        "<g class=\"pele-sankey-links\" fill-opacity=\"0.4\">$links</g><g class=\"pele-sankey-nodes\">$nodes</g><g class=\"pele-labels\" font-size=\"${number_text(small)}\">$labels</g></g>"
+    ])
+    svg_document("sankey", total_w, std.f64.ceil(d.max_y - d.min_y + title_h + 2.0 * PAD), look, Accessible {}, content)
+}
