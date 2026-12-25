@@ -11,6 +11,11 @@ priv const LOOK_EVERY: f64 = 2000.0
 /// isn't there is a new drawing. Unsaved work of last time comes back. Release the claim once the drawing is closed or
 /// another is open. Fails `BUSY` when another process has the drawing; then ask that process.
 pub fn Session.open(mut s: Session, mut e: editor.Editor, path: Option<str>, now: f64) -> Claim needs { std.sys.Fs } fails { Failure } {
+    let brought = try import_old(s.places, mut e)
+    match move brought {
+        .Ok(found) => if !found.is_empty() { s.imported = move found }
+        .Err(why) => s.imported.problems.push(why.message.clone())
+    }
     let name = if path is .Some(given) { given } else { s.places.untitled() }
     let full = whole_path(name) catch { why => fail failure("UNREADABLE", "$why") }
     let .Some(claim) = claim_drawing(s.places, full)? else { fail failure("BUSY", "$full is open in another Cutboard.") }
