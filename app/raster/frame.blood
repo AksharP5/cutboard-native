@@ -366,15 +366,18 @@ priv fn add_image_draw(mut f: Frame, images: ImageStore, rec: ImageRec, m: geo.A
     }
     let inv = to_src.then_inner(invert(m))
     if !std.f64.is_finite(inv.a + inv.b + inv.c + inv.d + inv.e + inv.f) { return .None }
-    // Source pixels per device pixel along each screen axis.
-    let step = most(std.f64.sqrt(inv.a * inv.a + inv.b * inv.b), std.f64.sqrt(inv.c * inv.c + inv.d * inv.d))
+    // Pixels of the image per device pixel, along either side of the image.
+    let (across, down) = (std.f64.sqrt(inv.a * inv.a + inv.c * inv.c), std.f64.sqrt(inv.b * inv.b + inv.d * inv.d))
     let level: u64 = 0
     let last = images.slots[rec.image].levels.len() - 1
-    if rec.smooth {
-        while level < last && step > 1.35 {
-            step /= 2.0
-            level += 1
-        }
+    let (step, most_step): (f64, f64) = match rec.sampling {
+        .Nearest => (0.0, 1.0)
+        .Linear => (least(across, down) + 1.0e-9, 2.0)
+        .Fine => (most(across, down), 1.35)
+    }
+    while level < last && step >= most_step {
+        step /= 2.0
+        level += 1
     }
     let base_w = images.slots[rec.image].levels[0].width.to_f64()
     let base_h = images.slots[rec.image].levels[0].height.to_f64()
@@ -387,7 +390,7 @@ priv fn add_image_draw(mut f: Frame, images: ImageStore, rec: ImageRec, m: geo.A
     f.images.push(ImageDraw {
         image: rec.image
         level: level.to_u32()
-        smooth: rec.smooth
+        smooth: rec.sampling != .Nearest
         inv: geo.Affine.scaling(kx, ky).then_inner(inv)
         x0
         y0
