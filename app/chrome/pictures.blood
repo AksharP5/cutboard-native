@@ -1,0 +1,171 @@
+/// Drawings inside the interface: the preview of an export, of a chart or a diagram, and the items of the library.
+/// `render` draws them a slice at a time between two frames, so that a large one does not hold up the window. What was
+/// there stays until the new picture is finished.
+namespace chrome
+
+pub struct Pictures {
+    priv all: Vec<Drawn> = []
+    /// Images that the description on screen may still show.
+    priv retired: Vec<u32> = []
+    priv serial: u64 = 0
+}
+
+/// A picture that a part shows under a name of its own.
+priv struct Drawn {
+    key: str
+    /// A hash of what it shows.
+    version: u64
+    order: Option<PictureOrder> = .None
+    work: Option<Work> = .None
+    shown: Option<Shown> = .None
+    /// Since when a newer one is on its way.
+    since: f64 = 0.0
+    /// The interface that is on screen shows it.
+    is_used: bool = true
+}
+
+/// What to draw, and for which room.
+struct PictureOrder {
+    elements: Vec<model.Element>
+    state: model.AppState
+    options: render.ExportOptions
+    /// It is made to fit in here. Smaller drawings keep their size, unless they are to fill it.
+    room: geo.Size
+    fills: bool = false
+}
+
+priv struct Work { picture: render.ExportPicture, pixels: raster.Pixels, next_row: u32 = 0, shown: Shown }
+
+/// A finished picture.
+@derive(Copy)
+struct Shown {
+    /// In the window's `raster.ImageStore`.
+    image: u32 = 0
+    /// Differs for every picture.
+    serial: u64 = 0
+    pixels: geo.Size = geo.Size {}
+    /// How large to show it.
+    size: geo.Size
+    /// The size of the drawing without the padding, and the padding, in the units of the drawing.
+    content: geo.Size
+    padding: f64
+}
+
+/// The picture under this name, or the one before it until it is finished. `make` is called when `version` changes.
+fn Pictures.show(mut s: Pictures, key: str, version: u64, now: f64, make: () -> PictureOrder) -> Option<Shown> {
+    let at = s.all.find_index({ x => x.key == key }) ?? {
+        s.all.push(Drawn { key: key.clone(), version: ~version })
+        s.all.len() - 1
+    }
+    s.all[at].is_used = true
+    if s.all[at].version != version {
+        if !s.all[at].is_busy() { s.all[at].since = now }
+        s.all[at].version = version
+        s.all[at].work = .None
+        s.all[at].order = .Some(make())
+    }
+    s.all[at].shown
+}
+
+priv fn Drawn.is_busy(d: Drawn) -> bool { d.order.is_some() || d.work.is_some() }
+
+/// Since when the picture is out of date, or `.None`.
+fn Pictures.behind_since(s: Pictures, key: str) -> Option<f64> {
+    for x in s.all { if x.key == key && x.is_busy() { return .Some(x.since) } }
+    .None
+}
+
+/// The picture as it is now.
+fn Pictures.latest(s: Pictures, key: str) -> Option<Shown> {
+    for x in s.all { if x.key == key { return x.shown } }
+    .None
+}
+
+fn Pictures.is_busy(s: Pictures) -> bool { s.all.any({ x => x.is_used && x.is_busy() }) }
+
+/// Before the interface is described again.
+fn Pictures.start_frame(mut s: Pictures) { for x in mut s.all { x.is_used = false } }
+
+/// How many pixels are drawn between two frames.
+priv const SLICE: u64 = 1 << 20
+
+/// Draws the next slice of what the interface shows, into `store`, which is the store that `paint` gets. `cache` has the
+/// pictures of the drawing's files. Call it once before every `paint`; `next_wake` says when there is more to do.
+pub fn Chrome.draw_pictures(mut c: Chrome, mut e: editor.Editor, mut store: raster.ImageStore, mut cache: render.ImageCache) needs { std.tasks.Tasks } {
+    let density = c.ui.screen().scale
+    for image in std.mem.take(mut c.parts.pictures.retired) { store.remove(image) }
+    let left = SLICE
+    let i: u64 = 0
+    while i < c.parts.pictures.all.len() {
+        if !c.parts.pictures.all[i].is_used {
+            if c.parts.pictures.all[i].shown is .Some(old) { store.remove(old.image) }
+            let _ = try c.parts.pictures.all.swap_remove(i)
+            continue
+        }
+        if left > 0 && c.parts.pictures.all[i].draw(mut left, density, mut e.scene.env, mut c.fonts, mut cache) is .Some(work) {
+            let Work { pixels, shown, .. } = move work
+            if c.parts.pictures.all[i].shown is .Some(old) { c.parts.pictures.retired.push(old.image) }
+            c.parts.pictures.serial += 1
+            shown.serial = c.parts.pictures.serial
+            shown.pixels = geo.Size { width: pixels.width.to_f64(), height: pixels.height.to_f64() }
+            shown.image = store.insert(move pixels)
+            c.parts.pictures.all[i].shown = .Some(shown)
+            c.is_behind = true
+        }
+        i += 1
+    }
+}
+
+/// Gives back the picture when it is finished.
+priv fn Drawn.draw(
+    mut d: Drawn, mut left: u64, density: f64, mut env: model.Env, mut fonts: typeface.Fonts, mut cache: render.ImageCache
+) -> Option<Work> needs { std.tasks.Tasks } {
+    if std.mem.take(mut d.order) is .Some(order) { d.work = .Some(start_work(order, density, mut env, mut fonts, mut cache)) }
+    let .Some(work) = std.mem.take(mut d.work) else { return .None }
+    let width = work.pixels.width.to_u64()
+    let rows = std.num.min(std.num.max(left / width, 1), (work.pixels.height - work.next_row).to_u64()).to_u32()
+    let band = raster.Pixels.new(work.pixels.width, rows)
+    work.picture.paint(mut band, work.next_row, fonts, cache)
+    work.pixels.blit(band, band.rect(), 0, work.next_row.to_i32())
+    work.next_row += rows
+    left = left.saturating_sub(width * rows.to_u64())
+    if work.next_row == work.pixels.height { return .Some(move work) }
+    d.work = .Some(move work)
+    .None
+}
+
+priv fn start_work(
+    order: PictureOrder, density: f64, mut env: model.Env, mut fonts: typeface.Fonts, mut cache: render.ImageCache
+) -> Work needs { std.tasks.Tasks } {
+    let plan = render.plan_export(order.elements, order.state, order.options, mut env, mut fonts)
+    let content = geo.Size { width: plan.width / plan.scale - plan.padding * 2.0, height: plan.height / plan.scale - plan.padding * 2.0 }
+    let fit = geo.js.min(order.room.width / plan.width, order.room.height / plan.height)
+    if !order.fills { fit = geo.js.min(fit, 1.0) }
+    let size = geo.Size { width: plan.width * fit, height: plan.height * fit }
+    plan.scale *= fit * density
+    plan.width *= fit * density
+    plan.height *= fit * density
+    let padding = plan.padding
+    let picture = render.ExportPicture.new(plan, order.options, mut fonts, mut cache)
+    let pixels = raster.Pixels.new(picture.width, picture.height)
+    Work { picture: move picture, pixels: move pixels, shown: Shown { size, content, padding } }
+}
+
+/// Puts the picture into the middle of the box it fills. `paint` gets the box of the picture first, to put something
+/// under it.
+fn show_picture(mut ui: widget.Ui, name: str, room: geo.Size, shown: Option<Shown>, version: u64, under: (mut raster.List, geo.Bounds) -> ()) {
+    let key = std.hash.wyhash("$version", if shown is .Some(s) { s.serial } else { 0 })
+    ui.stack(widget.Box { w: .Px(room.width), h: .Px(room.height), role: .Image, name: name.clone() }) { ui =>
+        ui.draw(.Px(room.width), .Px(room.height), key) { list =>
+            let .Some(s) = shown else {
+                under(mut list, geo.Bounds { x1: 0.0, y1: 0.0, x2: 0.0, y2: 0.0 })
+                return
+            }
+            let x = (room.width - s.size.width) / 2.0
+            let y = (room.height - s.size.height) / 2.0
+            let place = geo.Bounds { x1: x, y1: y, x2: x + s.size.width, y2: y + s.size.height }
+            under(mut list, place)
+            list.image(s.image, geo.Bounds { x1: 0.0, y1: 0.0, x2: s.pixels.width, y2: s.pixels.height }, place, 1.0, true)
+        }
+    }
+}

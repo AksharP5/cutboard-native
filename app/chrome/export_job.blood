@@ -1,0 +1,150 @@
+/// How far the pictures are that are being saved. Port of `components/PngExportButton.tsx`.
+namespace chrome
+
+@derive(Copy, Eq, Show)
+enum PngPhase { Idle, Choosing, Encoding, Finishing, QuickSuccess, Success }
+
+/// A PNG on its way into a file.
+@derive(Copy)
+struct PngJob {
+    /// The request it was asked for with, which its answers carry.
+    id: Option<u32> = .None
+    phase: PngPhase = .Idle
+    /// When there was a file to write to, or the time the success began.
+    since: f64 = 0.0
+    /// How much is drawn, once the window has said so.
+    done: Option<f64> = .None
+    percent: f64 = 0.0
+    /// It takes long enough to offer going on without the dialog.
+    can_hide: bool = false
+    is_stopped: bool = false
+    /// Saving the drawing's own file again, not an export.
+    is_save: bool = false
+}
+
+/// Saves that are quicker than this go straight to the check mark, or show nothing at all.
+priv const QUICK_EXPORT: f64 = 200.0
+priv const QUICK_SAVE: f64 = 300.0
+
+fn PngJob.is_shown(j: PngJob) -> bool { !(j.phase is .Idle | .Choosing) }
+fn PngJob.is_success(j: PngJob) -> bool { j.phase is .Success | .QuickSuccess }
+priv fn PngJob.quick(j: PngJob) -> f64 { if j.is_save { QUICK_SAVE } else { QUICK_EXPORT } }
+
+fn PngJob.end(mut j: PngJob) { j = PngJob { is_save: j.is_save } }
+
+/// Moves on with the time. Call it whenever the job is described.
+fn PngJob.follow(mut j: PngJob, now: f64, mut ui: widget.Ui) {
+    let age = now - j.since
+    match j.phase {
+        .Encoding | .Finishing => {
+            let done = j.done ?? 1.0 - std.f64.exp(-age / 1500.0)
+            j.percent = geo.js.max(j.percent, geo.js.round(done * 90.0))
+            if j.done is .Some(d) && d >= 1.0 { j.phase = .Finishing }
+            if j.phase is .Finishing { j.percent = 90.0 }
+            let part = j.done
+            if age >= 1000.0 && part is .Some(d) { if d < 0.2 { j.can_hide = true } }
+            if age >= 3000.0 && (part ?? 0.0) <= 0.66 || age >= 5000.0 { j.can_hide = true }
+            let _ = ui.timer(ui.id("png ${j.id ?? 0} ${(age / 80.0).to_u64()}"), 80.0)
+        }
+        .Success | .QuickSuccess => {
+            j.percent = 100.0
+            let left = (if j.phase is .QuickSuccess { 830.0 } else { 1050.0 }) - age
+            if left <= 0.0 { j.end() } else { let _ = ui.timer(ui.id("png success"), left) }
+        }
+        _ => {}
+    }
+}
+
+/// Whether the ring shows yet, rather than the button as it was.
+fn PngJob.has_ring(j: PngJob, now: f64) -> bool { j.is_success() || j.phase is .Encoding | .Finishing && now - j.since >= j.quick() }
+
+/// Watches what the editor asks of the window.
+fn Parts.watch_request(mut p: Parts, r: editor.Request) {
+    let .Export(x) = r else { return }
+    if x.to is .Clipboard || !(x.kind is .Png) { return }
+    if p.exporting.job.id == .Some(x.id) {
+        p.exporting.job = PngJob { id: .Some(x.id), phase: .Encoding, since: p.now }
+    } else {
+        p.exporting.save = PngJob { id: .Some(x.id), phase: .Encoding, since: p.now, is_save: true }
+    }
+}
+
+/// Watches what the window answers.
+fn Parts.watch_reply(mut p: Parts, event: editor.Event) {
+    let .Reply(reply) = event else { return }
+    match reply {
+        .SavePath { id, path } => { if path.is_none() && p.exporting.job.id == .Some(id) { p.exporting.job.end() } }
+        .Saved { id, outcome } => {
+            if p.exporting.copy is .Running { id: copying, .. } {
+                if copying == id {
+                    p.exporting.copy = if outcome is .Done { .Copied { at: p.now } } else { .Idle }
+                    p.exporting.prompt = .None
+                }
+            }
+            let now = p.now
+            for is_save in [false, true] {
+                let j = if is_save { p.exporting.save } else { p.exporting.job }
+                if j.id != .Some(id) { continue }
+                let is_quick = now - j.since < j.quick()
+                if outcome is .Exists {
+                    j.phase = .Choosing
+                } else if outcome is .Done && !j.is_stopped && !(is_quick && is_save) {
+                    j.phase = if is_quick { .QuickSuccess } else { .Success }
+                    j.since = now
+                } else {
+                    j.end()
+                }
+                if is_save { p.exporting.save = j } else { p.exporting.job = j }
+            }
+        }
+        .Confirmed { id, is_confirmed } => { if !is_confirmed && p.exporting.job.id == .Some(id) { p.exporting.job.end() } }
+        .Failed { id, .. } => {
+            if p.exporting.job.id == .Some(id) { p.exporting.job.end() }
+            if p.exporting.save.id == .Some(id) { p.exporting.save.end() }
+        }
+        _ => {}
+    }
+}
+
+/// How much of the picture asked for with `Request.Export` is drawn, from 0 to 1. Call it after every step. Returns
+/// false when the person stopped it: leave the file as it was then and answer `Saved` with `Stopped`.
+pub fn Chrome.export_progress(mut c: Chrome, id: u32, done: f64) -> bool {
+    for is_save in [false, true] {
+        let j = if is_save { c.parts.exporting.save } else { c.parts.exporting.job }
+        if j.id != .Some(id) { continue }
+        if j.is_stopped { return false }
+        j.done = .Some(done)
+        if is_save { c.parts.exporting.save = j } else { c.parts.exporting.job = j }
+        c.is_behind = true
+    }
+    true
+}
+
+/// `ProgressRing` in the corner, for what goes on without the dialog.
+fn describe_png_jobs(mut p: Parts, mut ui: widget.Ui) {
+    let has_dialog = p.exporting.is_open
+    for is_save in [false, true] {
+        let j = if is_save { p.exporting.save } else { p.exporting.job }
+        j.follow(p.now, mut ui)
+        if j.is_shown() && j.has_ring(p.now) && (is_save || !has_dialog) {
+            let name = if j.is_success() {
+                p.t(if is_save { "toast.fileSaved" } else { "imageExportDialog.pngExported" })
+            } else if j.phase is .Finishing {
+                p.t(if is_save { "progressDialog.title" } else { "imageExportDialog.finishingPng" })
+            } else {
+                p.t(if is_save { "imageExportDialog.cancelPngSave" } else { "imageExportDialog.cancelPng" })
+            }
+            let side = ui.metrics.large_button
+            ui.row(key: "ring $is_save", w: .Px(side), h: .Px(side), justify: .Center) { ui =>
+                if ui.progress_ring(name, j.percent / 100.0, icon: .Some(widget.Icon.Download), can_stop: j.phase is .Encoding) { j.stop() }
+            }
+            ui.tooltip(name, delay: TITLE_DELAY)
+        }
+        if is_save { p.exporting.save = j } else { p.exporting.job = j }
+    }
+}
+
+fn PngJob.stop(mut j: PngJob) {
+    j.is_stopped = true
+    j.phase = .Idle
+}
