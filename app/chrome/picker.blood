@@ -253,19 +253,6 @@ priv fn color_block(mut ui: widget.Ui, color: raster.Color, side: f64) {
     } }
 }
 
-/// The white panel beside a control: `PropertiesPopover`. It stays until something else closes it.
-fn properties_popover(mut p: Parts, mut ui: widget.Ui, anchor: u64, name: str, pad: f64 = 12.0, body: (mut widget.Ui) -> ()) {
-    let is_portrait = p.device.is_phone() && !p.device.is_landscape
-    let look = widget.Style { base: widget.Look { fill: ui.theme.island_bg }, radii: raster.Radii.all(8.0), shadow: .Island }
-    let float = widget.Float {
-        anchor, side: if is_portrait { .Below } else { .Right }, align: if is_portrait { .Center } else { .Start }
-        gap: 30.0, shift: if is_portrait { 8.0 } else { -16.0 }, margin: 0.0, z: 3, arrow: true, dismiss: false
-    }
-    let _ = ui.float(true, float, widget.Box { key: "popover", role: .Dialog, name: name.clone(), style: .Some(look) }) { ui =>
-        ui.scroll(widget.Box { key: "inside", pad: widget.Pad.all(pad), shrink: true }, false, body)
-    }
-}
-
 priv fn heading(mut ui: widget.Ui, words: str) { ui.row(pad: widget.Pad.xy(8.0, 0.0)) { ui => ui.text(words, size: 12.0) } }
 
 /// `ColorPickerPopupContent`.
@@ -350,21 +337,10 @@ priv fn Swatches.swatch(s: Swatches, mut p: Parts, mut ui: widget.Ui, o: Offer) 
         is_clicked = ui.swatch(o.name, color_of(o.color), size: .Large, is_on: o.is_on, hotkey: if s.has_keys { o.key.clone() } else { "" }, roves: true)
         ui.tooltip(o.title, delay: TITLE_DELAY)
         if s.strip != 0 { ui.drag_onto(s.strip, value_of(o.color)) }
-        if o.is_on && p.picker.section == o.section { p.picker.focus(mut ui, ui.last(), p.clicked_with is .None) }
+        if o.is_on && p.picker.section == o.section { focus_when_there(mut ui, mut p.picker.must_focus, ui.last(), p.clicked_with is .None) }
     }
     if is_clicked { p.picker.section = o.section }
     is_clicked
-}
-
-/// Gives the focus to what the keys go on from, once it is on the screen.
-priv fn PickerState.focus(mut s: PickerState, mut ui: widget.Ui, id: u64, is_visible: bool) {
-    if !s.must_focus { return }
-    if ui.rect(id) is .None {
-        ui.invalidate()
-        return
-    }
-    ui.set_focus(id, is_visible)
-    s.must_focus = false
 }
 
 /// `ColorInput`.
@@ -392,7 +368,7 @@ priv fn hex_input(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, k: Pick
                     p.picker.hex_of = ""
                     p.picker.error = ""
                 }
-                if p.picker.section is .Hex { p.picker.focus(mut ui, reply.id, false) }
+                if p.picker.section is .Hex { focus_when_there(mut ui, mut p.picker.must_focus, reply.id, false) }
                 if !p.device.is_phone() {
                     ui.row(pad: widget.Pad { l: 8.0, r: 6.0 }) { ui => ui.separator(length: .Px(20.0), is_upright: true) }
                     eye_dropper_button(mut p, mut e, mut ui, k)
@@ -442,10 +418,11 @@ priv fn top_picks_tip(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, k: 
 }
 
 /// A small hint that may end in a link which takes the changes back. Returns whether that was clicked.
-fn tip(mut p: Parts, mut ui: widget.Ui, words: str, title: str, can_reset: bool) -> bool {
+fn tip(mut p: Parts, mut ui: widget.Ui, words: str, title: str, can_reset: bool, icon: Option<widget.Icon> = .None) -> bool {
     let t = ui.theme
     let is_reset = false
     ui.row(w: .Fill, pad: widget.Pad.xy(8.0, 0.0), wrap: can_reset, line_gap: 0.0) { ui =>
+        if icon is .Some(i) { ui.row(h: .Px(15.4), pad: widget.Pad { r: 4.0 }) { ui => ui.icon(i, size: 13.2, ink: t.gray_60) } }
         if !can_reset {
             ui.text(words, size: 11.0, line: 15.4, ink: t.gray_60, wrap: true)
             return
