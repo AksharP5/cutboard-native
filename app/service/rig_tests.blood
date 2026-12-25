@@ -2,10 +2,10 @@
 namespace service
 
 /// The drawing and everything around it. `home` has the places, `now` goes on with every call.
-linear struct Rig { s: Session, e: editor.Editor, claims: Vec<u64>, home: str, now: f64 }
+linear struct Rig { s: Session, e: editor.Editor, claim: Option<Claim>, home: str, now: f64 }
 
 fn new_home() -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
-    let id = std.enc.hex_str(std.sys.Random.bytes(8) catch { _ => [0u8, 1] })
+    let id = std.enc.hex_str(std.sys.Random.bytes(8) catch { _ => [0u8, 1].to_vec() })
     let home = "/tmp/cutboard-service-$id"
     std.sys.Fs.create_dir_mode(home, 0o700)?
     home
@@ -14,13 +14,24 @@ fn new_home() -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoErro
 fn rig(home: str) -> Rig needs { std.sys.Fs } fails { std.sys.IoError } {
     let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
     Rig {
-        s: Session.new(Places.inside(home), "assets/fonts/bundled.ttc", 1), e: empty_editor(move fonts, 42, 1000.0), claims: [], home: home.clone(), now: 1000.0
+        s: Session.new(Places.inside(home), "assets/fonts/bundled.ttc", 1), e: empty_editor(move fonts, 42, 1000.0), claim: .None, home: home.clone(), now: 1000.0
     }
 }
 
 fn Rig.close(move r: Rig) needs { std.sys.Fs } {
-    let Rig { e, .. } = move r
+    let Rig { e, claim, .. } = move r
+    if move claim is .Some(held) { held.release() }
     e.close().close()
+}
+
+/// Runs a test on a new untitled drawing, and removes everything of it afterwards.
+@inline
+fn on_a_rig(body: |mut Rig| -> () fails E) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { E, std.sys.IoError } {
+    let home = new_home()?
+    defer { let _ = try std.sys.Fs.remove_tree(home) }
+    let r = rig(home)?
+    defer r.close()
+    body(mut r)?
 }
 
 /// Calls a command as a client. The parameters are JSON.
@@ -57,4 +68,32 @@ fn Rig.field(r: Rig, id: str, name: str) -> str {
     at(std.json.Value.parse(element_json(r.e.scene.elements[i])) ?? std.json.Value.Null, name)
 }
 
+/// NaN when the element or the field is missing.
+fn Rig.number(r: Rig, id: str, name: str) -> f64 { (try std.num.parse_f64(r.field(id, name))).ok() ?? std.f64.NAN }
+
+/// The ids of the live elements inside a JSON list.
+fn Rig.quoted(r: Rig) -> str { std.text.join([std.json.Value.Str(x.id.clone()).encode() for x in r.e.scene.elements if !x.is_deleted], ",") }
+
 fn box_at(id: str, x: f64 = 0.0) -> str { "{\"id\":\"$id\",\"type\":\"rectangle\",\"x\":${x.to_i64()},\"y\":0,\"width\":100,\"height\":80}" }
+
+/// Opens a drawing in this rig, keeping its lock until the test ends.
+fn Rig.show(mut r: Rig, path: Option<str>) needs { std.sys.Fs } fails { Failure } {
+    let claim = r.s.open(mut r.e, path, r.now)?
+    let old = std.mem.replace<Option<Claim>>(mut r.claim, .Some(move claim))
+    if move old is .Some(left) { left.release() }
+}
+
+/// Lets time pass, as the window would.
+fn Rig.wait(mut r: Rig, ms: f64) needs { std.sys.Fs } {
+    let until = r.now + ms
+    while r.now < until {
+        let due = r.s.tick(mut r.e, r.now) ?? until
+        r.now = due.max(r.now + 1.0).min(until)
+    }
+    let _ = r.s.tick(mut r.e, r.now)
+}
+
+fn read(path: str) -> str needs { std.sys.Fs } { (try std.sys.Fs.read_text(path)).ok() ?? "" }
+
+/// A drawing in a file, with a field that Cutboard doesn't know.
+fn drawing(elements: str) -> str { "{\"type\":\"excalidraw\",\"version\":2,\"source\":\"test\",\"elements\":[$elements],\"appState\":{\"viewBackgroundColor\":\"#fffce8\"},\"files\":{},\"theirs\":{\"keep\":true}}" }

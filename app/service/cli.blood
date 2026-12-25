@@ -1,0 +1,400 @@
+/// The command line. One program is the window, the commands and the MCP server; `start` does everything but the window.
+namespace service
+
+pub enum Start {
+    /// Everything is done; exit with this.
+    Done(u8)
+    Window(OpenWindow)
+}
+
+/// The window to open.
+pub struct OpenWindow {
+    /// The drawing, or none for the untitled one.
+    pub file: Option<str> = .None
+    /// The element to select and look at once it is open: pass it to `Session.go_to`.
+    pub link: Option<str> = .None
+    /// Where the socket has to be, for `open_door`.
+    pub socket: Option<str> = .None
+}
+
+priv const ALIASES: [(str, str); 10] = [
+    ("state", "get_state"), ("scene", "get_scene"), ("selection", "get_selection"), ("tools", "commands"), ("create", "create_elements")
+    ("update", "update_elements"), ("delete", "delete_elements"), ("text", "add_text"), ("open", "import_file"), ("export", "export_file")
+]
+
+priv const USAGE: str = "Usage: cutboard [--file PATH] [--socket PATH] COMMAND [JSON | @FILE | -]
+
+  FILE                        Open a drawing in a window
+  gui                         Open the window (default)
+  file:///ABSOLUTE_PATH       Open a local drawing from its file association
+  cutboard-native://element…  Open a local element or group link
+  serve                       Keep a drawing open for others without a window
+  mcp                         Serve MCP tools over stdin/stdout
+  rpc                         Keep one connection for NDJSON stdin/stdout
+  commands                    List every available command and its JSON schema
+  help [COMMAND]              Show usage or a command's schema
+  call METHOD [JSON]          Call any command
+  METHOD [JSON]               Call a command directly
+
+Aliases: state, scene, selection, tools, create, update, delete, text, open, export.
+Use @PATH to read JSON from a file, or - to read JSON from stdin.
+--json prints compact JSON. --no-start requires a Cutboard that is already running.
+
+Commands go to the window that has the drawing. When there is none they change the file itself, and save it.
+Undo, the selection and what is being typed last as long as a window, serve, rpc or mcp has the drawing open.
+
+Examples:
+  cutboard create '{\"elements\":[{\"type\":\"rectangle\",\"x\":100,\"y\":100,\"width\":200,\"height\":120}]}'
+  cutboard text '{\"text\":\"Hello\",\"x\":120,\"y\":140}'
+  cutboard call batch @edits.json
+  cutboard export '{\"path\":\"drawing.svg\",\"format\":\"svg\"}'
+  cutboard --file drawing.excalidraw mcp
+  cutboard --file drawing.excalidraw rpc < requests.ndjson
+"
+
+priv struct Words { rest: Vec<str> = [], file: Option<str> = .None, socket: Option<str> = .None, is_json: bool = false, is_attached: bool = false, wants_help: bool = false, wants_version: bool = false }
+
+/// Does what the arguments ask, without the name of the program. `font_path` is where `bundled.ttc` is.
+pub fn start(args: [str], version: str, font_path: str) -> Start
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+{
+    let done = try run_words(args, version, font_path)
+    match move done {
+        .Ok(then) => then
+        .Err(why) => {
+            // Mistakes in the arguments have no code.
+            std.sys.Stdio.eprintln(if why.code == "" { "cutboard: ${why.message}" } else { "cutboard: ${why.code}: ${why.message}" })
+            .Done(1)
+        }
+    }
+}
+
+priv fn misuse(message: str) -> Failure { failure("", message) }
+
+priv fn read_words(args: [str]) -> Words fails { Failure } {
+    let w = Words {}
+    let i: u64 = 0
+    while i < args.len() {
+        let word = args[i].clone()
+        let value: Option<str> = .None
+        if word.starts_with("--") { if (try word.find("=")) is .Ok(at) {
+            value = .Some(word[at + 1..].clone())
+            word = word[..at].clone()
+        } }
+        i += 1
+        match word {
+            "--file" | "-f" | "--socket" => {
+                if value.is_none() && i < args.len() {
+                    value = .Some(args[i].clone())
+                    i += 1
+                }
+                let path = value ?? fail misuse("$word needs a path.")
+                if path == "" { fail misuse("$word needs a path.") }
+                if word == "--socket" { w.socket = .Some(path) } else { w.file = .Some(path) }
+            }
+            "--json" => { w.is_json = true }
+            "--no-start" => { w.is_attached = true }
+            "--wait-ready" => {}
+            "--help" | "-h" => { w.wants_help = true }
+            "--version" | "-v" => { w.wants_version = true }
+            "--" => {
+                for j in i..args.len() { w.rest.push(args[j].clone()) }
+                return w
+            }
+            _ => {
+                if word.starts_with("-") && word != "-" { fail misuse("Unknown option $word. Run cutboard help.") }
+                w.rest.push(word)
+            }
+        }
+    }
+    w
+}
+
+priv fn run_words(args: [str], version: str, font_path: str) -> Start
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+    fails { Failure }
+{
+    let w = read_words(args)?
+    if w.wants_version {
+        print_line("cutboard $version")
+        return .Done(0)
+    }
+    let command = if w.rest.is_empty() { "gui" } else { w.rest[0].clone() }
+    let rest = if w.rest.is_empty() { [] } else { w.rest[1..].to_vec() }
+    if w.wants_help || (command == "help" && rest.is_empty()) {
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(USAGE))
+        return .Done(0)
+    }
+    let o = Whereabouts {
+        places: Places.find(), font_path: font_path.clone(), is_attached: w.is_attached
+        file: if w.file is .Some(path) { .Some(whole_name(path)?) } else { .None }
+        socket: if w.socket is .Some(path) { .Some(whole_name(path)?) } else { .None }
+    }
+    if is_link(command) {
+        if rest.len() > 0 { fail misuse("A URL must be the only argument.") }
+        return open_link(o, command)?
+    }
+    match command {
+        "gui" => {
+            if rest.len() > 0 { fail misuse("Use cutboard FILE to open a drawing.") }
+            return open_window(o, .None)
+        }
+        "mcp" => {
+            if rest.len() > 0 { fail misuse("mcp takes no arguments. Use --file or --socket to choose a drawing.") }
+            serve_mcp(move o, version)
+        }
+        "rpc" => {
+            if rest.len() > 0 { fail misuse("rpc reads requests from stdin and takes no arguments.") }
+            serve_rpc(move o)
+        }
+        "serve" => {
+            if rest.len() > 0 { fail misuse("serve takes no arguments.") }
+            serve_drawing(o, w.is_json)?
+        }
+        "help" => {
+            if rest.len() != 1 { fail misuse("Usage: cutboard help COMMAND") }
+            let commands = Commands.new()
+            let name = full_name(rest[0])
+            let at = commands.find(name) ?? fail misuse("Unknown command $name. Run cutboard commands to list them.")
+            let out = std.json.Writer.new()
+            commands.list[at].write(mut out)
+            print_result((move out).finish(), w.is_json)
+        }
+        "commands" | "tools" if rest.is_empty() => {
+            let out = std.json.Writer.with_capacity(65536)
+            out.begin_object()
+            Commands.new().manifest(true, mut out, "commands")
+            out.end_object()
+            print_result((move out).finish(), w.is_json)
+        }
+        _ => {
+            let is_call = command == "call"
+            if is_call && rest.is_empty() { fail misuse("Usage: cutboard call METHOD [JSON | @FILE | -]") }
+            if !is_call && rest.is_empty() && w.file.is_none() && looks_like_file(command) {
+                return open_window(o.on(whole_name(command)?), .None)
+            }
+            let method = if is_call { rest[0].clone() } else { full_name(command) }
+            let given = if is_call { rest[1..] } else { rest[0..] }
+            if given.len() > 1 { fail misuse("Pass the parameters as one JSON object, @PATH, or - for stdin.") }
+            let params = whole_paths(method, read_params(if given.len() == 1 { given[0] } else { "{}" })?)
+            print_result(call_command(o, method, move params)?, w.is_json)
+        }
+    }
+    .Done(0)
+}
+
+priv fn full_name(word: str) -> str {
+    for (short, long) in ALIASES { if short == word { return long.clone() } }
+    word.clone()
+}
+
+priv fn whole_name(path: str) -> str needs { std.sys.Fs } fails { Failure } { whole_path(path) catch { why => fail failure("UNREADABLE", "$why") } }
+
+/// A word that can't be a command, because commands have no dots or slashes.
+priv fn looks_like_file(word: str) -> bool { word.contains(".") || word.contains("/") || word.contains("\\") }
+
+/// Sends a call to who has the drawing, or carries it out on the file.
+priv fn call_command(o: Whereabouts, method: str, move params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { Failure }
+{
+    if o.reach() is .Some(wire) {
+        let answer = try wire.ask(method, params.encode(), o.file)
+        wire.close()
+        // Refused before anything happened: the drawing just moved on to somebody else.
+        if !(answer is .Err(why) && why.code == "RELEASED") { return (move answer)? }
+    }
+    if o.is_attached { fail not_attached(o) }
+    let done = try call_alone(o, method, params.clone())
+    if done is .Err(why) && why.code == "BUSY" {
+        // Somebody opened it meanwhile.
+        if o.reach() is .Some(wire) {
+            let answer = try wire.ask(method, params.encode(), o.file)
+            wire.close()
+            return (move answer)?
+        }
+    }
+    (move done)?
+}
+
+priv fn read_params(word: str) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let text = if word == "-" {
+        let all = std.bytes.Bytes.new()
+        while ((try std.sys.Stdio.read_in(mut all)).ok() ?? 0) > 0 {}
+        std.text.from_utf8_lossy(all.view_of())
+    } else if word.starts_with("@") {
+        let path = word[1..].clone()
+        std.sys.Fs.read_text(path) catch { _ => fail misuse("Could not read the parameters from $path.") }
+    } else { word.clone() }
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail misuse("Command parameters must be a JSON object, and this isn't JSON: ${text[..text.floor_char_boundary(std.num.min(text.len(), 80))]}") }
+    if !(v is .Object { .. }) { fail misuse("Command parameters must be a JSON object.") }
+    v
+}
+
+/// Files are named from the folder of the caller, which the process with the drawing doesn't know.
+fn whole_paths(method: str, params: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    let .Object { keys, values } = params else { return params.clone() }
+    let folder = (try std.sys.Fs.resolve(".")).ok() ?? "/"
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let v = values[i]
+        let changed: Option<std.json.Value> = if keys[i] == "path" && v is .Str { value } {
+            if value == "" { .None } else { .Some(.Str(std.path.normalize(join(folder, value)))) }
+        } else if keys[i] == "paths" && method == "add_images" && v.is_array() {
+            .Some(json_list([if v.at_view(j) is .Some(x) { whole_word(folder, x) } else { std.json.Value.Null } for j in 0..v.len()]))
+        } else if keys[i] == "commands" && method == "batch" && v.is_array() {
+            .Some(json_list([if v.at_view(j) is .Some(x) { whole_step(x) } else { std.json.Value.Null } for j in 0..v.len()]))
+        } else { .None }
+        out.push(keys[i], changed ?? v.clone())
+    }
+    (move out).finish()
+}
+
+priv fn json_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let held = std.buf.new<std.json.Value>()
+    for x in items { held.push(x.clone()) }
+    .List { items: move held }
+}
+
+priv fn whole_word(folder: str, v: std.json.Value) -> std.json.Value {
+    if v is .Str { value } { if value != "" { return .Str(std.path.normalize(join(folder, value))) } }
+    v.clone()
+}
+
+/// A command of a batch.
+priv fn whole_step(v: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    let .Object { keys, values } = v else { return v.clone() }
+    let method = text_of_field(v, "method")
+    let out = std.json.object()
+    for i in 0..keys.len() { out.push(keys[i], if keys[i] == "params" { whole_paths(method, values[i]) } else { values[i].clone() }) }
+    (move out).finish()
+}
+
+/// `serve`: says where the drawing can be reached, and stays until it is asked to end.
+priv fn serve_drawing(o: Whereabouts, is_json: bool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+    fails { Failure }
+{
+    if o.reach() is .Some(wire) {
+        let answer = try wire.ask("ping", "{}", o.file)
+        wire.close()
+        print_result((move answer)?, is_json)
+        return
+    }
+    if o.is_attached { fail not_attached(o) }
+    let opened: std.sync.Channel<std.Result<str, Failure>> = std.sync.Channel.unbounded<std.Result<str, Failure>>()
+    let failed: Option<Failure> = scope {
+        let says = fork { say_opened(o, opened, is_json) }
+        let _ = hold_drawing(o, opened, true)
+        opened.close()
+        says.join_ok()
+    }
+    std.sync.Channel.release(move opened)
+    if failed is .Some(why) { fail why }
+}
+
+priv fn say_opened(o: Whereabouts, opened: std.sync.Channel<std.Result<str, Failure>>, is_json: bool) -> Option<Failure>
+    needs { std.sys.Net, std.sys.Unix, std.sys.Stdio }
+{
+    let heard = (try opened.recv()).ok() ?? return .None
+    let address = match heard { .Ok(a) => a, .Err(why) => return .Some(why) }
+    let reached = try Wire.open(address)
+    let .Ok(wire) = move reached else { return .None }
+    let answer = try wire.ask("ping", "{}")
+    wire.close()
+    if answer is .Ok(text) { print_result("{\"address\":${std.json.Value.Str(address).encode()},${text[1..]}", is_json) }
+    .None
+}
+
+priv fn is_link(word: str) -> bool {
+    let lower = std.text.lower(word)
+    lower.starts_with("file:") || lower.starts_with("cutboard-native:") || lower.contains("://")
+}
+
+/// A file or element link that somebody clicked. Links come from anywhere, so nothing about them is taken for granted.
+priv fn open_link(o: Whereabouts, text: str) -> Start needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } fails { Failure } {
+    let link: Option<DeepLink> = if is_deep_link(text) { .Some(parse_deep_link(text)?) } else { .None }
+    let file = whole_name(if link is .Some(l) { l.document } else { file_of_url(text)? })?
+    if o.file is .Some(named) { if named != file { fail misuse("The document of the URL isn't that of --file. Open the link without --file.") } }
+    if link is .Some(l) {
+        let ReadDrawing { document, .. } = read_drawing(o.places, file)?
+        if !document.elements.any({ x => !x.is_deleted && l.is_for(x) }) {
+            fail failure("NOT_FOUND", "The linked ${if l.is_group { "group" } else { "element" }} ${l.id} does not exist in $file.")
+        }
+    }
+    open_window(o.on(file), if link is .Some(l) { .Some(l.text()) } else { .None })
+}
+
+fn DeepLink.is_for(l: DeepLink, x: model.Element) -> bool { if l.is_group { x.group_ids.any({ g => g == l.id }) } else { x.id == l.id } }
+
+/// The path in `file:///…`.
+priv fn file_of_url(text: str) -> str fails { Failure } {
+    if !std.text.lower(text).starts_with("file:///") { fail misuse("Only file:/// and cutboard-native:// links can be opened, and files must be on this computer.") }
+    if text.contains("?") || text.contains("#") { fail misuse("The URL of a drawing has no query or fragment.") }
+    let path = ""
+    std.enc.push_percent_decode(mut path, text[7..]) catch { _ => fail misuse("The URL is not valid: $text") }
+    if path.contains("\0") { fail misuse("The URL of a drawing must not contain null characters.") }
+    if std.os.target() is .Windows && path.len() > 2 && path.byte(2) == ':' { path[1..].clone() } else { path }
+}
+
+/// Brings the window that has the drawing to the front, or says that one has to be opened.
+priv fn open_window(o: Whereabouts, link: Option<str>) -> Start needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    if raise_other(o.places, o.file, std.sys.Env.var("XDG_ACTIVATION_TOKEN"), link) { return .Done(0) }
+    .Window(OpenWindow { file: o.file.clone(), link: link.clone(), socket: o.socket.clone() })
+}
+
+/// Prints a JSON result for people, or on one line for programs.
+priv fn print_result(json: str, is_compact: bool) needs { std.sys.Stdio } { print_line(if is_compact { json } else { indented(json) }) }
+
+/// As `JSON.stringify(value, null, 2)` would write it.
+priv fn indented(json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(json.len() * 2)
+    let text: [u8] = std.bytes.of_str(json)
+    let depth: u64 = 0
+    let is_inside = false
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text[i]
+        if is_inside {
+            out.push_byte(b)
+            if b == '\\' && i + 1 < text.len() {
+                i += 1
+                out.push_byte(text[i])
+            } else if b == '"' { is_inside = false }
+            i += 1
+            continue
+        }
+        match b {
+            '"' => { is_inside = true; out.push_byte(b) }
+            '{' | '[' => {
+                out.push_byte(b)
+                let next = if i + 1 < text.len() { text[i + 1] } else { 0 }
+                if next == '}' || next == ']' {
+                    out.push_byte(next)
+                    i += 1
+                } else {
+                    depth += 1
+                    push_line(mut out, depth)
+                }
+            }
+            '}' | ']' => {
+                depth = if depth > 0 { depth - 1 } else { 0 }
+                push_line(mut out, depth)
+                out.push_byte(b)
+            }
+            ',' => {
+                out.push_byte(b)
+                push_line(mut out, depth)
+            }
+            ':' => out.push_str(": ")
+            ' ' | '\n' | '\r' | '\t' => {}
+            _ => out.push_byte(b)
+        }
+        i += 1
+    }
+    out.into_str() ?? json.clone()
+}
+
+priv fn push_line(mut out: std.bytes.Bytes, depth: u64) {
+    out.push_byte(10)
+    for _ in 0..depth { out.push_str("  ") }
+}

@@ -1,0 +1,104 @@
+/// Diagrams, charts, pictures and text sessions by commands.
+namespace service
+
+test "a diagram and a chart become shapes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let made = r.ask("import_mermaid", "{\"definition\":\"flowchart LR\\n  A[Start] --> B[End]\"}")?
+            assert at(made, "editable") == "true"
+            let texts = r.ask("get_scene", "{\"type\":\"text\"}")?.encode()
+            assert texts.contains("Start") && texts.contains("End")
+            let _ = r.ask("undo")?
+            assert r.live() == ""
+            assert r.refused("import_mermaid", "{\"definition\":\"flowchart LR\\n A -->\"}") != "" && r.live() == ""
+
+            let table = r.ask("paste", "{\"text\":\"Month\\tSales\\nJan\\t10\\nFeb\\t30\\nMar\\t20\"}")?
+            assert at(table, "ids") == "[]" && at(table, "chartTypes").contains("bar")
+            assert at(r.ask("chart_preview", "{\"type\":\"bar\"}")?, "svg").starts_with("<svg")
+            let _ = r.ask("chart_insert", "{\"type\":\"bar\",\"dialogId\":\"${at(table, "dialogId")}\"}")?
+            assert r.ask("get_scene", "{\"type\":\"text\"}")?.encode().contains("Feb")
+            assert r.refused("chart_insert", "{\"type\":\"bar\"}") == "NO_CHART_DIALOG"
+        })?
+    }
+}
+
+test "pictures go in and come out" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let _ = r.ask("create_elements", "{\"elements\":[{\"id\":\"a\",\"type\":\"rectangle\",\"x\":0,\"y\":0,\"width\":60,\"height\":40,\"backgroundColor\":\"#ff0000\",\"fillStyle\":\"solid\",\"strokeColor\":\"#ff0000\"}]}")?
+            let shot = r.ask("export_file", "{\"format\":\"png\"}")?
+            assert at(shot, "data").starts_with("iVBORw0KGgo")
+            let _ = r.ask("export_file", "{\"format\":\"png\",\"path\":\"${r.home}/a.png\"}")?
+            assert at(r.ask("export_file", "{\"format\":\"svg\"}")?, "data").starts_with("<svg")
+            assert at(r.ask("export_file", "{\"format\":\"excalidraw\"}")?, "data").contains("\"rectangle\"")
+
+            let placed = r.ask("add_images", "{\"paths\":[\"${r.home}/a.png\",\"${r.home}/none.png\"],\"x\":400,\"y\":0}")?
+            assert at(placed, "warnings.0").contains("none.png")
+            let id = at(placed, "ids.0")
+            assert r.field(id, "type") == "image" && r.number(id, "width") > r.number(id, "height")
+            let whole = r.number(id, "width")
+            let _ = r.ask("undo")?
+            assert r.live() == "a"
+            let again = at(r.ask("paste_image", "{\"mimeType\":\"image/png\",\"data\":\"${at(shot, "data")}\"}")?, "ids.0")
+            assert r.field(again, "type") == "image" && whole > 0.0
+            // Its bytes are in what is saved.
+            assert r.ask("get_state")?.encode().contains("data:image/png;base64,iVBORw0KGgo")
+        })?
+    }
+}
+
+test "a text session belongs to one client and is one step" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let begun = r.ask("begin_text_edit", "{\"x\":100,\"y\":100}", 7)?
+            let session = at(begun, "sessionId")
+            let id = at(begun, "elementId")
+            let _ = r.ask("update_text", "{\"sessionId\":\"$session\",\"text\":\"Hel\"}", 7)?
+            let _ = r.ask("update_text", "{\"sessionId\":\"$session\",\"text\":\"Hello\"}", 7)?
+            assert r.refused("update_text", "{\"sessionId\":\"$session\",\"text\":\"no\"}", 8) == "TEXT_SESSION_CONFLICT"
+            assert r.refused("create_elements", "{\"elements\":[${box_at("a")}]}", 8) == "BUSY"
+            let _ = r.ask("finish_text_edit", "{\"sessionId\":\"$session\"}", 7)?
+            assert r.field(id, "text") == "Hello"
+            let _ = r.ask("undo")?
+            assert r.live() == ""
+
+            // A client that goes away leaves what it typed.
+            let left = r.ask("begin_text_edit", "{\"x\":100,\"y\":100}", 9)?
+            let _ = r.ask("update_text", "{\"sessionId\":\"${at(left, "sessionId")}\",\"text\":\"left\"}", 9)?
+            r.s.forget_client(mut r.e, 9, r.now)
+            assert r.field(at(left, "elementId"), "text") == "left"
+            let _ = r.ask("create_elements", "{\"elements\":[${box_at("a")}]}", 8)?
+        })?
+    }
+}
+
+test "drawing with the pointer and picking tools" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let _ = r.ask("set_tool", "{\"tool\":\"rectangle\"}")?
+            for (phase, x, y) in [("down", 100u64, 100u64), ("move", 150, 140), ("move", 300, 200), ("up", 300, 200)] {
+                let _ = r.ask("canvas_input", "{\"event\":{\"type\":\"pointer\",\"phase\":\"$phase\",\"x\":$x,\"y\":$y}}")?
+            }
+            let id = r.live()
+            assert r.field(id, "type") == "rectangle" && r.field(id, "width") == "200" && r.field(id, "height") == "100"
+            assert at(r.ask("get_selection")?, "ids.0") == id
+            let _ = r.ask("run_action", "{\"name\":\"deleteSelectedElements\"}")?
+            assert r.live() == ""
+            let _ = r.ask("undo")?
+            assert r.live() == id
+        })?
+    }
+}
+
+test "a client can hand in a generated page for a frame" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let _ = r.ask("create_elements", "{\"elements\":[{\"id\":\"f\",\"type\":\"magicframe\",\"x\":0,\"y\":0,\"width\":400,\"height\":300}]}")?
+            let job = r.ask("generation_begin", "{\"frameId\":\"f\"}")?
+            let id = at(job, "jobId")
+            let _ = r.ask("generation_partial", "{\"jobId\":\"$id\",\"html\":\"<p>\"}")?
+            let _ = r.ask("generation_finish", "{\"jobId\":\"$id\",\"result\":{\"status\":\"done\",\"html\":\"<p>Hi</p>\"}}")?
+            assert r.field(at(job, "iframeId"), "customData.generationData.html") == "<p>Hi</p>"
+        })?
+    }
+}
