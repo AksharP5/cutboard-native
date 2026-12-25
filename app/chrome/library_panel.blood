@@ -1,0 +1,424 @@
+/// The library in the sidebar. Port of `components/LibraryMenu*.tsx` and `components/LibraryUnit.tsx`; `editor` keeps
+/// the items and does with them what is asked here.
+namespace chrome
+
+@derive(std.Default)
+pub struct LibraryPanel {
+    priv query: str = ""
+    /// The chosen items, by id.
+    priv selected: Vec<str> = []
+    /// Where a range chosen with Shift starts.
+    priv last: Option<str> = .None
+    priv is_menu_open: bool = false
+    priv is_removing: bool = false
+    /// The items there are, in the order they are shown: those of the person, then the published ones. With a query
+    /// only the ones it finds.
+    priv listed: Vec<u32> = []
+    priv own: u64 = 0
+    /// What `listed` was made from.
+    priv seen: u64 = 0
+    /// Stands for the selection on the canvas, which can be added; 0 without one.
+    priv pending: u64 = 0
+    priv dragged: Option<Carried> = .None
+    priv field: u64 = 0
+}
+
+/// An item on its way to the canvas.
+@derive(Copy)
+priv struct Carried { item: u64, x: f64, y: f64 }
+
+priv const UNIT: f64 = 55.0
+priv const UNIT_GAP: f64 = 16.0
+/// How wide the items may be together, beside the scroll bar.
+priv const ITEMS_WIDTH: f64 = 265.0
+priv const HEADING_HEIGHT: f64 = 23.0
+/// Where the site finds its way back to this app: the address its links to install a library start with.
+priv const LIBRARY_RETURN: str = "cutboard-native://library"
+priv const LIBRARY_SITE: str = "https://libraries.excalidraw.com"
+
+/// Which items there are to show. Only looks again when the library or the query changed.
+priv fn LibraryPanel.list(mut l: LibraryPanel, e: editor.Editor) {
+    let query = deburr(std.text.lower(l.query.trim()))
+    let seen = std.hash.wyhash(query, e.library.len())
+    for item in e.library { seen = std.hash.mix64(seen ^ std.hash.wyhash(item.id, if item.status is .Published { 1 } else { 0 })) }
+    if seen == l.seen { return }
+    l.seen = seen
+    l.listed.clear()
+    l.own = 0
+    if !query.is_empty() {
+        for i in 0..e.library.len() {
+            if e.library[i].name is .Some(name) { if deburr(std.text.lower(name)).contains(query) { l.listed.push(i.to_u32()) } }
+        }
+        return
+    }
+    for published in [false, true] {
+        for i in 0..e.library.len() { if (e.library[i].status is .Published) == published { l.listed.push(i.to_u32()) } }
+        if !published { l.own = l.listed.len() }
+    }
+    l.selected.retain { id => e.library.any({ item => item.id == id }) }
+}
+
+/// What is selected on the canvas, once the pointer has let go of it.
+priv fn LibraryPanel.follow_selection(mut l: LibraryPanel, mut e: editor.Editor) {
+    if !(e.state.cursor_button is .Up) || !(e.state.active_tool.ty is .Selection) { return }
+    l.pending = 0
+    if e.state.selected_element_ids.is_empty() { return }
+    for i in pending_elements(mut e) { l.pending = std.hash.mix64(l.pending ^ std.hash.wyhash(e.scene.elements[i].id, e.scene.elements[i].version_nonce.to_u64())) | 1 }
+}
+
+priv fn pending_elements(mut e: editor.Editor) -> Vec<u64> { e.selection(model.SelectionOptions { include_bound_text_element: true, include_elements_in_frames: true }) }
+
+fn describe_library(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, is_new: bool) {
+    let l = std.mem.take(mut p.sidebar.library)
+    l.follow_selection(mut e)
+    let is_empty = e.library.is_empty() && l.pending == 0
+    if is_empty { l.query = "" }
+    ui.row(w: .Fill, h: .Px((if p.device.is_phone() { ui.metrics.button } else { ui.metrics.large_button }) + 24.0), pad: widget.Pad { l: 12.0, t: 16.0, r: 12.0, b: 8.0 }, gap: 8.0, justify: .End) { ui =>
+        if !is_empty {
+            let name = p.t("library.search.inputPlaceholder")
+            let reply = ui.text_field(name, mut l.query, placeholder: name.clone(), h: ui.metrics.large_button, size: 14.0)
+            l.field = reply.id
+            if is_new { ui.set_focus(reply.id, true) }
+        }
+        l.menu(mut p, mut e, mut ui)
+    }
+    l.list(e)
+    if is_empty {
+        ui.column(w: .Fill, grow: 1.0, justify: .Center, pad: widget.Pad { l: 12.0, t: 16.0, r: 16.0, b: 16.0 }) { ui =>
+            ui.text(p.t("library.noItems"), size: 18.0, weight: .Bold, line: 27.0, ink: ui.theme.primary, w: .Fill, align: .Center)
+            ui.block(h: .Px(4.0))
+            library_hint(mut ui, p.t("library.hint_emptyLibrary"))
+            ui.block(h: .Px(24.0))
+            browse_button(mut p, mut e, mut ui)
+            ui.block(h: .Px(16.0))
+        }
+    } else {
+        l.items(mut p, mut e, mut ui)
+        ui.column(w: .Fill, pad: widget.Pad.xy(12.0, 0.0)) { ui =>
+            ui.block(w: .Fill, h: .Px(1.0), style: .Some(widget.Style.fill(ui.theme.sidebar_border, 0.0)))
+            ui.block(h: .Px(16.0))
+            browse_button(mut p, mut e, mut ui)
+        }
+    }
+    p.sidebar.library = move l
+}
+
+/// `LibraryMenuBrowseButton`: the public libraries, in the person's own browser.
+priv fn browse_button(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let t = ui.theme
+    let name = p.t("labels.libraries")
+    let base = widget.Look { fill: t.primary, ink: if t.is_dark { t.gray_100 } else { raster.Color.WHITE } }
+    let hover = widget.Look { fill: t.brand_hover, ..base }
+    let look = widget.Style { base, hover: .Some(hover), press: .Some(widget.Look { fill: t.brand_active, ..base }), focus: .Some(widget.Look { ring: t.brand_hover, ring_width: 1.0, ..base }), radii: raster.Radii.all(8.0) }
+    let h = if p.device.is_phone() { ui.metrics.button } else { ui.metrics.large_button }
+    let b = widget.Box { name: name.clone(), role: .Link, w: .Fill, h: .Px(h), justify: .Center, style: .Some(look) }
+    if !ui.control(b, widget.Control {}, { ui => ui.text(name, size: 12.0, weight: .SemiBold, is_hidden: true) }) { return }
+    if p.sidebar.token.is_empty() { p.sidebar.token = e.scene.env.random_id() }
+    let theme = if e.state.theme is .Dark { "dark" } else { "light" }
+    p.request(.OpenUrl { url: "$LIBRARY_SITE?target=_blank&referrer=$LIBRARY_RETURN&useHash=true&token=${p.sidebar.token}&theme=$theme&version=2", new_window: true })
+}
+
+priv fn library_hint(mut ui: widget.Ui, words: str) {
+    ui.column(w: .Fill, pad: widget.Pad.xy(16.0, 12.0)) { ui => ui.text(words, size: 14.0, line: 21.0, ink: ui.theme.border_outline, w: .Fill, align: .Center, wrap: true) }
+}
+
+priv fn library_heading(mut ui: widget.Ui, words: str, grow: f64 = 0.0) {
+    ui.text(words, size: 18.0, weight: .Bold, line: HEADING_HEIGHT, ink: ui.theme.primary, grow: grow, w: if grow > 0.0 { .Hug } else { .Fill }, role: .Heading)
+}
+
+// Items
+
+priv fn LibraryPanel.items(mut l: LibraryPanel, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let is_searching = !l.query.trim().is_empty()
+    let list = ui.id("items")
+    ui.scroll(widget.Box { key: "items", w: .Fill, grow: 1.0, shrink: true, role: .List, pad: widget.Pad { l: 12.0, t: 16.0, r: 16.0, b: 16.0 } }, false) { ui =>
+        if is_searching {
+            ui.row(w: .Fill) { ui =>
+                library_heading(mut ui, p.t("library.search.heading"), 1.0)
+                if clear_hint(p, mut ui) { l.query = "" }
+            }
+            ui.block(h: .Px(20.0))
+            if l.listed.is_empty() {
+                library_hint(mut ui, p.t("library.search.noResults"))
+                ui.block(h: .Px(16.0))
+                ui.row(w: .Fill, justify: .Center) { ui => if clear_button(p, mut ui) { l.query = "" } }
+                return
+            }
+            let side = (ITEMS_WIDTH - 8.0) / 2.0
+            let from = 16.0 + HEADING_HEIGHT + 20.0
+            unit_grid(mut ui, "found", list, from, l.listed.len(), 2, side, 8.0) { ui, i => l.unit(mut p, mut e, mut ui, .Some(l.listed[i].to_u64()), .Some(side)) }
+            return
+        }
+        library_heading(mut ui, p.t("labels.personalLib"))
+        ui.block(h: .Px(20.0))
+        let from = 16.0 + HEADING_HEIGHT + 20.0
+        let has_pending = if l.pending == 0 { 0 } else { 1 }
+        let count = l.own + has_pending
+        if count == 0 {
+            library_hint(mut ui, p.t("library.hint_emptyPrivateLibrary"))
+            if ui.rect(ui.last()) is .Some(b) { from += b.y2 - b.y1 }
+        } else {
+            from += unit_grid(mut ui, "own", list, from, count, 4, UNIT, UNIT_GAP) { ui, i =>
+                l.unit(mut p, mut e, mut ui, if i < has_pending { .None } else { .Some(l.listed[i - has_pending].to_u64()) }, .None)
+            }
+        }
+        if l.own == l.listed.len() { return }
+        ui.block(h: .Px(20.0))
+        library_heading(mut ui, p.t("labels.excalidrawLib"))
+        ui.block(h: .Px(20.0))
+        from += 20.0 + HEADING_HEIGHT + 20.0
+        let _ = unit_grid(mut ui, "published", list, from, l.listed.len() - l.own, 4, UNIT, UNIT_GAP) { ui, i => l.unit(mut p, mut e, mut ui, .Some(l.listed[l.own + i].to_u64()), .None) }
+    }
+}
+
+/// Square cells in rows, of which only those in view are described. `from` is how far down the scrolling box it
+/// starts. Returns its height.
+priv fn unit_grid(mut ui: widget.Ui, key: str, list: u64, from: f64, count: u64, columns: u64, side: f64, gap: f64, cell: (mut widget.Ui, u64) -> ()) -> f64 {
+    let (offset, view) = ui.scroll_offset(list)
+    let rows = (count + columns - 1) / columns
+    let pitch = side + gap
+    let first = geo.clamp(((offset - from) / pitch).floor() - 1.0, 0.0, rows.to_f64()).to_u64()
+    let end = geo.clamp(((offset - from + view) / pitch).ceil() + 1.0, 0.0, rows.to_f64()).to_u64()
+    let height = rows.to_f64() * pitch - gap
+    ui.column(key: key.clone(), w: .Fill, h: .Px(height)) { ui =>
+        if first > 0 { ui.block(key: "before", h: .Px(first.to_f64() * pitch)) }
+        for row in first..end {
+            ui.row(key: "row $row", h: .Px(pitch), gap: gap, align: .Start) { ui =>
+                for i in row * columns..std.num.min(row * columns + columns, count) { cell(mut ui, i) }
+            }
+        }
+    }
+    height
+}
+
+/// `<kbd>esc</kbd> to clear`
+priv fn clear_hint(p: Parts, mut ui: widget.Ui) -> bool {
+    let ink = ui.theme.border_outline
+    let look = widget.Style { base: widget.Look { border: ink, ink }, radii: raster.Radii.all(4.0), border_width: 1.0 }
+    ui.control(widget.Box { name: p.t("library.search.clearSearch"), gap: 2.0 }, widget.Control { focus: false }) { ui =>
+        ui.row(pad: widget.Pad.xy(3.0, 1.0), style: .Some(look)) { ui => ui.text("esc", size: 10.0, family: MONOSPACE) }
+        ui.text(p.t("app.toClear"), size: 10.0, line: 13.0, ink: ink)
+    }
+}
+
+priv fn clear_button(p: Parts, mut ui: widget.Ui) -> bool {
+    let t = ui.theme
+    let name = p.t("library.search.clearSearch")
+    let base = widget.Look { fill: t.island_bg, border: t.default_border, ink: t.on_surface }
+    let look = widget.Style { base, press: .Some(widget.Look { border: t.primary_darkest, ..base }), focus: .Some(widget.Look { ring: t.brand_hover, ring_width: 1.0, ..base }), radii: raster.Radii.all(8.0), border_width: 1.0 }
+    ui.control(widget.Box { key: "clear search", name: name.clone(), h: .Px(32.0), pad: widget.Pad.xy(10.0, 0.0), style: .Some(look) }, widget.Control {}, { ui => ui.text(name, size: 13.3328, is_hidden: true) })
+}
+
+/// `LibraryUnit`: an item, or what is selected on the canvas when there is none. With `named` it is that large and has
+/// its name below.
+priv fn LibraryPanel.unit(mut l: LibraryPanel, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, item: Option<u64>, named: Option<f64>) {
+    let t = ui.theme
+    let side = named ?? UNIT
+    let id = if item is .Some(i) { e.library[i].id.clone() } else { "" }
+    let name = if item is .Some(i) { (e.library[i].name ?? "").trim().clone() } else { p.t("labels.addToLibrary") }
+    let is_selected = item is .Some(_) && l.selected.contains(id)
+    let room = if named is .Some(_) { geo.Size { width: side - 18.0, height: side - 38.0 } } else { geo.Size { width: side - 2.0, height: side - 2.0 } }
+    let picture = l.picture(mut p, mut e, item, room, named.is_some(), ui.screen().scale)
+    let filled = widget.Look { fill: t.surface_high }
+    let look = widget.Style { base: if is_selected { filled } else { widget.Look {} }, hover: .Some(if is_selected { filled } else { widget.Look { fill: t.surface_mid } }), press: .Some(filled), radii: raster.Radii.all(8.0) }
+    let b = widget.Box { key: "unit $id", name: name.clone(), role: .ListItem, w: .Px(side), h: .Px(side), style: .Some(look), pad: widget.Pad.all(if named is .Some(_) { 9.0 } else { 1.0 }) }
+    let can_drag = item is .Some(_) && !p.device.is_phone() && p.clicked_with != .Some(.Touch)
+    let unit = ui.id(b.key)
+    let has_box = item is .Some(_) && (is_selected || p.device.is_phone() || ui.is_hovered(unit))
+    let toggled: Option<widget.Mods> = .None
+    let hides_name = named.is_none()
+    let _ = ui.control(b, widget.Control { focus: false, drags: can_drag, checked: if item is .Some(_) { .Some(is_selected) } else { .None } }) { ui =>
+        ui.column(gap: 4.0) { ui =>
+            show_picture(mut ui, "", room, picture, 0, { _list, _place => () })
+            if named is .Some(_) {
+                ui.text(name, size: 12.0, line: 16.0, w: .Px(room.width), align: .Center, ellipsis: true, ink: t.text_primary, is_hidden: true)
+                hides_name = ui.is_cut(ui.last())
+            }
+        }
+        if item is .None {
+            let adder = widget.Style { base: widget.Look { fill: t.primary, ink: t.primary_light }, radii: raster.Radii.all(6.0), enter: .Pulse }
+            ui.row(w: .Px(24.0), h: .Px(24.0), justify: .Center, pin: .Some(widget.Pin {}), style: .Some(adder)) { ui => ui.icon(widget.Icon.Plus) }
+        }
+        if has_box { toggled = unit_box(mut ui, if name.is_empty() { p.t("app.selectItem") } else { name }, is_selected) }
+    }
+    let clicked = ui.click(unit)
+    if hides_name && item is .Some(_) { ui.tooltip(name, side: .Above, delay: TITLE_DELAY) }
+    let .Some(i) = item else {
+        if clicked is .Some(_) { add_pending(mut p, mut e) }
+        return
+    }
+    if toggled is .Some(m) {
+        l.toggle(e, id, m.shift)
+        return
+    }
+    let ids: Vec<str> = if is_selected { l.selected.clone() } else { [id.clone()] }
+    if can_drag && l.follow_drag(mut p, mut e, mut ui, unit, i, ids, picture) { return }
+    let .Some(m) = clicked else { return }
+    if m.shift {
+        l.toggle(e, id, true)
+        return
+    }
+    p.requests.append_move(e.handle(.Library(.Insert { ids }), p.now))
+    ui.set_focus(0, false)
+}
+
+/// The box to select an item with. Returns the modifiers it was clicked with.
+priv fn unit_box(mut ui: widget.Ui, name: str, is_on: bool) -> Option<widget.Mods> {
+    let t = ui.theme
+    let look = widget.Style { base: widget.Look { fill: if is_on { t.primary } else { t.primary_light }, border: t.primary, ink: if is_on { t.primary_light } else { t.primary } }, radii: raster.Radii.all(4.0), border_width: 1.0 }
+    let seen = widget.Look { opacity: if is_on { 1.0 } else { 0.0 } }
+    let tick = widget.Style { base: seen, hover: .Some(widget.Look { opacity: if is_on { 1.0 } else { 0.3 } }) }
+    let b = widget.Box { key: "box", name: name.clone(), role: .Checkbox, w: .Px(16.0), h: .Px(16.0), justify: .Center, pin: .Some(widget.Pin { t: 3.0, r: 3.0 }), style: .Some(look) }
+    let _ = ui.control(b, widget.Control { focus: false, checked: .Some(is_on) }) { ui => ui.row(style: .Some(tick)) { ui => ui.icon(widget.Icon.TablerCheck, size: 10.0) } }
+    ui.click(ui.last())
+}
+
+priv fn LibraryPanel.picture(l: LibraryPanel, mut p: Parts, mut e: editor.Editor, item: Option<u64>, room: geo.Size, is_large: bool, density: f64) -> Option<Shown> {
+    if item is .Some(i) { return p.item_picture(e, e.library[i], if is_large { "large item ${e.library[i].id}" } else { "item ${e.library[i].id}" }, room, density, is_large) }
+    p.pictures.show("selected", std.hash.mix64(l.pending ^ picture_look(e, density)), p.now) {
+        PictureOrder { elements: [e.scene.elements[i].clone() for i in pending_elements(mut e)], state: model.AppState {}, options: render.ExportOptions { is_dark: e.state.theme is .Dark, background: .None }, room }
+    }
+}
+
+priv fn picture_look(e: editor.Editor, density: f64) -> u64 { std.f64.to_bits(density) ^ (if e.state.theme is .Dark { 1 } else { 0 }) }
+
+fn Parts.item_picture(mut p: Parts, e: editor.Editor, item: model.LibraryItem, key: str, room: geo.Size, density: f64, fills: bool) -> Option<Shown> {
+    let content: u64 = 0
+    for y in item.elements { content = std.hash.mix64(content ^ y.version_nonce.to_u64()) }
+    p.pictures.show(key, std.hash.mix64(content ^ picture_look(e, density)), p.now) {
+        PictureOrder { elements: item.elements.clone(), state: model.AppState {}, options: render.ExportOptions { is_dark: e.state.theme is .Dark, background: .None }, room, fills, keeps: true }
+    }
+}
+
+/// `onItemSelectToggle`. With `is_range` everything from the last chosen item on.
+priv fn LibraryPanel.toggle(mut l: LibraryPanel, e: editor.Editor, id: str, is_range: bool) {
+    if l.selected.contains(id) {
+        l.selected.retain { other => other != id }
+        l.last = .None
+        return
+    }
+    let last = std.mem.replace(mut l.last, .Some(id.clone()))
+    let ordered: Vec<u64> = []
+    for published in [false, true] { for i in 0..e.library.len() { if (e.library[i].status is .Published) == published { ordered.push(i) } } }
+    let start: Option<u64> = if is_range && last is .Some(from) { ordered.find_index({ i => e.library[i].id == from }) } else { .None }
+    let end = ordered.find_index({ i => e.library[i].id == id })
+    if start is .Some(a) && end is .Some(b) {
+        let chosen: Vec<str> = []
+        for k in 0..ordered.len() {
+            let other = e.library[ordered[k]].id
+            if k >= std.num.min(a, b) && k <= std.num.max(a, b) || l.selected.contains(other) { chosen.push(other.clone()) }
+        }
+        l.selected = move chosen
+        return
+    }
+    l.selected.push(id.clone())
+}
+
+/// How far an item is moved before that is a drag.
+priv const DRAG_SLOP: f64 = 4.0
+
+/// Takes an item, or all that are selected, to where it is let go on the canvas. Returns whether a drag just ended.
+priv fn LibraryPanel.follow_drag(mut l: LibraryPanel, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, unit: u64, item: u64, ids: Vec<str>, picture: Option<Shown>) -> bool {
+    let has_ended = false
+    for d in ui.drags(unit) {
+        match d.phase {
+            .Down => l.dragged = .None
+            .Move => { if l.dragged is .Some(_) || std.f64.hypot(d.x - d.from_x, d.y - d.from_y) > DRAG_SLOP { l.dragged = .Some(Carried { item, x: d.x - d.from_x, y: d.y - d.from_y }) } }
+            .Up => {
+                if std.mem.take(mut l.dragged) is .None { continue }
+                has_ended = true
+                let is_over = if ui.rect(p.sidebar.id) is .Some(b) { contains(b, d.x, d.y) } else { false }
+                if is_over { continue }
+                let mods = editor.Mods { shift: d.mods.shift, ctrl: d.mods.ctrl, alt: d.mods.alt, meta: d.mods.meta }
+                p.requests.append_move(e.handle(.Drop(editor.Drop { x: d.x, y: d.y, mods, library_items: ids.clone() }), p.now))
+            }
+            .Cancel => l.dragged = .None
+        }
+    }
+    let .Some(carried) = l.dragged else { return has_ended }
+    let .Some(shown) = picture else { return has_ended }
+    let .Some(from) = ui.rect(unit) else { return has_ended }
+    if carried.item != item { return has_ended }
+    let x = if ui.is_rtl { from.x2 + carried.x } else { from.x1 + carried.x }
+    let f = widget.Float { x, y: from.y1 + carried.y, margin: -4000.0, flip: false, z: 8, dismiss: false, focus: false }
+    let _ = ui.float(true, f, widget.Box { key: "carried", style: .Some(widget.Style { base: widget.Look { opacity: 0.7 } }) }) { ui =>
+        show_picture(mut ui, "", geo.Size { width: from.x2 - from.x1, height: from.y2 - from.y1 }, .Some(shown), 0, { _list, _place => () })
+    }
+    has_ended
+}
+
+/// The selection becomes an item, and is not selected any more.
+priv fn add_pending(mut p: Parts, mut e: editor.Editor) {
+    let before = e.library.len()
+    let _ = p.run_named(mut e, .AddToLibrary)
+    if e.library.len() == before { return }
+    e.state.toast = .None
+    e.clear_selection()
+    p.commit(mut e)
+}
+
+// The menu
+
+priv fn LibraryPanel.menu(mut l: LibraryPanel, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let t = ui.theme
+    let has_selected = !l.selected.is_empty()
+    let side = if p.device.is_phone() { ui.metrics.button } else { ui.metrics.large_button }
+    let fill = if t.is_dark { t.surface_high } else { t.surface_mid }
+    let base = widget.Look { fill, border: t.default_border, ink: t.on_surface }
+    let over = widget.Look { fill: t.surface_high, ..base }
+    let look = widget.Style { base, hover: .Some(over), press: .Some(widget.Look { border: t.brand_active, ..over }), focus: .Some(widget.Look { ring: t.brand_hover, ring_width: 1.0, ..base }), radii: raster.Radii.all(8.0), border_width: 1.0 }
+    let name = p.t("app.libraryMenu")
+    ui.stack { ui =>
+        if ui.control(widget.Box { name: name.clone(), w: .Px(side), h: .Px(side), justify: .Center, style: .Some(look) }, widget.Control { opens: .Some(l.is_menu_open) }, { ui => ui.icon(widget.Icon.Dots, size: 14.0) }) {
+            l.is_menu_open = !l.is_menu_open
+        }
+        let trigger = ui.last()
+        l.is_menu_open = ui.menu(l.is_menu_open, trigger, name: name.clone(), align: .End, min_w: 196.0, max_w: 196.0, pad: widget.Pad.xy(8.0, 4.0)) { ui =>
+            if !has_selected && ui.menu_item(p.t("buttons.load"), icon: .Some(widget.Icon.Load)) { p.requests.append_move(e.handle(.Library(.Open), p.now)) }
+            if e.library.is_empty() { return }
+            if ui.menu_item(p.t("buttons.export"), icon: .Some(widget.Icon.Export)) { p.requests.append_move(e.handle(.Library(.Save { ids: l.selected.clone() }), p.now)) }
+            if ui.menu_item(p.t(if has_selected { "buttons.remove" } else { "buttons.resetLibrary" }), icon: .Some(widget.Icon.Trash)) { l.is_removing = true }
+        }
+        if has_selected {
+            let round = widget.Style { base: widget.Look { fill: t.primary, ink: t.primary_light }, radii: raster.Radii.all(8.0) }
+            ui.row(w: .Px(16.0), h: .Px(16.0), justify: .Center, pin: .Some(widget.Pin { r: -4.0, b: -4.0 }), style: .Some(round), role: .Status, name: "${l.selected.len()}") { ui =>
+                ui.text("${l.selected.len()}", size: 10.0, weight: .Bold, is_hidden: true)
+            }
+        }
+    }
+}
+
+/// Asks before items, or all of them, are thrown away.
+fn describe_removal(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    if !p.sidebar.library.is_removing { return }
+    let count = p.sidebar.library.selected.len()
+    let answer = if count == 0 {
+        confirm_dialog(p, p.t("confirmDialog.resetLibrary"), p.t("alerts.resetLibrary"), mut ui)
+    } else {
+        confirm_dialog(p, p.t("confirmDialog.removeItemsFromLib"), t_with(p.lang, "alerts.removeItemsFromsLibrary", [("count", "$count")]), mut ui)
+    }
+    if answer is .Waiting { return }
+    p.sidebar.library.is_removing = false
+    if answer is .No { return }
+    p.sidebar.library.last = .None
+    let ids = std.mem.take(mut p.sidebar.library.selected)
+    let edit = if count == 0 { editor.LibraryEdit.Clear } else { editor.LibraryEdit.Remove { ids } }
+    p.requests.append_move(e.handle(.Library(move edit), p.now))
+}
+
+// Keys
+
+/// Escape while there is something to let go of: the selected items, or the query. Returns whether there was.
+fn Parts.leave_library(mut p: Parts, mut ui: widget.Ui, place: geo.Bounds) -> bool {
+    let is_inside = ui.is_focused_inside(p.sidebar.id)
+    if !p.sidebar.library.selected.is_empty() && (is_inside || contains(place, p.pointer.x, p.pointer.y)) {
+        p.sidebar.library.selected.clear()
+        p.sidebar.library.last = .None
+        return true
+    }
+    if !ui.is_focused(p.sidebar.library.field) || p.sidebar.library.query.is_empty() { return false }
+    p.sidebar.library.query = ""
+    true
+}
+
+fn LibraryPanel.field_is_empty(l: LibraryPanel, mut ui: widget.Ui) -> bool { ui.is_focused(l.field) && l.query.is_empty() }

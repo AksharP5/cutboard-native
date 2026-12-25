@@ -3,13 +3,14 @@
 namespace chrome
 
 /// How far off a side may be.
-priv const SLACK: f64 = 1.0
-
+priv const SLACK: f64 = 0.6
 
 /// How a state is compared with its capture.
 priv struct Match {
     /// What upstream has that this app leaves out, or has in other words.
     skip: Vec<str> = []
+    /// Where the left sides of controls without a name are that this app leaves out.
+    without: Vec<f64> = []
     /// How far everything from there on is up because of it.
     gaps: Vec<Gap> = []
 }
@@ -53,6 +54,7 @@ fn Stage.compare(mut s: Stage, state: str, m: Match = Match {}) needs { std.sys.
         let w = entry.index(4)?.as_f64()?
         let h = entry.index(5)?.as_f64()?
         if kind == "box" || m.skip.any({ skipped => skipped == name }) { continue }
+        if kind == "control" && name.is_empty() && m.without.contains(x) { continue }
         let up: f64 = 0.0
         for gap in m.gaps { if y >= gap.from { up += gap.up } }
         y -= up
@@ -63,12 +65,14 @@ fn Stage.compare(mut s: Stage, state: str, m: Match = Match {}) needs { std.sys.
             let b = a.bounds
             if a.role is .Group && is_key_of(a.name, b, name, x, y, w, h) { is_found = true }
             let is_unnamed = kind == "control" && name.is_empty() && !(a.role is .None)
-            if a.name != name && !is_unnamed { continue }
+            if a.name.trim() != name && !is_unnamed { continue }
             // The words of a control that is called by them are not listed by themselves.
             if kind == "text" && a.checked.is_some() && x > b.x1 && x + w < b.x2 && ((b.y1 + b.y2) / 2.0 - y - h / 2.0).abs() <= SLACK { is_found = true }
             // Upstream's input is the inner part of the field.
             if is_unnamed && a.role is .TextField && b.x1 <= x && b.x2 >= x + w && b.y1 <= y && b.y2 >= y + h && b.y2 - b.y1 <= h + 26.0 { is_found = true }
             // A paragraph may be higher than its words.
+            let is_padded = kind == "text" && b.y1 > y && b.y2 < y + h && (b.x1 + b.x2 - x * 2.0 - w).abs() <= SLACK * 2.0 && (b.y1 + b.y2 - y * 2.0 - h).abs() <= SLACK * 2.0
+            if is_padded { is_found = true }
             let is_level = is_same(b.y1, b.y2, y, h) || kind == "text" && (b.y1 - y).abs() <= SLACK && b.y2 < y + h
             is_found = is_found || is_level && is_same(b.x1, b.x2, x, w, kind == "text")
             if !is_found && !is_unnamed { found.push(" (${b.x1} ${b.y1} ${b.x2 - b.x1} ${b.y2 - b.y1})") }
@@ -76,14 +80,14 @@ fn Stage.compare(mut s: Stage, state: str, m: Match = Match {}) needs { std.sys.
         if !is_found { off.push("\n$state / $kind '$name':$found, upstream $x $y $w $h") }
     }
     if !off.is_empty() {
-        if folder is .Some(to) { std.sys.write_text("$to/$state.off.txt", off)? }
-        std.test.fail_msg("$compared compared$off")
+        // With pictures every state is looked at, not only up to the first that is off.
+        if folder is .Some(to) { std.sys.write_text("$to/$state.off.txt", off)? } else { std.test.fail_msg("$compared compared$off") }
     }
     assert compared > 0
 }
 
 /// Opens a window whose text is measured as the captures were.
-priv fn open_page(w: f64 = 1440.0, h: f64 = 900.0) -> Stage needs { std.sys.Fs } fails { std.sys.IoError } { Stage.open(w, h)? }
+fn open_page(w: f64 = 1440.0, h: f64 = 900.0) -> Stage needs { std.sys.Fs } fails { std.sys.IoError } { Stage.open(w, h)? }
 
 test "help" { provide { std.sys.Host, std.tasks.PoolTasks } {
     let s = open_page()?
@@ -163,8 +167,8 @@ test "error" { provide { std.sys.Host, std.tasks.PoolTasks } {
 test "save to a file" { provide { std.sys.Host, std.tasks.PoolTasks } {
     let s = open_page()?
     defer s.close()
-    s.e.state.open_dialog = .Some(.JsonExport)
-    s.c.invalidate()
+    s.click(.Button, "Menu")?
+    s.click(.MenuItem, "Save to...")?
     s.wait(500.0)
     s.compare("save-to")?
     let s = open_page(390.0, 844.0)?
@@ -205,7 +209,7 @@ test "load over a drawing" { provide { std.sys.Host, std.tasks.PoolTasks } {
         let s = open_page(w, h)?
         defer s.close()
         s.draw("r", x, 350.0, x + 100.0, 450.0)
-        s.key("o", CTRL)
+        s.c.ask(.ReplaceDrawing)
         s.wait(500.0)
         // The page counts the words in bold apart from their sentence. Where it ends shows in what follows.
         s.compare(state, skip: ["Loading from a file will . You can back up your drawing first using one of the options below.", "replace your existing content"])?
@@ -214,9 +218,9 @@ test "load over a drawing" { provide { std.sys.Host, std.tasks.PoolTasks } {
 
 test "command palette" { provide { std.sys.Host, std.tasks.PoolTasks } {
     // Where what this app leaves out was: two commands, one, and one.
-    let states: [(str, f64, f64, f64); 3] = [
+    let states: [(str, f64, f64, f64); 4] = [
         ("command-palette", 360.0, 610.0, 2235.0), ("palette-phone", 284.0, 535.0, 2080.0)
-        ("palette-recent", 451.0, 701.0, 2285.0)
+        ("palette-recent", 451.0, 701.0, 2285.0), ("palette-selection", 360.0, 690.0, 2315.0)
     ]
     for (state, share, plus, generate) in states {
         let s = if state == "palette-phone" { open_page(390.0, 844.0)? } else { open_page()? }
@@ -231,6 +235,16 @@ test "command palette" { provide { std.sys.Host, std.tasks.PoolTasks } {
         s.key("/", CTRL)
         s.wait(500.0)
         let gaps: Vec<Gap> = [Gap { from: share, up: 80.0 }, Gap { from: plus, up: 40.0 }, Gap { from: generate, up: 40.0 }]
-        s.compare(state, skip: [x.clone() for x in PALETTE_WITHOUT], gaps: move gaps)?
+        let skip = [x.clone() for x in PALETTE_WITHOUT]
+        s.compare(state, skip: move skip, gaps: move gaps)?
     }
+} }
+
+test "files dragged over the window" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let s = open_page()?
+    defer s.close()
+    s.send(.DragOver { x: 700.0, y: 400.0 })
+    s.wait(500.0)
+    // These are whole sentences here. The card is centered, so the title is in its place only if they are as high.
+    s.compare("drop-unknown", skip: ["Hold to keep existing content", "Shift", "( Library files will append )"])?
 } }

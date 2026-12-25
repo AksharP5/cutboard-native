@@ -643,6 +643,12 @@ The recorded suites in `app/editor/fixtures` compare the headless Blood editor w
 - A right click on the text being edited does nothing. Upstream shows the browser's own menu there.
 - Dropping text onto the text being edited, and dragging a selection within it, are missing.
 - The selection in the text being edited is a translucent box in the selection colour of the theme, not in the browser's own colours.
+- Saving goes to the file that was opened without asking again. Upstream loses the handle of an opened `.excalidraw` file in `normalizeFile` and asks for a place.
+- A "save as" that fails says why. Upstream only writes it to the console.
+- A dropped PNG or SVG with a drawing in it that can't be read shows `alerts.couldNotLoadInvalidFile`. Upstream throws that error where nothing catches it. A library file that is no JSON shows "Invalid library" rather than the words of JavaScript's parser.
+- Pictures too large for a drawing become smaller PNG files, apart from JPEG and WebP, which keep their type. Upstream leaves the type to what the browser can write.
+- While files are dragged over the window, `Editor.file_drag` can't say whether they are pictures: the system tells their kind only when they are dropped.
+- Selecting groups and leaving them again makes an undo step upstream that changes nothing. Cutboard makes none.
 - An arrow whose points are open stays open while its label is edited, and upstream then finishes it over and over on a timer. Cutboard finishes it once per event, with the same result.
 - Left out: scroll bars, collaboration, custom tools and the props of a host page, `goToCollaborator`, `createContainerFromText`, `elementStats`, and the experimental `COMPLEX_BINDINGS`.
 
@@ -655,6 +661,30 @@ The reference is Chrome. 40,000 inputs to each of 22 `Math` functions gave the s
 - `Math.log10`, used by the zoom of the wheel and by radar charts: 2 of 1,249 values.
 
 Unverified: Chrome on x86, macOS and Windows. Fixtures of `history`, the `model_basics`, `model_scene`, `data-library`, `raster`, `render-decode` and `mermaid` suites are recorded in Bun or a browser; their tests pass with the new numbers.
+
+## Where files differ on purpose
+
+Upstream is a web page that keeps one drawing in the browser. Cutboard's window has a file, so:
+
+- Opening, starting anew and closing ask only when there is unsaved work. Upstream asks before it replaces any drawing that isn't empty.
+- The untitled drawing saves itself. Saving it under a name moves its copy to the backups, and the next untitled drawing is empty.
+- A file that another program changed is noticed when the window gets the keyboard back or saves, not while it is in the background.
+- On Linux, text selected in the drawing isn't put in the primary selection, and the middle button doesn't paste into it. Upstream pans with that button too, but a browser fills the primary selection.
+- Two presses are a double press by when Cutboard handles them, upstream by when they were made. That differs only when a frame between them takes long.
+- Agents and windows find each other through a folder under `HOME` alone, never `XDG_RUNTIME_DIR`. A home folder shared by several computers therefore shares that folder too; this has not been tried.
+
+## Where `app/chrome` differs on purpose
+
+The tests compare the dialogs, the sidebar and the overlays with captures of the real app at the pinned commit. These differences are deliberate:
+
+- Left out: Excalidraw+, sharing, live collaboration, signing up, everything that uses AI, publishing a library, and Help's links to websites. The Mermaid dialog therefore has upstream's title for when AI is off, where the captures have tabs.
+- The menu button has a dot while the drawing has changes that are not in its file. A web page has no file, so upstream has no sign for this.
+- A library from a link is added after a question, as upstream does, but in a dialog of the app and not of the browser. There is none if the libraries page was opened from this window.
+- The sheets of paper over a file that is being dropped stand still. Upstream moves them for as long as the file is there.
+- Code for a Mermaid diagram is set in Cascadia, reads from left to right in every language, and has undo, indentation and colors, but not the other keys of CodeMirror, such as those for comments.
+- The arrow for Enter is not in the fonts, so shortcuts say "Enter".
+
+Not compared with upstream: the dialogs, the sidebar and the phone layout from right to left. There are captures only of the menus and the styles panel.
 
 ## Upstream and CI acceptance plan: OPEN
 

@@ -1,0 +1,23 @@
+SDL 3.4.22 asks for the text of what is dropped when there is text as well as files, as from GTK's file manager, and
+then takes no file from it. This has it ask for the files, and gives other addresses, such as links, as text.
+
+--- a/src/video/wayland/SDL_waylandevents.c
++++ b/src/video/wayland/SDL_waylandevents.c
+@@ -2790,7 +2790,7 @@
+ 
+         size_t mime_count = 0;
+         const char *const *text_mime_types = Wayland_GetTextMimeTypes(SDL_GetVideoDevice(), &mime_count);
+-        for (size_t i = 0; i < mime_count; ++i) {
++        for (size_t i = 0; i < mime_count && !data_device->has_mime_file; ++i) {
+             if (Wayland_data_offer_has_mime(data_device->drag_offer, text_mime_types[i])) {
+                 data_device->has_mime_text = true;
+                 data_device->mime_type = text_mime_types[i];
+@@ -2944,6 +2944,8 @@
+                     while (token) {
+                         if (SDL_URIToLocal(token, token) >= 0) {
+                             SDL_SendDropFile(data_device->dnd_window, NULL, token);
++                        } else if (*token != '#') {
++                            SDL_SendDropText(data_device->dnd_window, token);
+                         }
+                         token = SDL_strtok_r(NULL, "\r\n", &saveptr);
+                     }

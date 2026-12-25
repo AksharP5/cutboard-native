@@ -1,69 +1,24 @@
 """Draws with a real mouse and keyboard in the real program, saves, opens the file again and compares.
 
-    python3 scripts/e2e/draw.py [PROGRAM] [--shots FOLDER]
+    python3 scripts/e2e/draw.py [PROGRAM] [--shots FOLDER] [--only NAME]
 
 Runs on a private desktop (see desktop.py). Says what each step came to, and fails when any did.
 """
 
-import argparse
+import http.server
 import json
 import os
-import struct
-import sys
+import signal
+import subprocess
+import threading
 import time
-import traceback
-import zlib
 from pathlib import Path
+from xml.etree import ElementTree
 
-from desktop import RIGHT, Desktop
+from desktop import RIGHT, InputMethod
+from program import Steps, drop, near, png
 
-PROGRAM = Path(__file__).resolve().parents[2] / "build/cutboard"
 SHAPES = {"r": "rectangle", "d": "diamond", "o": "ellipse", "a": "arrow", "l": "line"}
-
-
-def png(width, height, color):
-    def chunk(kind, body):
-        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
-
-    rows = (b"\0" + bytes(color) * width) * height
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
-
-
-class Session:
-    """The program with one drawing, and what the person does to it."""
-
-    def __init__(self, desktop, program, shots, *arguments):
-        self.desktop, self.hands, self.shots = desktop, desktop.hands, shots
-        self.program = desktop.start(program, *arguments)
-        desktop.wait_for(desktop.windows, "window")
-        time.sleep(0.6)
-        self.hands.move(800, 500)
-
-    def shot(self, name):
-        path = self.shots / f"{name}.png"
-        return self.desktop.shot(path)
-
-    def quit(self):
-        self.desktop.run("swaymsg", "[app_id=.*] kill")
-        return self.program.wait(10)
-
-    def save(self, path=None):
-        """Ctrl+S; the first time a dialog asks for the path. Returns the elements in the file."""
-        if path:
-            self.path = path
-            self.desktop.choose(path)
-        before = self.path.stat().st_mtime_ns if self.path.exists() else 0
-        self.hands.key("ctrl+s")
-        self.desktop.wait_for(lambda: self.path.exists() and self.path.stat().st_mtime_ns != before, f"new {self.path.name}")
-        self.desktop.wait_for(lambda: "(unsaved)" not in self.desktop.title(), "saved title")
-        return self.read()
-
-    def read(self):
-        return [e for e in json.loads(self.path.read_text())["elements"] if not e.get("isDeleted")]
-
-
-def near(got, want, off=1.5):
-    return all(abs(g - w) <= off for g, w in zip(got, want, strict=True))
 
 
 def draw_everything(s):
@@ -92,7 +47,8 @@ def draw_everything(s):
     s.desktop.choose(picture)
     h.move(400, 700)
     h.key("9")
-    time.sleep(0.8)
+    s.desktop.wait_for(lambda: s.desktop.pixel(800, 500) == (224, 49, 49), "picture")
+    time.sleep(0.3)
     h.key("Escape")
     s.shot("everything")
     elements = s.save(s.desktop.home / "everything.excalidraw")
@@ -111,15 +67,14 @@ def draw_everything(s):
 
 
 def open_again(s, before):
-    """What a second start reads and writes is what the first one wrote."""
+    """What a second start reads and writes is what the first one wrote. Opening turns no `boundElements` into an empty list, as upstream does."""
     after = s.read()
     s.hands.key("r")
     s.hands.drag((320, 800), (420, 880))
-    s.hands.key("Escape")
     s.save()
     s.hands.key("ctrl+z")
     after = s.save()
-    changed = [(a["type"], k, a[k], b.get(k)) for a, b in zip(before, after, strict=True) for k in a if a[k] != b.get(k)]
+    changed = [(a["type"], k, a[k], b.get(k)) for a, b in zip(before, after, strict=True) for k in a if a[k] != b.get(k) and (k, a[k], b.get(k)) != ("boundElements", None, [])]
     assert not changed, changed[:5]
     s.shot("opened-again")
 
@@ -154,8 +109,7 @@ def copy_and_paste(s):
     h.key("r")
     h.drag((400, 300), (500, 400))
     h.key("ctrl+c")
-    kinds = s.desktop.run("wl-paste", "-l").stdout
-    assert "text/plain" in kinds, kinds
+    s.desktop.wait_for(lambda: "text/plain" in s.desktop.run("wl-paste", "-l").stdout, "drawing on the clipboard")
     h.move(900, 600)
     h.key("ctrl+v")
     elements = s.save(s.desktop.home / "paste.excalidraw")
@@ -171,10 +125,42 @@ def paste_picture(s):
         s.desktop.start("wl-copy", "-t", "image/png", stdin=file).wait(5)
     s.hands.move(700, 500)
     s.hands.key("ctrl+v")
-    time.sleep(0.8)
+    s.desktop.wait_for(lambda: s.desktop.pixel(680, 480) == (25, 113, 194), "picture on the canvas")
     [e] = s.save(s.desktop.home / "picture.excalidraw")
     assert e["type"] == "image" and near((e["width"], e["height"]), (120, 90)), e
-    assert s.shot("pasted-picture").pixel(700, 500) == (25, 113, 194)
+    s.shot("pasted-picture")
+
+
+def drop_picture(s, kind="uris"):
+    picture = s.desktop.home / "dropped.png"
+    picture.write_bytes(png(120, 90, (47, 158, 68)))
+    drop(s, kind, picture)
+    s.desktop.wait_for(lambda: s.desktop.pixel(870, 480) == (47, 158, 68), "picture on the canvas")
+    [e] = s.save(s.desktop.home / "drop.excalidraw")
+    assert e["type"] == "image" and near((e["width"], e["height"]), (120, 90)), e
+    s.shot("dropped-picture")
+
+
+def drop_from_gtk(s):
+    drop_picture(s, "files")
+
+
+def drop_drawing(s):
+    path = s.desktop.home / "other one.excalidraw"
+    box = {"id": "a", "type": "rectangle", "x": 0, "y": 0, "width": 200, "height": 100, "seed": 3, "version": 1, "versionNonce": 1}
+    path.write_text(json.dumps({"type": "excalidraw", "version": 2, "source": "test", "elements": [box], "appState": {}, "files": {}}))
+    drop(s, "uris", path)
+    s.desktop.wait_for(lambda: s.desktop.title().startswith("other one"), "title of the dropped drawing")
+
+
+def cursors(s):
+    """Looks at the mouse cursors that are pictures of ours; `grim -c` has them in the screenshot."""
+    s.hands.move(700, 500)
+    for key, name in (("e", "eraser"), ("k", "laser"), ("h", "hand"), ("r", "cross")):
+        s.hands.key(key)
+        s.hands.move(701, 500)
+        time.sleep(0.2)
+        s.desktop.run("grim", "-c", "-g", "660,460 80x80", s.shots / f"cursor-{name}.png")
 
 
 def context_menu(s):
@@ -187,59 +173,306 @@ def context_menu(s):
     h.key("Escape")
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("program", nargs="?", default=PROGRAM, type=Path)
-    parser.add_argument("--shots", type=Path, help="where to keep screenshots")
-    parser.add_argument("--only", help="part of the name of the steps to run")
-    options = parser.parse_args()
-    program, failed = options.program.resolve(), []
+def resize(s):
+    """The canvas fills a window whose size changes, and the drawing stays where it was."""
+    s.hands.key("r")
+    s.hands.drag((400, 300), (500, 400))
+    s.hands.key("Escape")
+    s.desktop.run("swaymsg", "[title=Cutboard] floating enable, resize set 1000 700, move position 0 0")
+    time.sleep(0.6)
+    small = s.shot("resized")
+    assert small.ink(395, 295, 110, 10) > 80, "the rectangle moved"
+    assert small.pixel(980, 500) == (255, 255, 255), small.pixel(980, 500)
+    s.desktop.run("swaymsg", "[title=Cutboard] floating disable")
+    time.sleep(0.6)
+    assert s.shot("resized-back").pixel(1580, 500) == (255, 255, 255)
 
-    def step(name, do):
-        if options.only and options.only not in name:
-            return
-        with Desktop() as desktop:
-            shots = options.shots or desktop.folder
-            shots.mkdir(parents=True, exist_ok=True)
-            try:
-                do(desktop, shots)
-                print(f"ok    {name}")
-            except Exception:
-                failed.append(name)
-                print(f"FAIL  {name}\n{traceback.format_exc()}")
-                desktop.run("grim", shots / f"failed-{name.replace(' ', '-')}.png")
-                for each in desktop.programs:
-                    print(desktop.output(each)[-2000:])
-            sys.stdout.flush()
 
-    def alone(do):
-        def run(desktop, shots):
-            session = Session(desktop, program, shots)
-            do(session)
-            assert session.program.poll() is None, "it ended"
+def export(s):
+    """The dialog shows the drawing, and its button writes a picture that has the drawing in it."""
+    s.hands.key("r")
+    s.hands.drag((400, 300), (700, 500))
+    s.hands.key("Escape")
+    s.hands.key("ctrl+shift+e")
+    white = (255, 255, 255)
+    s.desktop.wait_for(lambda: s.desktop.pixel(300, 300) != white and s.desktop.pixel(620, 480) == white, "picture of the drawing in the dialog")
+    time.sleep(0.5)
+    assert s.shot("export-dialog").ink(462, 380, 316, 216) > 300, "the picture is empty"
+    picture = s.desktop.home / "out.png"
+    s.desktop.choose(picture)
+    s.hands.click(1105, 811)
+    s.desktop.wait_for(lambda: picture.exists() and picture.stat().st_size, "exported picture")
+    time.sleep(0.5)
+    s.shot("exported")
+    assert picture.read_bytes().startswith(b"\x89PNG")
+    s.hands.click(1239, 223)
+    s.desktop.choose(picture.with_suffix(".svg"))
+    time.sleep(0.5)
+    s.hands.click(1105, 811)
+    picture = picture.with_suffix(".svg")
+    s.desktop.wait_for(lambda: picture.exists() and picture.stat().st_size, "exported SVG")
+    svg = ElementTree.parse(picture).getroot()
+    assert (svg.get("width"), svg.get("height")) == ("320", "220") and svg.findall(".//{*}path"), svg.attrib
 
-        return run
 
-    def everything(desktop, shots):
-        first = Session(desktop, program, shots)
-        draw_everything(first)
-        assert first.quit() == 0
-        path = first.path
-        second = Session(desktop, program, shots, path)
-        second.path = path
-        assert desktop.title().startswith("everything"), desktop.title()
-        open_again(second, first.read())
-        assert second.quit() == 0
+def sharp_after_zoom(s):
+    """While the wheel zooms, the last picture is stretched. Soon after, everything is drawn anew."""
+    s.hands.key("o")
+    s.hands.drag((700, 400), (900, 600))
+    s.hands.key("Escape")
+    s.hands.move(800, 500)
+    s.hands.hold("ctrl")
+    s.hands.press("ctrl")
+    for _ in range(4):
+        s.hands.scroll(notches=-1)
+        time.sleep(0.03)
+    s.hands.release("ctrl")
+    s.hands.hold()
+    time.sleep(1.2)
+    zoomed = s.shot("zoomed")
+    s.desktop.run("swaymsg", "[title=Cutboard] floating enable, resize set 1500 900, move position 0 0")
+    time.sleep(0.4)
+    s.desktop.run("swaymsg", "[title=Cutboard] floating disable")
+    time.sleep(0.8)
+    anew = s.shot("zoomed-anew")
+    assert zoomed.ink(400, 100, 800, 800) > 1000, "nothing there"
+    different = sum(zoomed.pixel(x, y) != anew.pixel(x, y) for y in range(100, 900) for x in range(300, 1300))
+    assert different == 0, f"{different} pixels"
 
-    step("draw everything", everything)
-    step("undo and redo", alone(undo_all))
-    step("move with the mouse", alone(move_with_mouse))
-    step("copy and paste", alone(copy_and_paste))
-    step("paste a picture", alone(paste_picture))
-    step("context menu", alone(context_menu))
-    return 1 if failed else 0
+
+def pictures_of_a_page(s):
+    """Pasting a part of a web page fetches its pictures, but never from this computer or the home network: a page could
+    otherwise have Cutboard ask the router or a local program for something."""
+    asked = []
+
+    class Site(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append(self.path)
+            self.send_error(404)
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site) as site:
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        html = s.desktop.home / "part.html"
+        html.write_text(f'<p>words</p><img src="http://127.0.0.1:{site.server_port}/a.png">')
+        with html.open("rb") as file:
+            s.desktop.start("wl-copy", "-t", "text/html", stdin=file).wait(5)
+        s.hands.key("ctrl+v")
+        s.wait_for_question()
+        site.shutdown()
+    s.shot("picture-not-fetched")
+    assert not asked, asked
+
+
+def flowchart(s):
+    """The nodes that Ctrl and an arrow key will add show before the key is released."""
+    s.hands.key("r")
+    s.hands.drag((400, 400), (550, 480))
+    h = s.hands
+    h.press("ctrl")
+    h.key("ArrowRight")
+    s.desktop.wait_for(lambda: s.desktop.look().ink(640, 380, 300, 130) > 100, "node beside the first")
+    s.shot("flowchart")
+    h.release("ctrl")
+    assert len(s.save(s.desktop.home / "flow.excalidraw")) == 3
+
+
+def typing(s):
+    """Lines, the caret by keys and mouse, a selection, the clipboard, and undo of all that was typed."""
+    h, d = s.hands, s.desktop
+    part = ("-g", "580,400 400x200")
+    h.key("t")
+    h.click(600, 430)
+    time.sleep(0.2)
+    h.type("Hello\nwrld")
+    h.move(1000, 800)
+    seen = d.look(*part).bytes
+    d.wait_for(lambda: d.look(*part).bytes != seen, "blinking caret", 3)
+    for _ in range(3):
+        h.key("ArrowLeft")
+    h.type("o")
+    plain = d.look(*part).ink(0, 0, 400, 200)
+    h.key("ctrl+a")
+    d.wait_for(lambda: d.look(*part).ink(0, 0, 400, 200) > plain + 500, "selection")
+    s.shot("typing-selected")
+    h.key("ctrl+c")
+    h.key("ArrowRight")
+    h.type("\n")
+    h.key("ctrl+v")
+    h.click(601, 432)
+    h.type("> ")
+    s.shot("typing")
+    h.key("Escape")
+    [text] = s.save(d.home / "typing.excalidraw")
+    assert text["text"] == "> Hello\nworld\nHello\nworld", text["text"]
+    h.key("ctrl+z")
+    assert s.save() == []
+    h.key("ctrl+shift+z")
+    h.click(640, 440, times=2)
+    h.key("End")
+    h.type("!")
+    h.key("Escape")
+    assert s.save()[0]["text"].startswith("> Hello!\n"), s.read()[0]["text"]
+
+
+def typing_at_once(s):
+    """What is typed before the window has shown the caret is not lost."""
+    h, program = s.hands, s.program
+    h.key("t")
+    time.sleep(0.3)
+    program.send_signal(signal.SIGSTOP)
+    h.click(600, 430)
+    h.type("Fast")
+    program.send_signal(signal.SIGCONT)
+    time.sleep(0.5)
+    h.type("er")
+    h.key("Escape")
+    [text] = s.save(s.desktop.home / "fast.excalidraw")
+    assert text["text"] == "Faster", text["text"]
+
+
+def selecting_text(s):
+    """The mouse and the keys select in the text being edited, and undo there takes back what was typed."""
+    h, d = s.hands, s.desktop
+    h.key("t")
+    h.click(600, 430)
+    time.sleep(0.2)
+    h.type("one two")
+    # Sooner it would be the third press, which selects the line.
+    time.sleep(0.6)
+    h.click(620, 430, times=2)
+    s.shot("selected-word")
+    h.type("1")
+    h.key("End")
+    h.key("shift+ctrl+ArrowLeft")
+    h.type("2")
+    h.drag((601, 430), (720, 430))
+    s.shot("selected-by-mouse")
+    h.type("all")
+    h.key("ctrl+z")
+    s.shot("undone-while-typing")
+    h.key("Escape")
+    [text] = s.save(d.home / "selecting.excalidraw")
+    assert text["text"] == "1 2", text["text"]
+
+
+def labels(s):
+    """Text in a shape and on an arrow belongs to it, wraps in it and moves with it."""
+    h, d = s.hands, s.desktop
+    h.key("r")
+    h.drag((400, 300), (560, 420))
+    h.key("Enter")
+    time.sleep(0.2)
+    h.type("A label that wraps")
+    s.shot("label-typing")
+    h.key("Escape")
+    h.key("Escape")
+    h.key("a")
+    h.drag((700, 300), (1000, 300))
+    h.key("Escape")
+    h.click(850, 300, times=2)
+    time.sleep(0.2)
+    h.type("yes")
+    h.key("Escape")
+    h.key("Escape")
+    h.drag((400, 360), (400, 560))
+    s.shot("labels")
+    by_type = lambda kind: [e for e in made if e["type"] == kind]
+    made = s.save(d.home / "labels.excalidraw")
+    [box], [arrow], texts = by_type("rectangle"), by_type("arrow"), by_type("text")
+    inside, on = (next(t for t in texts if t["containerId"] == e["id"]) for e in (box, arrow))
+    assert inside["originalText"] == "A label that wraps" and "\n" in inside["text"], inside["text"]
+    assert near((inside["x"] + inside["width"] / 2, inside["y"] + inside["height"] / 2), (box["x"] + 80, box["y"] + box["height"] / 2)), inside
+    assert on["text"] == "yes" and near((on["x"] + on["width"] / 2, on["y"] + on["height"] / 2), (arrow["x"] + 150, arrow["y"])), on
+
+
+def input_method(s):
+    """What an input method composes shows at the caret, and only becomes text once it is given."""
+    h, d = s.hands, s.desktop
+    writer = InputMethod(d.display)
+    assert not writer.is_wanted()
+    h.key("t")
+    h.click(600, 430)
+    d.wait_for(writer.is_wanted, "caret that the input method hears of")
+    h.type("a ")
+    writer.write(composing="にほ")
+    d.wait_for(lambda: d.look().ink(620, 400, 100, 60) > 100, "text being composed")
+    s.shot("composing")
+    writer.write(composing="日本")
+    writer.write(text="日本語")
+    s.shot("composed")
+    h.key("Escape")
+    d.wait_for(lambda: not writer.is_wanted(), "end of typing")
+    [text] = s.save(d.home / "composed.excalidraw")
+    assert text["text"] == "a 日本語", text["text"]
+
+
+def web_page(d, start):
+    """An embedded page is live: a click in its middle activates it, and the next ones and the keys are its own."""
+    page = "<body style='margin:0;background:#d3f9d8'><input id=i autofocus style='position:absolute;left:20px;top:20px;width:200px' oninput=\"document.body.style.background='#ffd43b'\">"
+    embed = {"id": "page", "type": "iframe", "x": 0, "y": 0, "width": 600, "height": 400, "seed": 3, "version": 1, "versionNonce": 1, "roughness": 0, "strokeColor": "transparent",
+             "customData": {"generationData": {"status": "done", "html": page}}}
+    path = d.home / "page.excalidraw"
+    path.write_text(json.dumps({"type": "excalidraw", "version": 2, "source": "test", "elements": [embed], "appState": {}, "files": {}}))
+    s = start(path)
+    green, yellow = (211, 249, 216), (255, 212, 59)
+    d.wait_for(lambda: d.pixel(1000, 600) == green, "the page", 20)
+    s.shot("web-page")
+    s.hands.click(800, 500)
+    time.sleep(0.5)
+    s.hands.click(620, 332)
+    s.hands.type("abc")
+    d.wait_for(lambda: d.pixel(1000, 600) == yellow, "what typing in the page does")
+    s.shot("web-page-typed")
+    s.hands.key("Escape")
+    s.hands.click(300, 800)
+    assert [e["id"] for e in json.loads(path.read_text())["elements"]] == ["page"]
+    assert s.quit() == 0
+
+
+def everything(_, start):
+    first = start()
+    draw_everything(first)
+    assert first.quit() == 0
+    second = start(first.path)
+    second.path = first.path
+    assert second.desktop.title().startswith("everything"), second.desktop.title()
+    open_again(second, first.read())
+    assert second.quit() == 0
+
+
+def alone(do):
+    def run(_, start):
+        session = start()
+        do(session)
+        assert session.program.poll() is None, "it ended"
+
+    return run
 
 
 if __name__ == "__main__":
-    os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
-    sys.exit(main())
+    steps = Steps(__doc__)
+    steps.run("draw everything", everything)
+    steps.run("typing", alone(typing))
+    steps.run("typing at once", alone(typing_at_once))
+    steps.run("selecting text", alone(selecting_text))
+    steps.run("labels", alone(labels))
+    steps.run("input method", alone(input_method))
+    steps.run("undo and redo", alone(undo_all))
+    steps.run("move with the mouse", alone(move_with_mouse))
+    steps.run("copy and paste", alone(copy_and_paste))
+    steps.run("paste a picture", alone(paste_picture))
+    steps.run("drop a picture", alone(drop_picture))
+    steps.run("drop a drawing", alone(drop_drawing))
+    if "libSDL3" in subprocess.run(["ldd", steps.program], capture_output=True, text=True).stdout and "LD_LIBRARY_PATH" not in os.environ:
+        print("skip  drop from a GTK program: that needs the SDL of a release, see packaging/linux/sdl-file-drop.patch")
+    else:
+        steps.run("drop from a GTK program", alone(drop_from_gtk))
+    steps.run("cursors", alone(cursors))
+    steps.run("resize", alone(resize))
+    steps.run("export", alone(export))
+    steps.run("sharp after zooming", alone(sharp_after_zoom))
+    steps.run("pictures of a page", alone(pictures_of_a_page))
+    steps.run("flowchart", alone(flowchart))
+    steps.run("web page", web_page)
+    steps.run("context menu", alone(context_menu))
+    steps.end()

@@ -3,23 +3,16 @@
 namespace chrome
 
 /// What the open dialogs remember.
-pub struct DialogState {
-    /// What the editor wants to know, and the number to answer with.
-    priv question: Option<(u32, editor.Question)> = .None
-}
-
-/// Keeps the questions of the editor, which the interface asks itself.
-fn Parts.take_question(mut p: Parts, r: editor.Request) -> bool {
-    let .Confirm { id, question } = r else { return false }
-    p.dialogs.question = .Some((id, question.clone()))
-    true
-}
+pub struct DialogState {}
 
 fn describe_dialogs(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
     describe_question(mut p, mut e, mut ui)
     if e.ui.clear_canvas_confirm { confirm_clear(mut p, mut e, mut ui) }
     if e.state.open_dialog is .Some(.JsonExport) { save_dialog(mut p, mut e, mut ui) }
     describe_export(mut p, mut e, mut ui)
+    describe_charts(mut p, mut e, mut ui)
+    describe_mermaid(mut p, mut e, mut ui)
+    describe_install(mut p, mut e, mut ui)
     if e.state.error_message is .Some(message) {
         let words = p.say(message)
         if !show_dialog(p, p.t("errorDialog.title"), .Small, mut ui, { ui => ui.text(words, size: 16.0, line: 21.0, wrap: true) }) {
@@ -47,8 +40,13 @@ fn bare_dialog(p: Parts, size: widget.DialogSize) -> widget.DialogStyle {
 }
 
 fn dialog_title(title: str, is_phone: bool, mut ui: widget.Ui) {
-    let line = ui.theme.dialog_border
     ui.text(title, size: 20.0, weight: .Bold, line: 26.0, role: .Heading, wrap: true)
+    title_line(is_phone, mut ui)
+}
+
+/// What is below a title.
+fn title_line(is_phone: bool, mut ui: widget.Ui) {
+    let line = ui.theme.dialog_border
     ui.block(h: .Px(12.0))
     ui.block(w: .Fill, h: .Px(1.0), style: .Some(widget.Style.fill(line, 0.0)))
     ui.block(h: .Px(if is_phone { BELOW_CLOSE } else { 24.0 }))
@@ -91,32 +89,17 @@ fn dialog_shell(mut ui: widget.Ui, title: str, s: Shell, body: (mut widget.Ui, g
 @derive(Copy, Eq, Show) enum Answer { Waiting, Yes, No }
 
 /// `ConfirmDialog`.
-fn confirm_dialog(p: Parts, title: str, question: str, mut ui: widget.Ui) -> Answer {
+fn confirm_dialog(p: Parts, title: str, question: str, mut ui: widget.Ui, tone: widget.Tone = .Danger) -> Answer {
     let answer: Answer = .Waiting
     let stays = show_dialog(p, title, .Small, mut ui) { ui =>
         ui.text(question, size: 16.0, line: 21.0, wrap: true)
         ui.block(h: .Px(16.0))
         ui.dialog_buttons { ui =>
             if ui.button(p.t("buttons.cancel"), skin: .Action(.None)) { answer = .No }
-            if ui.button(p.t("buttons.confirm"), skin: .Action(.Some(.Danger))) { answer = .Yes }
+            if ui.button(p.t("buttons.confirm"), skin: .Action(.Some(tone))) { answer = .Yes }
         }
     }
     if stays { answer } else { .No }
-}
-
-priv fn describe_question(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
-    let .Some((id, question)) = p.dialogs.question else { return }
-    let answer = match question {
-        .ReplaceDrawing => load_dialog(mut p, mut e, mut ui)
-        .OverwriteFile { name } => {
-            confirm_dialog(p, p.t("app.replaceFile"), t_with(p.lang, "app.replaceFileMessage", [("name", name.clone())]), mut ui)
-        }
-    }
-    if answer is .Waiting { return }
-    p.dialogs.question = .None
-    let reply = editor.Event.Reply(.Confirmed { id, is_confirmed: answer is .Yes })
-    p.watch_reply(reply)
-    p.requests.append_move(e.handle(move reply, p.now))
 }
 
 priv fn confirm_clear(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {

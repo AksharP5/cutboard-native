@@ -18,6 +18,8 @@ pub struct App {
     priv user_event: u32
     priv mods: Mods = Mods {}
     priv composing: bool = false
+    /// Key presses still in the queue from before text input was on.
+    priv textless_keys: u64 = 0
     priv mouse_x: f64 = 0.0
     priv mouse_y: f64 = 0.0
     /// Buttons held as of the last event returned, which SDL's own state can be ahead of.
@@ -68,7 +70,7 @@ pub fn App.open(info: AppInfo) -> App needs { Sdl, std.sys.Env } fails { Error }
         fail sdl_error("choose the display server")
     }
     // OpenGL ES starts in half the time of desktop OpenGL and draws as fast. SDL_RENDER_DRIVER in the environment wins.
-    if std.os.target() is .Linux { let _ = Sdl.set_hint(c"SDL_RENDER_DRIVER", c"opengles2,opengl,vulkan,software") }
+    if std.os.target() is .Linux && Sdl.get_hint(c"SDL_RENDER_DRIVER").is_none() { let _ = Sdl.set_hint(c"SDL_RENDER_DRIVER", c"opengles2,opengl,vulkan,software") }
     provide { std.mem.Arena } {
         if !Sdl.set_app_metadata(c_str(info.name), c_str(info.version), c_str(info.id)) {
             fail sdl_error("name the app")
@@ -123,6 +125,16 @@ pub fn App.next(mut app: App) -> Event needs { Sdl } {
 /// The next event if one is already waiting.
 pub fn App.poll(mut app: App) -> Option<Event> needs { Sdl } { pull(mut app, .None) }
 
+/// Before `Window.start_text`: keys that are waiting were pressed while text input was off, so SDL gives no `Text` for
+/// them. They come with one now, and what is typed fast after a click isn't lost.
+pub fn App.give_text_of_waiting_keys(mut app: App) needs { Sdl } {
+    let waiting: [u64; 1024] = [0; 1024]
+    app.textless_keys = std.num.max(Sdl.peep_events(mut waiting, 64, PEEK, KEY_DOWN, KEY_DOWN), 0).to_u64()
+}
+
+/// A press that writes its character.
+priv fn Key.types(k: Key) -> bool { !k.mods.ctrl && !k.mods.alt && !k.mods.meta && !k.composing && !k.key.is_empty() && std.text.next_grapheme(k.key, 0) == k.key.len() }
+
 /// Every motion folded into the last `Move` returned, oldest first, for freehand drawing. Valid until the next event.
 pub fn App.samples(app: App) -> [Sample] { app.samples }
 
@@ -136,6 +148,22 @@ pub fn App.set_timer(mut app: App, id: u32, delay_ns: u64) needs { Sdl } {
 }
 
 pub fn App.clear_timer(mut app: App, id: u32) { app.timers.retain { t => t.id != id } }
+
+/// The languages the person prefers, best first, such as `pt-BR` or `de`.
+pub fn preferred_locales() -> Vec<str> needs { Sdl } {
+    let out: Vec<str> = []
+    let count: i32 = 0
+    let list = Sdl.get_preferred_locales(mut count)
+    if list == 0 { return out }
+    for i in 0..count.to_u64() {
+        let locale = c_word(list + i * 8)
+        let country = read_c_str(c_word(locale + 8))
+        let language = read_c_str(c_word(locale))
+        out.push(if country == "" { language } else { "$language-$country" })
+    }
+    Sdl.free(list)
+    out
+}
 
 /// Wakes the event queue from any thread.
 @derive(Copy)
@@ -163,7 +191,13 @@ priv fn pull(mut app: App, patience: Patience) -> Option<Event> needs { Sdl } {
             let wait_ms = next_wake_ms(app)
             if !Sdl.wait_event(mut app.raw, wait_ms) { continue }
         }
-        if translate(mut app) is .Some(e) { return .Some(e) }
+        if translate(mut app) is .Some(e) {
+            if e is .Key(k) { if k.down && app.textless_keys > 0 {
+                app.textless_keys -= 1
+                if k.types() { app.held = .Some(.Text { window: k.window, text: k.key.clone() }) }
+            } }
+            return .Some(e)
+        }
     }
 }
 

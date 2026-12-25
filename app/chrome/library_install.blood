@@ -1,0 +1,37 @@
+/// Adding a library that a link on the web asked for. Port of `importLibraryFromURL` in `data/library.ts`; the window
+/// gets the file.
+namespace chrome
+
+pub struct InstallState { priv waiting: Option<model.Library> = .None }
+
+/// The file behind a link that `data.parse_library_link` read, or `.None` when it could not be fetched. `token` is the
+/// one of the link: a library that was not asked for from here is only added when the person agrees.
+pub fn Chrome.install_library(mut c: Chrome, mut e: editor.Editor, text: Option<str>, token: Option<str>, now: f64) -> Vec<editor.Request> {
+    c.parts.now = now
+    e.state.open_sidebar = .Some(model.OpenSidebar { tab: .Some(.Library) })
+    let library: Option<model.Library> = if text is .Some(x) { (try model.read_library(x, .Published)).ok() } else { .None }
+    if library is .Some(found) {
+        let is_ours = !c.parts.sidebar.token.is_empty() && token == .Some(c.parts.sidebar.token.clone())
+        if is_ours { c.parts.add_library(mut e, found) } else { c.parts.install.waiting = .Some(found.clone()) }
+    } else { e.state.error_message = .Some("errors.importLibraryError") }
+    c.parts.commit(mut e)
+    c.invalidate()
+    std.mem.take(mut c.parts.requests)
+}
+
+priv fn Parts.add_library(mut p: Parts, mut e: editor.Editor, library: model.Library) {
+    let text: [u8] = model.serialize_library_as_json(library.items, model.EXPORT_SOURCE)
+    let file = editor.File { name: "library.excalidrawlib", bytes: text.to_vec() }
+    p.requests.append_move(e.handle(.Reply(.Files { id: 0, purpose: .Library, files: [move file] }), p.now))
+}
+
+fn describe_install(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let .Some(library) = p.install.waiting else { return }
+    let question = t_with(p.lang, "alerts.confirmAddLibrary", [("numShapes", "${library.items.len()}")])
+    let answer = confirm_dialog(p, p.t("toolBar.library"), question, mut ui, .Primary)
+    if answer is .Waiting { return }
+    let library = library.clone()
+    p.install.waiting = .None
+    if answer is .Yes { p.add_library(mut e, library) }
+    ui.set_focus(0, false)
+}

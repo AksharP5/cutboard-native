@@ -1,0 +1,74 @@
+/// What happens to files that are dragged over the window, and the message while a drawing loads. Port of
+/// `components/FileDropOverlay.tsx` and `LoadingMessage.tsx`.
+namespace chrome
+
+/// The system tells what kind of files they are only when they are dropped, so this is what upstream says for unknown ones.
+fn describe_file_drop(p: Parts, e: editor.Editor, mut ui: widget.Ui) {
+    let .Some(drag) = e.file_drag() else { return }
+    let t = ui.theme
+    let is_low = ui.screen().h <= 420.0
+    let title = p.t(match drag { .Replace => "fileDrop.replace", .Add => "fileDrop.add" })
+    let f = widget.Float { margin: 0.0, flip: false, z: 9, dismiss: false, focus: false }
+    let veil = widget.Style { base: widget.Look { fill: t.overlay_bg }, enter: .Fade(120.0) }
+    let _ = ui.float(true, f, widget.Box { key: "file drop", w: .Fill, h: .Fill, pad: widget.Pad.all(16.0), align: .Center, justify: .Center, style: .Some(veil) }) { ui =>
+        let look = widget.Style { base: widget.Look { fill: t.island_bg, border: t.primary_light_darker, ink: t.text_primary }, border_width: 1.0, radii: raster.Radii.all(24.0), shadow: .Card }
+        let pad = if is_low { widget.Pad.all(20.0) } else { widget.Pad { l: 24.0, t: 32.0, r: 24.0, b: 24.0 } }
+        ui.column(widget.Box { key: "card", w: .Fill, max_w: 480.0, pad, align: .Center, style: .Some(look), role: .Status, name: title.clone() }) { ui =>
+            ui.text(title, size: 24.0, weight: .Bold, line: 31.2, w: .Fill, align: .Center, wrap: true)
+            ui.block(h: .Px(8.0))
+            let faint = widget.Style { base: widget.Look { opacity: 0.7 } }
+            ui.column(w: .Fill, style: .Some(faint)) { ui =>
+                if drag is .Replace {
+                    rich(mut ui, p.t("fileDrop.replaceHint"), size: 14.0, line: 24.5, justify: .Center)
+                } else {
+                    ui.text(p.t("fileDrop.keepHint"), size: 14.0, line: 24.5, w: .Fill, align: .Center, wrap: true)
+                }
+            }
+            let fainter = widget.Style { base: widget.Look { opacity: 0.45 } }
+            ui.column(w: .Fill, style: .Some(fainter)) { ui => ui.text("(${p.t("fileDrop.libraryHint")})", size: 12.0, line: 21.0, w: .Fill, align: .Center, wrap: true) }
+            ui.block(h: .Px(if is_low { 12.0 } else { 28.0 }))
+            let w = geo.js.min(430.0, ui.screen().w - 82.0)
+            let scale = if is_low { 0.72 } else { 0.96 }
+            let h = if is_low { 112.0 } else { 160.0 }
+            ui.draw(.Px(w), .Px(h), std.hash.wyhash("files $w $h ${t.is_dark}", if drag is .Replace { 1 } else { 0 })) { list => draw_files(mut list, t, geo.pt(w / 2.0, 8.0), scale, drag is .Replace) }
+        }
+    }
+}
+
+/// Two sheets of paper: the one behind is crossed out when it goes. Upstream has them float up and down for as long as
+/// they are there; here they rest.
+priv fn draw_files(mut list: raster.List, t: widget.Theme, top: geo.Point, scale: f64, replaces: bool) {
+    let paper = render.icon_path("M16 3h43l28 28v81c0 7-4 12-12 12H16c-8 0-12-5-12-12V15C4 7 8 3 16 3Z")
+    let corner = render.icon_path("M59 3v20c0 6 3 8 9 8h19")
+    let lines = render.icon_path("M24 61h43M24 77h43M24 93h26")
+    let cross = render.icon_path("M18 44l24 24M42 44L18 68")
+    let stroke = raster.StrokeStyle { width: 2.5, cap: .Round, join: .Round }
+    for is_back in [true, false] {
+        let ink = if is_back && replaces { t.primary_light_darker } else { t.primary }
+        let (x, y, angle): (f64, f64, f64) = if is_back { (-24.0, 8.0, -18.0) } else { (24.0, 0.0, 12.0) }
+        list.push_transform(geo.Affine.translation(top.x + x, top.y + y + 64.0 * scale / 0.96))
+        list.push_transform(geo.Affine.rotation(angle / 180.0 * std.f64.PI))
+        list.push_transform(geo.Affine.scaling(scale, scale))
+        list.push_transform(geo.Affine.translation(-50.0, -64.0))
+        list.fill(paper, .NonZero, t.island_bg)
+        list.stroke(paper, stroke, ink)
+        list.stroke(corner, stroke, ink)
+        if !(is_back && replaces) { list.stroke(lines, stroke, ink.fade(0.35)) }
+        if is_back && replaces { list.stroke(cross, raster.StrokeStyle { width: 4.0, cap: .Round, join: .Round }, ink) }
+        for _ in 0..4 { list.pop() }
+    }
+}
+
+/// How long a drawing may take to load before there is a word about it.
+priv const LOADING_DELAY: f64 = 250.0
+
+fn describe_loading(p: Parts, e: editor.Editor, mut ui: widget.Ui) {
+    if !e.state.is_loading || !ui.timer(std.hash.wyhash("loading", 0), LOADING_DELAY) { return }
+    let words = p.t("labels.loadingScene")
+    let ink = if ui.theme.is_dark { raster.Color.rgb(0xce, 0xd4, 0xda) } else { ui.theme.text_primary }
+    ui.column(widget.Box { key: "loading", w: .Fill, h: .Fill, pin: .Some(widget.Pin { l: 0.0, t: 0.0, r: 0.0, b: 0.0 }), align: .Center, justify: .Center, role: .Status, name: words.clone() }) { ui =>
+        ui.spinner(44.8, ink)
+        ui.block(h: .Px(12.8))
+        ui.text(words, size: 12.8, ink: ink, is_hidden: true)
+    }
+}

@@ -30,7 +30,24 @@ pub struct DrawingFile {
     priv saved_steps: u64 = 0
     priv looked_at: f64 = 0.0
     priv is_backed_up: bool = false
+    /// What is being written aside, and waits to take the place of the file or of the copy of unsaved work.
+    priv drafted: Option<Drafted> = .None
 }
+
+/// Text on its way to the disk, for a thread that may wait for it. Give it to `write_draft` and then to
+/// `Session.place_draft`.
+pub struct Draft {
+    /// Where it is written. It only becomes the file once all of it is on the disk.
+    pub aside: str
+    /// What it will replace.
+    pub target: str
+    priv text: str
+    /// The file as it was before the first save, when that is still to be kept.
+    priv backup: Option<str> = .None
+}
+
+/// What the file will be once the draft is in its place.
+priv struct Drafted { aside: str, print: Print, steps: u64, hash: str }
 
 /// Tells versions of a drawing apart without writing them out.
 @derive(Copy, Eq)
@@ -106,12 +123,11 @@ pub fn read_drawing(places: Places, path: str, recovers: bool = true) -> ReadDra
         .Err(e) => if !(e.kind is .NotFound) || is_picture { fail failure(if e.kind is .NotFound { "NOT_FOUND" } else { "UNREADABLE" }, "$e") }
     }
     if recovers && !is_picture && read_journal(places, full) is .Some(journal) {
-        let (text, disk) = move journal
-        let parsed = try parse_drawing(full, text)
+        let parsed = try parse_drawing(full, journal.document)
         if parsed is .Ok((kept, extras)) {
             file.is_recovered = true
             file.is_dirty = true
-            file.has_conflict = disk != file.disk
+            file.has_conflict = journal.disk != file.disk
             file.extras = move extras
             document = move kept
         }
@@ -187,6 +203,7 @@ fn DrawingFile.is_saved_now(mut f: DrawingFile, e: editor.Editor, text: str) {
     f.seen_settings = settings_of(e)
     f.saved_steps = e.history.undo_stack.len()
     f.error = .None
+    f.drafted = .None
 }
 
 /// Changes with what a drawing has besides its elements.
@@ -238,10 +255,9 @@ fn DrawingFile.save(mut f: DrawingFile, places: Places, e: editor.Editor, force:
 fn DrawingFile.write(mut f: DrawingFile, places: Places, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if std.path.parent_view(path) is .Some(folder) { if !std.sys.Fs.exists(folder)? { std.sys.Fs.make_dir_all(folder)? } }
     if !f.is_backed_up && std.sys.Fs.exists(path)? {
-        let backups = join(places.state, "backups")
         make_private_folder(places.state)?
-        make_private_folder(backups)?
-        std.sys.Fs.write(join(backups, "${file_key(path)}-${base_name(path)}"), std.sys.Fs.read(path)?)?
+        make_private_folder(join(places.state, "backups"))?
+        std.sys.Fs.write(places.backup(path), std.sys.Fs.read(path)?)?
         f.is_backed_up = true
     }
     std.sys.Fs.write(path, std.bytes.of_str(text))?
@@ -263,9 +279,15 @@ fn DrawingFile.has_changed_on_disk(mut f: DrawingFile, path: str) -> bool needs 
 
 /// Keeps a copy of unsaved work beside the drawings, to be found at the next start.
 fn DrawingFile.keep(mut f: DrawingFile, places: Places, e: editor.Editor, now: f64) needs { std.sys.Fs } {
+    f.drafted = .None
     let path = f.path.clone() ?? return
     let print = print_of(e)
     if print.versions == f.kept.versions && print.settings == f.kept.settings { return }
+    let done = try write_private(join(places.state, "recovery"), places.journal(path), std.bytes.of_str(f.journal_text(path, e, now)))
+    if done is .Err(why) { f.error = .Some("Could not keep a copy of unsaved work: $why") } else { f.kept = print }
+}
+
+priv fn DrawingFile.journal_text(f: DrawingFile, path: str, e: editor.Editor, now: f64) -> str {
     let out = std.bytes.Bytes.with_capacity(4096)
     out.push_str("{\"version\":1,\"filePath\":")
     std.json.push_str(mut out, path)
@@ -276,9 +298,75 @@ fn DrawingFile.keep(mut f: DrawingFile, places: Places, e: editor.Editor, now: f
     out.push_str(",\"document\":")
     out.push_str(f.text(e))
     out.push_str("}")
-    let done = try write_private(join(places.state, "recovery"), places.journal(path), out.view_of())
-    if done is .Err(why) { f.error = .Some("Could not keep a copy of unsaved work: $why") } else { f.kept = print }
+    out.into_str() ?? ""
 }
+
+/// What `save`, or else `keep`, would write now, and nothing when there is no need. No other draft may have this `name`.
+fn DrawingFile.draft(mut f: DrawingFile, places: Places, e: editor.Editor, name: str, now: f64) -> Option<Draft> {
+    let path = f.path.clone() ?? return .None
+    let print = print_of(e)
+    let is_own = f.saves_itself && !f.has_conflict
+    if !is_own && print.versions == f.kept.versions && print.settings == f.kept.settings { return .None }
+    let text = if is_own { f.text(e) } else { f.journal_text(path, e, now) }
+    if is_own { print.content = content_of(text) }
+    let target = if is_own { path.clone() } else { places.journal(path) }
+    let aside = "$target.$name.part"
+    f.drafted = .Some(Drafted { aside: aside.clone(), print, steps: e.history.undo_stack.len(), hash: if is_own { content_hash(text) } else { "" } })
+    .Some(Draft { aside, target, text, backup: if is_own && !f.is_backed_up { .Some(places.backup(path)) } else { .None } })
+}
+
+/// Writes a draft beside what it will replace, and returns when it is on the disk.
+pub fn write_draft(places: Places, d: Draft) needs { std.sys.Fs } fails { std.sys.IoError } {
+    make_private_folder(places.state)?
+    if d.backup is .Some(copy) {
+        make_private_folder(join(places.state, "backups"))?
+        if std.sys.Fs.exists(d.target)? { std.sys.Fs.write(copy, std.sys.Fs.read(d.target)?)? }
+    }
+    if std.path.parent_view(d.target) is .Some(folder) { make_private_folder(folder)? }
+    std.sys.Fs.write(d.aside, std.bytes.of_str(d.text))?
+}
+
+/// Puts a written draft in its place, unless something newer was saved since, or the drawing is no longer open.
+fn DrawingFile.place(mut f: DrawingFile, places: Places, e: editor.Editor, aside: str, trouble: Option<str>) needs { std.sys.Fs } {
+    let is_wanted = if f.drafted is .Some(d) { d.aside == aside } else { false }
+    let drafted: Option<Drafted> = if is_wanted { std.mem.take(mut f.drafted) } else { .None }
+    let .Some(d) = drafted else { return drop_draft(aside) }
+    let path = f.path.clone() ?? return drop_draft(aside)
+    let is_own = d.hash != ""
+    if is_own && f.has_changed_on_disk(path) {
+        // The next turn keeps a copy of what couldn't be saved.
+        f.has_conflict = true
+        f.changed_at = .Some(f.last_change)
+        return drop_draft(aside)
+    }
+    let why = trouble.clone()
+    if why.is_none() { if (try std.sys.Fs.rename(aside, if is_own { path } else { places.journal(path) })) is .Err(e) { why = .Some("$e") } }
+    if why is .Some(reason) {
+        f.error = .Some(if is_own { "Could not save $reason" } else { "Could not keep a copy of unsaved work: $reason" })
+        return drop_draft(aside)
+    }
+    f.kept = d.print
+    f.error = .None
+    if !is_own { return }
+    f.saved = d.print
+    f.saved_steps = d.steps
+    f.is_recovered = false
+    f.is_backed_up = true
+    f.disk = .Some(d.hash.clone())
+    f.disk_stamp = stamp_of(path)
+    f.check_dirty(e)
+    let _ = try std.sys.Fs.remove(places.journal(path))
+}
+
+/// Removes what a process that was ended while it wrote has left. Only for who has claimed the drawing.
+fn drop_old_drafts(target: str) needs { std.sys.Fs } {
+    if (try std.path.parent(target)) is .Ok(folder) {
+        let entries: Vec<std.sys.DirEntry> = (try std.sys.Fs.list(folder)).ok() ?? []
+        for x in entries { if x.name.starts_with("${base_name(target)}.") && x.name.ends_with(".part") { drop_draft(join(folder, x.name)) } }
+    }
+}
+
+priv fn drop_draft(aside: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(aside) }
 
 priv fn write_private(folder: str, path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     if std.path.parent_view(folder) is .Some(up) { make_private_folder(up)? }
@@ -286,23 +374,25 @@ priv fn write_private(folder: str, path: str, bytes: [u8]) needs { std.sys.Fs } 
     std.sys.Fs.write(path, bytes.to_vec())?
 }
 
-/// The unsaved drawing kept for this file, and the hash of the file it was made from.
-priv fn read_journal(places: Places, path: str) -> Option<(str, Option<str>)> needs { std.sys.Fs } {
+/// Unsaved work: the drawing, its path, and the hash of the file that it was made from.
+priv struct Journal { path: str = "", document: str = "", disk: Option<str> = .None }
+
+priv fn read_journal(places: Places, path: str) -> Option<Journal> needs { std.sys.Fs } {
     let text: Option<str> = try std.sys.Fs.read_text(places.journal(path))
     (try parse_journal(text ?? return .None)).ok()
 }
 
-priv fn parse_journal(text: str) -> (str, Option<str>) fails { std.json.Bad } {
-    let document = ""
-    let disk: Option<str> = .None
+priv fn parse_journal(text: str) -> Journal fails { std.json.Bad } {
+    let out = Journal {}
     let p = std.json.Pull.new(text)
     p.enter_object()?
     while p.next_field_key()? is .Some(raw) {
         match field_name(raw) {
-            "document" => { document = std.text.from_utf8_lossy(p.read_raw()?) }
-            "diskHash" => { disk = p.decode<Option<str>>()? }
+            "document" => { out.document = std.text.from_utf8_lossy(p.read_raw()?) }
+            "filePath" => { out.path = p.decode<str>()? }
+            "diskHash" => { out.disk = p.decode<Option<str>>()? }
             _ => p.skip_value()?
         }
     }
-    (move document, move disk)
+    out
 }

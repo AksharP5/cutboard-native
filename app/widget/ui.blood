@@ -87,8 +87,8 @@ pub struct Ui {
     priv watched: Vec<u64> = []
     priv focus: u64 = 0
     priv is_focus_visible: bool = false
-    /// The last input was a key rather than a press: what code focuses then shows its ring, as in a browser.
-    priv is_key_last: bool = false
+    /// What code focuses shows its ring, as Chromium decides it: not when the last input was a press on a control.
+    priv shows_ring: bool = true
     priv is_space_down: bool = false
     priv stack: Vec<Standing> = []
     priv timers: Vec<Timer> = []
@@ -346,6 +346,12 @@ pub struct TextStyle {
     pub ink: raster.Color = CLEAR
     /// Breaks into lines at the width it gets.
     pub wrap: bool = false
+    /// Breaks within words too, to fill every line.
+    pub wrap_anywhere: bool = false
+    /// The bytes of the text that are bold.
+    pub bold: Span = Span {}
+    /// Leaning letters.
+    pub slant: bool = false
     /// Ends in an ellipsis when it is too long, and gives up space in a row.
     pub ellipsis: bool = false
     pub align: Align = .Start
@@ -362,14 +368,14 @@ pub struct TextStyle {
 pub fn Ui.text(mut ui: Ui, words: str, t: TextStyle = TextStyle {}) {
     let id = ui.make_id("")
     let span = ui.say(words)
-    let overflow: Overflow = if t.wrap { .Wrap } else if t.ellipsis { .Ellipsis } else { .Clip }
-    let kind = Type { size: t.size, weight: t.weight, line: t.line, spacing: t.spacing, family: t.family }
+    let overflow: Overflow = if t.wrap_anywhere { .WrapAnywhere } else if t.wrap { .Wrap } else if t.ellipsis { .Ellipsis } else { .Clip }
+    let kind = Type { size: t.size, weight: t.weight, line: t.line, spacing: t.spacing, family: t.family, bold: t.bold, slant: t.slant }
     let flow = Flow {
         w: t.w
         min_w: t.min_w
         max_w: t.max_w
         grow: t.grow
-        is_shrinkable: t.wrap || t.ellipsis
+        is_shrinkable: !(overflow is .Clip)
         pin: t.pin
     }
     let what: What = .Text { words: span, kind, overflow, align: t.align }
@@ -455,14 +461,15 @@ fn Ui.compare(mut ui: Ui) {
     ui.compare_bars()
     for i in 0..ui.nodes.len() {
         let node = ui.nodes[i]
-        if node.what is .Box && node.style == NOBODY && !node.has(SCROLLS_X | SCROLLS_Y) { continue }
+        let is_bare = node.is_bare()
         let j: u64 = if i < ui.old_nodes.len() && ui.old_nodes[i].id == node.id { i } else {
             let at = ui.old_ids.get(node.id) ?? {
-                ui.touch(ui.places[i].reach)
+                if !is_bare { ui.touch(ui.places[i].reach) }
                 continue
             }
             at.to_u64()
         }
+        if is_bare && ui.old_nodes[j].is_bare() { continue }
         if j >= ui.old_places.len() {
             ui.touch(ui.places[i].reach)
             continue
@@ -479,6 +486,9 @@ fn Ui.compare(mut ui: Ui) {
         if ui.ids.get(ui.old_nodes[j].id) is .None && j < ui.old_places.len() { ui.touch(ui.old_places[j].reach) }
     }
 }
+
+/// A box that paints nothing of its own.
+priv fn Node.is_bare(n: Node) -> bool { n.what is .Box && n.style == NOBODY && !n.has(SCROLLS_X | SCROLLS_Y) }
 
 /// Whether a node paints the same as it did.
 fn Ui.is_alike(ui: Ui, now: Node, old: Node) -> bool {
@@ -500,4 +510,16 @@ fn Ui.is_alike(ui: Ui, now: Node, old: Node) -> bool {
 pub fn Ui.rect(ui: Ui, id: u64) -> Option<geo.Bounds> {
     let at = (if ui.is_settled { ui.ids.get(id) } else { ui.old_ids.get(id) })?
     .Some(ui.places[at.to_u64()].rect())
+}
+
+/// Whether a text described with `ellipsis` was too long for its room the last time.
+pub fn Ui.is_cut(ui: Ui, id: u64) -> bool {
+    let i = (if ui.is_settled { ui.ids.get(id) } else { ui.old_ids.get(id) }) ?? return false
+    let i = i.to_u64()
+    let node = if ui.is_settled { ui.nodes[i] } else { ui.old_nodes[i] }
+    let .Text { words, .. } = node.what else { return false }
+    let at = ui.places[i].text
+    if at == NOBODY || at.to_u64() >= ui.shapes.blocks.len() { return false }
+    let lines = ui.shapes.blocks[at.to_u64()].lines
+    !lines.is_empty() && lines[lines.len() - 1].to < (words.to - words.from).to_u64()
 }
