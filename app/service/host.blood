@@ -14,6 +14,8 @@ pub linear struct Host {
     priv path: Option<str> = .None
     priv address: str = ""
     priv is_window: bool
+    /// The call that waits for fonts, which a window has a thread to look for.
+    priv waiting: Option<Arrival> = .None
     priv listeners: Vec<Listener> = []
 }
 
@@ -45,7 +47,7 @@ pub fn Host.new(places: Places, font_path: str, pid: u64, address: str, is_windo
 /// Shows another drawing, or without a path the untitled one. What was open is saved or kept first. Fails `BUSY` when
 /// another window has it: `raise_other` brings that one to the front.
 pub fn Host.show(mut h: Host, mut e: editor.Editor, path: Option<str>, now: f64)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } fails { Failure }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks } fails { Failure }
 {
     let wanted = whole_path(path.clone() ?? h.session.places.untitled()) catch { why => fail failure("UNREADABLE", "$why") }
     if h.path is .Some(own) && is_same_file(own, wanted) { return }
@@ -57,7 +59,7 @@ pub fn Host.show(mut h: Host, mut e: editor.Editor, path: Option<str>, now: f64)
 
 /// Opens a drawing, asking a host without a window for it if there is one.
 fn Session.open_patiently(mut s: Session, mut e: editor.Editor, path: Option<str>, wanted: str, now: f64) -> Claim
-    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } fails { Failure }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks } fails { Failure }
 {
     let until = std.sys.Clock.now() + PATIENCE_NS
     while true {
@@ -114,7 +116,17 @@ pub fn Host.is_used(h: Host) needs { std.sys.Fs } { write_address(h.session.plac
 /// edited, or the time it returned has come, which is in milliseconds since 1970.
 pub fn Host.turn(mut h: Host, mut e: editor.Editor, door: Door, now: f64) -> Option<f64> needs { std.sys.Fs, std.tasks.Tasks } {
     let done: u64 = 0
-    while done < PER_TURN && door.take() is .Some(a) {
+    while done < PER_TURN {
+        let next = std.mem.take(mut h.waiting)
+        if next.is_none() { next = door.take() }
+        if h.is_window && next is .Some(.Asked { params, .. }) {
+            h.session.look_for_fonts(mut e, params)
+            if e.fonts.is_waiting() {
+                h.waiting = move next
+                break
+            }
+        }
+        let .Some(a) = move next else { break }
         h.meet(mut e, door, move a, now)
         done += 1
     }

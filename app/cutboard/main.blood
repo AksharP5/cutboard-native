@@ -92,7 +92,7 @@ priv fn run_at(door: service.Door, places: service.Places, asked: service.OpenWi
     let stopped: std.sync.Atomic<u32> = std.sync.Atomic.new(0)
     let wanted = std.sync.Channel.unbounded<WantedFonts>()
     let found = std.sync.Channel.unbounded<FoundFonts>()
-    let failure = work_and_wait(mut app, board, door, files, pictures, answers, stopped, wanted, found, installed_fonts())
+    let failure = work_and_wait(mut app, board, door, files, pictures, answers, stopped, wanted, found, places)
     std.sync.Channel.release(move files)
     std.sync.Channel.release(move pictures)
     std.sync.Channel.release(move answers)
@@ -107,13 +107,13 @@ priv fn run_at(door: service.Door, places: service.Places, asked: service.OpenWi
 /// The loop of the window, with the workers beside it. Files that are still to be written when it ends are.
 priv fn work_and_wait(
     mut app: platform.App, board: u64, door: service.Door, files: std.sync.Channel<Job>, pictures: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>, stopped: std.sync.Atomic<u32>,
-    wanted: std.sync.Channel<WantedFonts>, found: std.sync.Channel<FoundFonts>, installed: InstalledFonts,
+    wanted: std.sync.Channel<WantedFonts>, found: std.sync.Channel<FoundFonts>, places: service.Places,
 ) -> Option<platform.Error> needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client, platform.Sdl, web.Native } {
     let waker = app.waker()
     scope {
-        let clerk = fork { work(files, answers, stopped, installed, waker) }
-        let painter = fork { work(pictures, answers, stopped, installed, waker) }
-        let librarian = fork { find_fonts(wanted, found, installed, waker) }
+        let clerk = fork { work(files, answers, stopped, places, waker) }
+        let painter = fork { work(pictures, answers, stopped, places, waker) }
+        let librarian = fork { find_fonts(wanted, found, places, waker) }
         let porter = fork { provide { Wake(waker) } { door.work() } }
         let failure = loop_until_closed(mut app, board, door, files, pictures, answers, stopped, wanted, found)
         std.tasks.Task.cancel(move librarian)
@@ -141,7 +141,7 @@ priv fn loop_until_closed(
         let desk = std.hot.box_take<Desk>(board)
         while answers.try_recv() is .Ok(answer) { desk.take_answer(mut app, move answer) }
         stopped.store(desk.stopped_export, .Release)
-        while found.try_recv() is .Ok(fonts) { desk.take_fonts(move fonts) }
+        while found.try_recv() is .Ok(fonts) { desk.take_fonts(mut app, move fonts) }
         let turned = try desk.turn(mut app, door, move first)
         desk.ask_for_fonts(wanted)
         for job in move std.mem.take(mut desk.jobs) {

@@ -12,7 +12,7 @@ priv const LOOK_EVERY: f64 = 2000.0
 /// Shows another drawing: the file at `path`, or without one the untitled drawing, which saves itself. A file that
 /// isn't there is a new drawing. Unsaved work of last time comes back. Release the claim once the drawing is closed or
 /// another is open. Fails `BUSY` when another process has the drawing; then ask that process.
-pub fn Session.open(mut s: Session, mut e: editor.Editor, path: Option<str>, now: f64) -> Claim needs { std.sys.Fs } fails { Failure } {
+pub fn Session.open(mut s: Session, mut e: editor.Editor, path: Option<str>, now: f64) -> Claim needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let brought = try import_old(s.places, mut e)
     match move brought {
         .Ok(found) => if !found.is_empty() { s.imported = move found }
@@ -38,13 +38,14 @@ pub fn Session.open(mut s: Session, mut e: editor.Editor, path: Option<str>, now
 }
 
 /// Shows a drawing that was read, in place of the one that is there. This is no step that can be undone.
-pub fn Session.show(mut s: Session, mut e: editor.Editor, move read: ReadDrawing, now: f64) {
+pub fn Session.show(mut s: Session, mut e: editor.Editor, move read: ReadDrawing, now: f64) needs { std.sys.Fs, std.tasks.Tasks } {
     s.forget_everything()
     let ReadDrawing { document, file } = move read
     let starts_dirty = file.is_dirty
     let was_recovered = file.is_recovered
     let has_conflict = file.has_conflict
     s.file = move file
+    s.find_note_fonts(mut e, document)
     show_document(mut e, move document)
     s.settle(mut e, now)
     let text = s.file.text(e)
@@ -62,7 +63,7 @@ pub fn Session.show(mut s: Session, mut e: editor.Editor, move read: ReadDrawing
 
 /// Does what is due: saves a drawing that saves itself, keeps a copy of other unsaved work, and looks at the file.
 /// Returns when to come back.
-pub fn Session.tick(mut s: Session, mut e: editor.Editor, now: f64) -> Option<f64> needs { std.sys.Fs } {
+pub fn Session.tick(mut s: Session, mut e: editor.Editor, now: f64) -> Option<f64> needs { std.sys.Fs, std.tasks.Tasks } {
     let _ = s.observe(e)
     if s.file.path.is_none() { return .None }
     if s.typing.is_some() || s.preview.is_some() { return .Some(now + SAVE_AFTER) }
@@ -105,7 +106,7 @@ pub fn Session.place_draft(mut s: Session, e: editor.Editor, aside: str, trouble
 
 /// Takes over what something else wrote to the file, as a step that can be undone. With unsaved changes here, only
 /// says that there is a conflict.
-pub fn Session.look_at_file(mut s: Session, mut e: editor.Editor, now: f64) needs { std.sys.Fs } {
+pub fn Session.look_at_file(mut s: Session, mut e: editor.Editor, now: f64) needs { std.sys.Fs, std.tasks.Tasks } {
     let path = s.file.path.clone() ?? return
     if s.file.has_conflict || !s.file.has_changed_on_disk(path) { return }
     s.revision += 1

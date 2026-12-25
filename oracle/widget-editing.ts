@@ -1,35 +1,8 @@
 // Writes app/widget/fixtures/editing.json: what random keys do in Chromium's own text fields, with the keys of Linux.
 // Run: bun oracle/widget-editing.ts
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { chromiumExecutable } from "./chromium";
-
-const executable = chromiumExecutable();
-if (!executable) throw new Error("Chromium is not installed");
-const profile = mkdtempSync(join(tmpdir(), "widget-editing-"));
-const browser = Bun.spawn([executable, "--headless=new", "--no-sandbox", "--disable-gpu", "--font-render-hinting=none", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"], { stdout: "ignore", stderr: "pipe" });
-
-async function connect() {
-  let seen = "";
-  for await (const chunk of browser.stderr) {
-    seen += new TextDecoder().decode(chunk);
-    const port = seen.match(/ws:\/\/127\.0\.0\.1:(\d+)\//)?.[1];
-    if (!port) continue;
-    const targets: { type: string; webSocketDebuggerUrl: string }[] = await (await fetch(`http://127.0.0.1:${port}/json`)).json();
-    const socket = new WebSocket(targets.find(({ type }) => type === "page")!.webSocketDebuggerUrl);
-    await new Promise((done, fail) => { socket.onopen = done; socket.onerror = fail; });
-    const waiting = new Map<number, (answer: any) => void>();
-    socket.onmessage = ({ data }) => { const answer = JSON.parse(String(data)); waiting.get(answer.id)?.(answer); };
-    let last = 0;
-    return (method: string, params: object = {}) => new Promise<any>((done, fail) => {
-      const id = ++last;
-      waiting.set(id, ({ result, error }) => { waiting.delete(id); if (error) fail(new Error(`${method}: ${error.message}`)); else done(result); });
-      socket.send(JSON.stringify({ id, method, params }));
-    });
-  }
-  throw new Error("Chromium did not start");
-}
+import { withPage } from "./chromium";
 
 let seed = 7;
 const random = (n: number) => { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return (seed >> 8) % n; };
@@ -46,10 +19,7 @@ const samples = [
   { area: true, text: "  indented\n\ttabbed words here and there\n" },
 ];
 
-try {
-  const send = await connect();
-  await send("Page.enable");
-  const evaluate = async (expression: string) => (await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true })).result.value;
+await withPage(async ({ send, evaluate }) => {
   await evaluate(`document.body.innerHTML = '<style>*{margin:0;padding:0;border:0;outline:0;font:14px/18px "Liberation Sans"}</style><input id=line dir=auto style="width:260px"><textarea id=area dir=auto style="width:220px;height:300px;overflow:hidden;resize:none"></textarea>'`);
   const cases = [];
   for (let i = 0; i < 120; i++) {
@@ -90,8 +60,4 @@ try {
   mkdirSync(out, { recursive: true });
   await Bun.write(join(out, "editing.json"), `[\n${cases.map((c) => JSON.stringify(c)).join(",\n")}\n]\n`);
   console.log(`${cases.length} cases`);
-} finally {
-  browser.kill();
-  await browser.exited;
-  rmSync(profile, { recursive: true, force: true });
-}
+});
