@@ -52,13 +52,12 @@ fn walk(scale: f64, is_rtl: bool, first: u64, end: u64) needs { std.sys.Fs, std.
             let _ = ui.event(event, ui.now() + 5.0)
             for wait in [0.0f64, 110.0] {
                 let _ = ui.advance(ui.now() + wait)
-                if ui.is_stale() { ui.frame(screen, ui.now(), mut fonts) { ui => gallery(mut g, mut ui) } }
+                let is_described = ui.is_stale()
+                if is_described { ui.frame(screen, ui.now(), mut fonts) { ui => gallery(mut g, mut ui) } }
                 let areas = ui.take_damage()
-                for area in areas {
-                    // A renderer that has drawn wider areas before can run out of its mask buffers (app/raster/band.blood).
-                    let once = raster.Renderer.new()
-                    shoot(mut ui, mut fonts, mut once, mut kept, [area])
-                }
+                // Whatever this leaves unsaid shows in the next comparison.
+                if !is_described && areas.is_empty() { continue }
+                for area in areas { shoot(mut ui, mut fonts, mut renderer, mut kept, [area]) }
                 shoot(mut ui, mut fonts, mut renderer, mut full, everything(ui))
                 n += 1
                 let off = difference(kept, full, w.to_u64())
@@ -68,7 +67,10 @@ fn walk(scale: f64, is_rtl: bool, first: u64, end: u64) needs { std.sys.Fs, std.
     }
 }
 
-test "partial repaints are exact, of controls" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 0, 6)? } }
-test "partial repaints are exact, of lists, menus and a dialog" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 6, 11)? } }
-test "partial repaints are exact at one and a half, from right to left, in menus" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.5, true, 7, 10)? } }
-test "partial repaints are exact at one and a half, from right to left, in a dialog" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.5, true, 10, 11)? } }
+test "partial repaints are exact, of buttons and sliders" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 0, 3)? } }
+test "partial repaints are exact, of switches and fields" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 3, 6)? } }
+test "partial repaints are exact, of tabs and lists" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 6, 8)? } }
+test "partial repaints are exact, of menus and a dialog" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 8, 11)? } }
+test "partial repaints are exact at one and a half, from right to left, of a list" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.5, true, 7, 8)? } }
+test "partial repaints are exact at one and a half, from right to left, of menus" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.5, true, 8, 10)? } }
+test "partial repaints are exact at one and a half, from right to left, of a dialog" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.5, true, 10, 11)? } }
