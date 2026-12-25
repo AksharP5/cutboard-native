@@ -652,6 +652,16 @@ The recorded suites in `app/editor/fixtures` compare the headless Blood editor w
 - An arrow whose points are open stays open while its label is edited, and upstream then finishes it over and over on a timer. Cutboard finishes it once per event, with the same result.
 - Left out: scroll bars, collaboration, custom tools and the props of a host page, `goToCollaborator`, `createContainerFromText`, `elementStats`, and the experimental `COMPLEX_BINDINGS`.
 
+## Numbers: the last digit
+
+The reference is Chrome. 40,000 inputs to each of 22 `Math` functions gave the same bits in Chrome 155, Chromium 158 and Node 27, all on Linux arm64. `geo.js` gives those bits for `sin`, `cos`, `tan`, `asin`, `acos`, `atan2` and `hypot` on all values in `app/geo/fixtures/maths.json`. Known to differ, always by one in the last place:
+
+- `Math.atan`: 2 of 1,844 values. Chrome's own is not the nearest double there; ours is.
+- `**` and `Math.pow`: 2 of 836 values, and 7 of 2,349 cubes. Chrome takes these from the C library of the system it runs on, so it differs from itself between systems.
+- `Math.log10`, used by the zoom of the wheel and by radar charts: 2 of 1,249 values.
+
+Unverified: Chrome on x86, macOS and Windows. Fixtures of `history`, the `model_basics`, `model_scene`, `data-library`, `raster`, `render-decode` and `mermaid` suites are recorded in Bun or a browser; their tests pass with the new numbers.
+
 ## Where files differ on purpose
 
 Upstream is a web page that keeps one drawing in the browser. Cutboard's window has a file, so:

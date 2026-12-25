@@ -1,0 +1,54 @@
+/// Times what one more sample of the pen costs to show: `PEN_BENCH=<file> blood test app/render --release -k timing`.
+namespace render
+
+/// Crosses itself again and again within the same box.
+priv fn on_scribble(i: u64) -> geo.Point {
+    let t = i.to_f64()
+    geo.pt(geo.js.sin(t * 0.031) * 500.0, geo.js.sin(t * 0.047 + 1.0) * 350.0)
+}
+
+/// Turns outwards, so that every round makes the box larger on all sides.
+priv fn on_spiral(i: u64) -> geo.Point {
+    let (sin, cos) = geo.js.sin_cos(i.to_f64() * 0.05)
+    let reach = 20.0 + i.to_f64() * 0.07
+    geo.pt(cos * reach, sin * reach)
+}
+
+priv const SAMPLES: u64 = 250
+
+/// The middle and the 95th of 100 frames, in microseconds, each showing one more sample of a stroke of `count`.
+priv fn time_pen(count: u64, variability: model.StrokeVariability, at: u64 -> geo.Point) -> (f64, f64) needs { std.sys.Clock, std.tasks.Tasks } {
+    let e = model.Element { id: "stroke", ty: .Freedraw, x: 700.0, y: 450.0, stroke_width: 2.0, stroke_variability: variability }
+    e.points = [at(i) for i in 0..count]
+    let scene = model.Scene.new([move e])
+    let state = model.AppState { width: 1400.0, height: 900.0 }
+    state.new_element = .Some("stroke")
+    let fonts = typeface.Fonts.none()
+    let images = ImageCache.new()
+    let canvas = Canvas.new()
+    let took: Vec<u64> = []
+    for i in count..count + SAMPLES {
+        scene.elements[0].points.push(at(i))
+        scene.touch(0)
+        let from = std.sys.Clock.now()
+        let _ = canvas.paint(scene, state, SceneInput {}, OverlayInput {}, mut fonts, mut images)
+        took.push(std.sys.Clock.now() - from)
+    }
+    (move fonts).close()
+    took.sort()
+    (took[SAMPLES / 2].to_f64() / 1000.0, took[SAMPLES * 95 / 100].to_f64() / 1000.0)
+}
+
+test "timing" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let path = std.os.env("PEN_BENCH") ?? { return }
+    let out = "microseconds for a further sample: middle, 95th\n"
+    for (name, variability) in [("constant", model.StrokeVariability.Constant), ("variable", model.StrokeVariability.Variable)] {
+        for count in [100u64, 1000, 5000, 20000] {
+            let (middle, late) = time_pen(count, variability, { i => on_scribble(i) })
+            out.push("$name scribble $count: $middle $late\n")
+        }
+        let (middle, late) = time_pen(5000, variability, { i => on_spiral(i) })
+        out.push("$name spiral 5000: $middle $late\n")
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(out))?
+} }

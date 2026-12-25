@@ -15,6 +15,13 @@ export function rng(seed: number) {
   };
   return {
     next,
+    /** In place, and alike in every engine, unlike `sort` with a random comparator. */
+    shuffle: <T>(items: T[]) => {
+      for (let i = items.length - 1; i > 0; i--) {
+        const k = Math.floor(next() * (i + 1));
+        [items[i], items[k]] = [items[k]!, items[i]!];
+      }
+    },
     range: (min: number, max: number) => min + next() * (max - min),
     int: (min: number, max: number) => Math.floor(min + next() * (max - min + 1)),
     pick: <T>(items: readonly T[]) => items[Math.floor(next() * items.length)]!,
