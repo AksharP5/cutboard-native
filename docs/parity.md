@@ -18,9 +18,25 @@ Cutboard is a port of Excalidraw at the commit pinned in `upstream/excalidraw` (
 
 ## Not checked yet
 
-- Windows and macOS have had much less use than Linux. Web pages in a drawing have only been tried on Linux.
+- Windows and macOS have had much less use than Linux: see [Windows and macOS](#windows-and-macos).
 - Screen readers. The interface keeps a list of its controls with their names and roles, but no system can read it yet.
 - Real pens, tablets and touchscreens. Their input is tested with recorded events only.
+
+## Windows and macOS
+
+CI installs each build on Windows Server 2025 and macOS 15 and uses it there with a mouse and a keyboard. [Building Cutboard](building.md#on-a-real-desktop) lists the steps. Beyond those, this was tried by hand on Windows Server 2025, with a screen of 1280 x 800 and no graphics card:
+
+- A Japanese input method, text from Notepad, a picture into Paint, and a picture and a drawing dropped from the Explorer.
+- Scaling of 150% and 200%, two strokes of the pen of more than a thousand points, `cutboard` in a new terminal, and the uninstaller, which leaves drawings and settings.
+
+Known to differ on Windows: the first press ever in a web page of a drawing may not give it the keyboard. Press again. It comes from WebView2 setting up its new profile and doesn't happen after that.
+
+Not tried:
+
+- Windows 10 and 11 themselves, a graphics card, larger screens, several screens, touch.
+- On macOS: a Retina screen, an input method, dropping files, the clipboard of other apps such as Preview, and a double-click in the Finder itself. CI opens files with `open`, which sends the same event.
+- What SmartScreen and Gatekeeper say about a downloaded copy.
+- Getting a library from the libraries website.
 
 ## Drawing
 
