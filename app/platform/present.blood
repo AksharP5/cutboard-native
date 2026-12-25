@@ -79,6 +79,17 @@ pub fn Window.upload(w: Window, layer: Layer, pixels: [u8], damage: [Rect]) need
     }
 }
 
+/// Copies one rectangle of a premultiplied RGBA8 image `width` pixels wide to another place of the layer. Both must fit.
+pub fn Window.upload_part(w: Window, layer: Layer, pixels: [u8], width: u32, from: Rect, to_x: i32, to_y: i32) needs { Sdl } fails { Error } {
+    let slot = w.layers[layer.index]
+    let pitch = width.to_u64() * 4
+    assert from.x >= 0 && from.y >= 0 && from.w > 0 && from.h > 0 && from.x + from.w <= width.to_i32()
+    assert (from.y + from.h).to_u64() * pitch <= pixels.len()
+    assert to_x >= 0 && to_y >= 0 && to_x + from.w <= slot.width.to_i32() && to_y + from.h <= slot.height.to_i32()
+    let area: [i32; 4] = [to_x, to_y, from.w, from.h]
+    if !Sdl.update_texture(slot.texture, area, pixels[from.y.to_u64() * pitch + from.x.to_u64() * 4..], pitch.to_i32()) { fail sdl_error("upload pixels") }
+}
+
 /// Clears to an opaque colour, draws the layers in order and shows the frame at the next vertical sync.
 pub fn Window.present(mut w: Window, background: [u8; 3], draws: [Draw]) needs { Sdl } fails { Error } {
     if !w.shown {

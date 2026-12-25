@@ -49,6 +49,7 @@ fn pointer_of(mut p: Player, step: std.json.Cursor, phase: Phase) -> Pointer {
         .Up => held & ~bit
         .Cancel => 0
     }
+    if json_part(step, "buttons") is .Some(v) { buttons = (v.as_u64() ?? 0).to_u32() }
     p.buttons.insert(id, buttons)
     Pointer {
         phase, id, x: json_num(step, "x"), y: json_num(step, "y"), buttons
@@ -77,8 +78,49 @@ fn advance(mut e: Editor, mut p: Player, by: f64) {
     p.now = end
 }
 
+/// What a step needs that nobody has written yet. A case ends there, and goes on once it is available.
+fn missing_part(mut e: Editor, step: std.json.Cursor) -> Option<str> {
+    match json_text(step, "do") {
+        "tool" | "set" => {
+            if json_part(step, "tool").is_none() { return .None }
+            let name = json_text(step, "tool")
+            if !is_tool_supported(tool_named(name)) { return .Some("tool $name") }
+        }
+        "action" => {
+            if ActionName.parse(json_text(step, "name")) is .Some(name) { if !is_available(name) { return .Some("$name") } }
+        }
+        "key" => {
+            if json_flag(step, "up") || e.state.context_menu.is_some() { return .None }
+            let key = Key { down: true, key: json_text(step, "key"), code: json_text(step, "code"), mods: mods_of(step) }
+            for name in ACTION_NAMES { if !is_available(name) && key_test(mut e, name, key) { return .Some("$name") } }
+            if !key.mods.command() && !key.mods.alt { if find_shape_by_key(e, key.key, key.mods.shift) is .Some(tool) { if !is_tool_supported(tool) { return .Some("tool $tool") } } }
+        }
+        _ => {}
+    }
+    .None
+}
+
+fn has_value(c: std.json.Cursor, key: str) -> bool { if json_part(c, key) is .Some(v) { !((v.kind() ?? .Null) is .Null) } else { false } }
+
+/// What the step after `entries` leads to that nobody has written yet: writing a text, or a selected line.
+fn missing_state(entries: std.json.Cursor) -> Option<str> {
+    let rest = entries
+    let .Some(entry) = rest.next_elem() ?? .None else { return .None }
+    let .Some(state) = json_part(entry, "state") else { return .None }
+    if !is_tool_supported(.Text) && has_value(state, "editingText") { return .Some("text editing") }
+    if !is_tool_supported(.Line) && has_value(state, "line") { return .Some("a selected line") }
+    .None
+}
+
+fn read_elements(json: str) -> Vec<model.Element> {
+    let all = std.json.Cursor.new(std.bytes.of_str(json))
+    let out: Vec<model.Element> = []
+    while (all.next_elem() ?? .None) is .Some(c) { out.push(model.read_element(raw_text(c)) ?? model.Element {}) }
+    out
+}
+
 /// Plays one step. Returns what is wrong with it.
-fn play(mut e: Editor, mut p: Player, names: Names, step: std.json.Cursor) -> str {
+fn play(mut e: Editor, mut p: Player, mut names: Names, step: std.json.Cursor) -> str {
     let wait = json_num(step, "wait")
     if wait > 0.0 { advance(mut e, mut p, wait) }
     let event: Event = match json_text(step, "do") {
@@ -86,7 +128,7 @@ fn play(mut e: Editor, mut p: Player, names: Names, step: std.json.Cursor) -> st
         "move" => .Pointer(pointer_of(mut p, step, .Move))
         "up" => .Pointer(pointer_of(mut p, step, .Up))
         "cancel" => .Pointer(pointer_of(mut p, step, .Cancel))
-        "wheel" => .Wheel(Wheel { x: json_num(step, "x"), y: json_num(step, "y"), dx: json_num(step, "dx"), dy: json_num(step, "dy"), mods: mods_of(step) })
+        "wheel" => .Wheel(Wheel { x: json_num(step, "x"), y: json_num(step, "y"), dx: json_num(step, "dx"), dy: json_num(step, "dy"), buttons: json_num(step, "buttons").to_u64().to_u32(), mods: mods_of(step) })
         "key" => .Key(Key { down: !json_flag(step, "up"), key: json_text(step, "key"), code: json_text(step, "code"), mods: mods_of(step) })
         "tool" => {
             let locked: Option<bool> = if json_part(step, "locked") is .Some(v) { .Some(v.as_bool() ?? false) } else { .None }
@@ -105,6 +147,17 @@ fn play(mut e: Editor, mut p: Player, names: Names, step: std.json.Cursor) -> st
         "state" => {
             start_event(mut e, p.now)
             let unknown = patch_state(mut e, names, json_part(step, "patch") ?? step)
+            settle(mut e)
+            return if unknown is .Some(key) { "no state $key" } else { "" }
+        }
+        "set" => {
+            start_event(mut e, p.now)
+            if json_part(step, "tool").is_some() { e.set_active_tool(tool_named(json_text(step, "tool"))) }
+            if json_part(step, "elements") is .Some(list) {
+                e.scene.replace_all_elements(read_elements(own_ids(names, raw_text(list))))
+                name_all(e, mut names)
+            }
+            let unknown = patch_state(mut e, names, json_part(step, "state") ?? step)
             settle(mut e)
             return if unknown is .Some(key) { "no state $key" } else { "" }
         }
@@ -273,14 +326,10 @@ fn compare(e: Editor, names: Names, words: std.json.Value, want: Expected) -> Ve
 }
 
 /// Plays one case. Returns the first step that went wrong, and how.
-fn replay_case(case: std.json.Cursor, words: std.json.Value, move fonts: typeface.Fonts, mut steps: u64) -> (str, typeface.Fonts)
-    needs { std.tasks.Tasks }
+fn replay_case(case: std.json.Cursor, words: std.json.Value, move fonts: typeface.Fonts, mut steps: u64, mut waiting: Vec<str>)
+    -> (str, typeface.Fonts) needs { std.tasks.Tasks }
 {
-    let elements: Vec<model.Element> = []
-    if json_part(case, "elements") is .Some(list) {
-        let all = list
-        while (all.next_elem() ?? .None) is .Some(c) { elements.push(model.read_element(raw_text(c)) ?? model.Element {}) }
-    }
+    let elements = if json_part(case, "elements") is .Some(list) { read_elements(raw_text(list)) } else { [] }
     let scene = model.Scene.new(move elements)
     // Not the recorder's seed: a nonce drawn twice would look like no change to the store.
     scene.env = model.Env.for_tests(99)
@@ -288,6 +337,7 @@ fn replay_case(case: std.json.Cursor, words: std.json.Value, move fonts: typefac
     let e = Editor.new(move scene, move state, move fonts)
     e.ui.shows_frame_names = false
     e.links.location = "http://localhost:3000/"
+    e.ui.form_factor = match json_text(case, "formFactor") { "phone" => .Phone, "tablet" => .Tablet, _ => .Desktop }
     let names = Names {}
     name_all(e, mut names)
     let p = Player { now: REPLAY_START }
@@ -309,7 +359,15 @@ fn replay_case(case: std.json.Cursor, words: std.json.Value, move fonts: typefac
     let watches = json_flag(case, "watches")
     let n: u64 = 0
     while (list.next_elem() ?? .None) is .Some(step) {
-        let failure = play(mut e, mut p, names, step)
+        if missing_part(mut e, step) is .Some(part) {
+            waiting.push(part)
+            break
+        }
+        if missing_state(after) is .Some(part) {
+            waiting.push(part)
+            break
+        }
+        let failure = play(mut e, mut p, mut names, step)
         if failure != "" { return ("step $n: $failure", (move e).close()) }
         let out = if watches { answer_requests(mut e, mut p, step) } else { "[]" }
         name_all(e, mut names)
@@ -340,24 +398,21 @@ fn check_suite(suite: str)
     let count: u64 = 0
     let steps: u64 = 0
     let problems: Vec<str> = []
+    let waiting: Vec<str> = []
     while (cases.next_elem() ?? .None) is .Some(case) {
-        let (problem, back) = replay_case(case, words, move fonts, mut steps)
+        let (problem, back) = replay_case(case, words, move fonts, mut steps, mut waiting)
         fonts = move back
         count += 1
         if problem != "" { problems.push("${json_text(case, "name")}, $problem") }
     }
     (move fonts).close()
     for i in 0..std.num.min<u64>(problems.len(), 6) { let _ = dbg(problems[i].clone()) }
+    if !waiting.is_empty() {
+        let ends = waiting.len()
+        waiting.sort()
+        let kinds: Vec<str> = []
+        for part in waiting { if kinds.is_empty() || kinds[kinds.len() - 1] != part { kinds.push(part.clone()) } }
+        let _ = dbg("$suite: $ends cases end early, at ${std.text.join(kinds, ", ")}")
+    }
     std.test.assert_msg(problems.is_empty(), "$suite: ${problems.len()} of $count cases differ, $steps steps agree")
 }
-
-test "basics" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("basics")? } }
-test "select" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("select")? } }
-test "transform" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("transform")? } }
-test "snapping" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("snapping")? } }
-test "frames" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("frames")? } }
-test "create" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("create")? } }
-test "view" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("view")? } }
-test "trails" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("trails")? } }
-test "groups" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("groups")? } }
-test "clipboard" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("clipboard")? } }

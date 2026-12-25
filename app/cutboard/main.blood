@@ -1,0 +1,75 @@
+/// `cutboard [FILE]`: draw in a window.
+namespace cutboard
+
+pub const APP_ID: str = "dev.akshar.Cutboard"
+pub const VERSION: str = "2.0.0"
+
+priv extern service Hook {
+    @c_symbol("cutboard_resized")
+    fn resized() -> std.ffi.CFn<fn(u64, u64) -> bool>;
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let files: Vec<str> = []
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(word) {
+        if !word.starts_with("-") { files.push(move word) }
+        i += 1
+    }
+    let failure: Option<platform.Error> = .None
+    provide { platform.Sdl, Hook, std.tasks.PoolTasks } { failure = (try run(if files.len() > 0 { .Some(files[0].clone()) } else { .None })).err() }
+    if failure is .Some(e) {
+        std.sys.Stdio.eprintln("cutboard: could not ${e.action}: ${e.reason}")
+        return 1
+    }
+    0
+}
+
+/// The window from its start to its end.
+priv fn run(file: Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, platform.Sdl, Hook } fails { platform.Error } {
+    let app = platform.App.open(platform.AppInfo { name: "Cutboard", version: VERSION, id: APP_ID })?
+    let window = app.open_window(platform.WindowOptions { title: "Cutboard" })?
+    let desk = Desk.open(move window)?
+    if file is .Some(path) { desk.open_file(path) }
+    let board: u64 = 0
+    match move std.hot.try_box_new<Desk>(move desk) {
+        .Ok(handle) => { board = handle }
+        .Err(desk) => {
+            desk.close()
+            fail platform.Error { action: "start", reason: "out of memory" }
+        }
+    }
+    let _ = platform.Sdl.add_event_watch(Hook.resized(), board)
+    let next: Next = .Frame
+    let failure: Option<platform.Error> = .None
+    while !(next is .Quit) {
+        // The box is full while this waits, so that a resize can be drawn.
+        let first: Option<platform.Event> = if next is .Wait { .Some(app.next()) } else { app.poll() }
+        let desk = std.hot.box_take<Desk>(board)
+        match (try desk.turn(mut app, move first)) {
+            .Ok(then) => { next = then }
+            .Err(e) => {
+                failure = .Some(e)
+                next = .Quit
+            }
+        }
+        std.hot.box_put(board, move desk)
+    }
+    platform.Sdl.remove_event_watch(Hook.resized(), board)
+    std.hot.box_into_inner<Desk>(board).close()
+    app.close()
+    if failure is .Some(e) { fail e }
+}
+
+/// The system's own resize loop, on Windows and macOS, only comes back here until the button is released.
+@c_fn("cutboard_resized")
+priv fn resized(board: u64, event: u64) -> bool {
+    provide { platform.Sdl, std.tasks.PoolTasks } {
+        if platform.live_resize_window(event).is_none() { return true }
+        let .Some(desk) = std.hot.try_box_take<Desk>(board) else { return true }
+        // The next frame reports a lasting failure.
+        let _ = try desk.show_resized()
+        std.hot.box_put(board, move desk)
+    }
+    true
+}
