@@ -71,7 +71,7 @@ const cursorName = (css: string) => {
 const keysOn = (map: { [id: string]: unknown } | undefined | null) => Object.keys(map ?? {}).filter(id => map![id]).sort();
 
 /** Translation keys by their English text: the editor shows messages by key. */
-const messages = new Map<string, string>();
+export const messages = new Map<string, string>();
 const collect = (part: object, path: string) => {
   for (const [key, value] of Object.entries(part)) {
     if (typeof value === "string") messages.set(value, path + key);
@@ -88,6 +88,8 @@ export class Recorder {
   /** Ids are renamed in the order the scene shows them, so that both sides agree whatever else drew an id. */
   private names = new Map<string, string>();
   private last: Snapshot = { elements: {}, order: [], state: {}, undo: 0, redo: 0 };
+  /** How rough lines look, and so where they are hit, hangs on a random seed: the replayer gives its elements these. */
+  private seeded = new Set<string>();
   private buttons = new Map<number, number>();
   private clicks = 1;
 
@@ -101,8 +103,8 @@ export class Recorder {
     return this.names.get(id)!;
   }
 
-  /** The name the script knows an element or group by. */
-  named = (id: string | null | undefined) => (id == null ? null : this.names.get(id) ?? id);
+  /** The name the script knows an element or group by; `unseen` for what never was in the scene, like a preview. */
+  named = (id: string | null | undefined) => (id == null ? null : this.names.get(id) ?? (/^id\d+$/.test(id) ? "unseen" : id));
 
   /** `value` with the names of the script instead of ids. */
   rename(value: unknown): Json {
@@ -211,6 +213,11 @@ export class Recorder {
     for (const id of Object.keys(this.last.elements)) if (!now.elements[id]) elements[id] = null;
     if (Object.keys(elements).length) entry.elements = elements;
     if (now.order.join() !== this.last.order.join()) entry.order = now.order;
+    const seeds = h.elements.filter(element => !this.seeded.has(element.id)).map(element => {
+      this.seeded.add(element.id);
+      return [this.named(element.id)!, element.seed];
+    });
+    if (seeds.length) entry.seeds = Object.fromEntries(seeds);
     const state = diff(this.last.state, now.state);
     if (Object.keys(state).length) entry.state = state;
     if (now.undo !== this.last.undo) entry.undo = now.undo;
@@ -219,11 +226,14 @@ export class Recorder {
     this.after.push(entry);
   }
 
-  /** Lets time pass, does something to the app, and writes both down. The way to add a kind of step. */
-  async step(step: Step, play: () => void) {
+  /** Lets time pass, does something to the app, and writes both down. The way to add a kind of step. Each of several
+   * plays is an event of its own, which sees what the one before did to the state. */
+  async step(step: Step, ...plays: (() => void)[]) {
     const { wait } = step;
     if (wait) await act(async () => { await vi.advanceTimersByTimeAsync(wait); });
-    act(play);
+    // As a press does in a browser. Some keys, like Tab, only work with the focus on the editor.
+    if (document.activeElement === document.body) document.querySelector<HTMLElement>(".excalidraw-container")?.focus();
+    for (const play of plays) act(play);
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
     this.write(step);
   }
@@ -234,11 +244,11 @@ export class Recorder {
   }
 
   private pointer(phase: "down" | "move" | "up" | "cancel", x: number, y: number, options: PointerOptions = {}) {
-    return this.step({ do: phase, x, y, ...options }, this.pointerEvents(phase, x, y, options));
+    return this.step({ do: phase, x, y, ...options }, ...this.pointerEvents(phase, x, y, options));
   }
 
-  /** What a browser fires for it. */
-  pointerEvents(phase: "down" | "move" | "up" | "cancel", x: number, y: number, options: PointerOptions = {}): () => void {
+  /** What a browser fires for it, a double click apart from the release before it. */
+  pointerEvents(phase: "down" | "move" | "up" | "cancel", x: number, y: number, options: PointerOptions = {}): (() => void)[] {
     const { button = 0, device = "mouse", id = 1, mods, pressure, clicks = 1 } = options;
     const bits = this.buttons.get(id) ?? 0;
     const bit = BUTTON_BITS[button]!;
@@ -249,7 +259,7 @@ export class Recorder {
       button: phase === "move" ? -1 : button, ...held(mods),
     };
     const touch = { identifier: id, clientX: x, clientY: y, target: this.canvas };
-    return () => {
+    const play = () => {
       const { canvas } = this;
       if (phase === "down") {
         this.clicks = clicks;
@@ -258,7 +268,7 @@ export class Recorder {
         fireEvent.pointerDown(canvas, event);
         if (device === "touch") fireEvent.touchStart(canvas, { touches: this.touches(touch), changedTouches: [touch], targetTouches: this.touches(touch) });
         // Linux and macOS ask for the menu with the press.
-        if (button === 2 && device === "mouse") fireEvent.contextMenu(canvas, event);
+        if (button === 2 && device !== "touch") fireEvent.contextMenu(canvas, event);
       }
       if (phase === "move") {
         fireEvent.pointerMove(canvas, event);
@@ -273,7 +283,6 @@ export class Recorder {
           fireEvent.touchEnd(canvas, { touches: [...this.fingers.values()], changedTouches: [touch] });
         } else if (button === 0) {
           fireEvent.click(canvas, { ...event, detail: this.clicks });
-          if (this.clicks === 2) fireEvent.doubleClick(canvas, { ...event, detail: 2 });
         }
       }
       if (phase === "cancel") {
@@ -281,6 +290,8 @@ export class Recorder {
         fireEvent.pointerCancel(canvas, event);
       }
     };
+    const isSecondClick = phase === "up" && device !== "touch" && button === 0 && this.clicks === 2;
+    return isSecondClick ? [play, () => { fireEvent.doubleClick(this.canvas, { ...event, detail: 2 }); }] : [play];
   }
 
   private fingers = new Map<number, { identifier: number; clientX: number; clientY: number }>();
@@ -345,6 +356,14 @@ export class Recorder {
     return this.step({ do: "action", name, value }, () => { h.app.actionManager.executeAction(h.app.actionManager.actions[name]!, "api", value as any); });
   }
 
+  /** Works a control of the interface. The steps are the actions that came of it. */
+  async use(play: () => void, via?: "contextMenu") {
+    const asked = actionsAsked(() => { act(play); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    asked.stop();
+    this.write({ do: "actions", via, actions: asked.actions });
+  }
+
   setState(patch: Partial<AppState>) {
     return this.step({ do: "state", patch: this.patch(patch) }, () => { h.setState(patch as any); });
   }
@@ -365,6 +384,24 @@ export class Recorder {
     this.note();
     return this.after.pop();
   }
+}
+
+/** The actions that `play` runs and with what, until `stop`. Caches that the font picker sends along are left out. */
+export function actionsAsked(play: () => void) {
+  const { actions } = h.app.actionManager;
+  const asked: { name: ActionName; value?: unknown }[] = [];
+  const all = Object.values(actions).filter(Boolean) as { name: ActionName; perform: (...args: any[]) => unknown }[];
+  const performs = all.map(action => action.perform);
+  all.forEach((action, i) => {
+    action.perform = (elements, appState, value, app) => {
+      const { cachedElements, refreshCache, ...data } = value && typeof value === "object" ? value : ({} as any);
+      asked.push(JSON.parse(JSON.stringify({ name: action.name, value: value && typeof value === "object" ? data : value })));
+      return performs[i]!.call(action, elements, appState, value, app);
+    };
+  });
+  const stop = () => { all.forEach((action, i) => { action.perform = performs[i]!; }); };
+  play();
+  return { actions: asked, stop };
 }
 
 export const codeOf = (key: string) => {

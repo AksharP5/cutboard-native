@@ -41,23 +41,29 @@ priv fn release_press(mut e: Editor, mut p: Press, event: Pointer, is_release: b
     if p.hit.has_been_duplicated { commit_dragged_duplicates(mut e, mut p, is_release) }
     if is_release && e.state.active_tool.ty is .BucketFill { bucket_fill_pointer_up(mut e) } else { bucket_fill_cancel(mut e) }
 
-    finish_press(mut e, mut p, event, is_release)
-
+    let locked = e.state.active_locked_id.clone()
+    let is_finished = finish_press(mut e, mut p, event, is_release)
+    e.state.selection_element = .None
+    e.state.cursor_button = .Up
+    // `Finalize` puts back the state as it was before the release, highlights and all.
+    if is_finished {
+        e.state.active_locked_id = move locked
+        return
+    }
     e.state.is_resizing = false
     e.state.is_rotating = false
     e.state.is_cropping = false
     e.state.resizing_element = .None
-    e.state.selection_element = .None
     e.state.frame_to_highlight = .None
     e.state.elements_to_highlight = .None
-    e.state.cursor_button = .Up
     e.state.snap_lines.clear()
     e.state.origin_snap_offset = .None
     e.state.selected_elements_are_being_dragged = false
     e.state.bind_mode = .Orbit
 }
 
-priv fn finish_press(mut e: Editor, mut p: Press, event: Pointer, is_release: bool) {
+/// `true` when a line or stroke was finished.
+priv fn finish_press(mut e: Editor, mut p: Press, event: Pointer, is_release: bool) -> bool {
     let before = AtRelease {
         tool: e.state.active_tool
         new_element: e.find(e.state.new_element)
@@ -79,29 +85,28 @@ priv fn finish_press(mut e: Editor, mut p: Press, event: Pointer, is_release: bo
     let at = e.state.to_scene(event.x, event.y)
     offer_unlock(mut e, p, at)
     if p.drag.has_occurred { renormalize_bound_elbow_arrows(mut e, p.hit.element) }
-    linear_editor_pointer_up(mut e, mut p, event)
+    let is_finished = linear_editor_pointer_up(mut e, mut p, event)
 
     if before.new_element is .Some(i) {
         let ty = e.scene.elements[i].ty
         if ty is .Freedraw {
             freedraw_pointer_up(mut e, i, event)
             let _ = perform(mut e, .Finalize(FinalizeInput {}), .Api)
-            return
+            return true
         }
         if (ty is .Line | .Arrow) && !(before.tool.ty is .Autoshape) {
-            finish_new_linear_element(mut e, mut p, i, before.was_multi_element, event)
-            return
+            return finish_new_linear_element(mut e, mut p, i, before.was_multi_element, event) || is_finished
         }
         if ty is .Text { finish_new_text(mut e, i) }
         if ty is .StickyNote {
             finish_sticky_note(mut e, p, i, event.mods, before.tool.locked)
-            return
+            return is_finished
         }
         if !(before.tool.ty is .Selection) && model.is_invisibly_small_element(e.scene.elements[i]) {
             let id = e.scene.elements[i].id.clone()
             remove_unseen(mut e, id)
             e.state.new_element = .None
-            return
+            return is_finished
         }
         finish_new_box(mut e, i)
     }
@@ -130,11 +135,11 @@ priv fn finish_press(mut e: Editor, mut p: Press, event: Pointer, is_release: bo
 
     if e.state.is_eraser_active() {
         finish_erasing(mut e)
-        return
+        return is_finished
     }
     e.pending_erasure.clear()
-    if selection_pointer_up(mut e, p, event, was_resizing) { return }
-    if is_text_click(mut e, p, event, before.tool.ty, old_ids, at) { return }
+    if selection_pointer_up(mut e, p, event, was_resizing, was_dragging_point) { return is_finished }
+    if is_text_click(mut e, p, event, before.tool.ty, old_ids, at) { return is_finished }
 
     if !before.tool.locked && e.find(e.state.new_element) is .Some(i) {
         e.state.selected_element_ids.insert(e.scene.elements[i].id.clone())
@@ -145,11 +150,11 @@ priv fn finish_press(mut e: Editor, mut p: Press, event: Pointer, is_release: bo
 
     if before.tool.ty is .Laser {
         e.trails.laser.end_path()
-        return
+        return is_finished
     }
     if before.tool.ty is .Autoshape {
         let _ = perform(mut e, .Finalize(FinalizeInput {}), .Api)
-        return
+        return true
     }
     e.state.new_element = .None
     e.state.suggested_binding = .None
@@ -160,6 +165,7 @@ priv fn finish_press(mut e: Editor, mut p: Press, event: Pointer, is_release: bo
         e.reset_cursor()
     }
     e.refresh_hover_later(if event.device is .Mouse { .Some(geo.pt(event.x, event.y)) } else { .None })
+    is_finished
 }
 
 priv fn same_ids(a: Set<str>, b: Set<str>) -> bool {
