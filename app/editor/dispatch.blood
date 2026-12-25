@@ -32,6 +32,7 @@ priv fn dispatch(mut e: Editor, move event: Event) {
         .Reply(reply) => on_reply(mut e, move reply)
         .Search(input) => on_search(mut e, move input)
         .Stats(input) => on_stats(mut e, move input)
+        .FrameName(input) => on_frame_name(mut e, move input)
     }
     if e.links.hiding.is_some() && !is_hover { keep_link_popup(mut e) }
 }
@@ -49,6 +50,7 @@ priv fn on_pointer(mut e: Editor, given: Pointer) {
             if !(event.device is .Mouse) { e.ui.is_touch_screen = true }
             let is_first_pen = event.device is .Pen && !e.state.pen_detected
             pointer_down(mut e, event)
+            if e.state.editing_frame.is_some() { finish_frame_name(mut e) }
             // From the next stroke on: this one began as the state was before the press.
             if is_first_pen { e.state.current_item_stroke_variability = .Variable }
             e.duplicate.handed_over_text = .None
@@ -150,13 +152,4 @@ priv fn terminate_active_interaction(mut e: Editor) {
     e.state.text_tool_hover = .None
     e.state.snap_lines.clear()
     e.clear_selection()
-}
-
-/// `resetEditingFrame`: a name of nothing but spaces is no name.
-pub fn finish_frame_name(mut e: Editor) {
-    if e.find(e.state.editing_frame) is .Some(i) {
-        let name = (e.scene.elements[i].name ?? "").trim().clone()
-        let _ = e.scene.mutate(i, model.ElementUpdate { name: .Some(if name == "" { .None } else { .Some(move name) }) })
-    }
-    e.state.editing_frame = .None
 }

@@ -94,9 +94,61 @@ priv fn write_ids(mut w: std.json.Writer, name: str, ids: [str]) {
     w.end_array()
 }
 
-priv fn write_point(mut w: std.json.Writer, p: geo.Point) {
+/// A number as JavaScript writes it, and null for what JSON has no number for.
+priv fn put_number(mut w: std.json.Writer, n: f64) {
+    if n == n.floor() && n.abs() <= MAX_SAFE { w.i64(n.to_i64()) } else { w.f64(n) }
+}
+
+priv fn put_field(mut w: std.json.Writer, name: str, n: f64) {
+    w.key(name)
+    put_number(mut w, n)
+}
+
+priv fn put_points(mut w: std.json.Writer, name: str, points: [geo.Point]) {
+    w.key(name)
     w.begin_array()
-    w.f64(p.x)
-    w.f64(p.y)
+    for p in points {
+        w.begin_array()
+        put_number(mut w, p.x)
+        put_number(mut w, p.y)
+        w.end_array()
+    }
     w.end_array()
+}
+
+priv fn put_bounds(mut w: std.json.Writer, name: str, b: geo.Bounds) {
+    w.key(name)
+    w.begin_array()
+    for n in [b.x1, b.y1, b.x2, b.y2] { put_number(mut w, n) }
+    w.end_array()
+}
+
+/// JSON that is known to be whole, without its line breaks and indentation.
+priv fn put_json(mut w: std.json.Writer, name: str, text: str) {
+    w.key(name)
+    w.raw(minify(text)) catch { _ => w.null() }
+}
+
+/// The same JSON without space between its tokens.
+pub fn minify(text: str) -> str {
+    let src: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let i: u64 = 0
+    while i < src.len() {
+        let b = src[i]
+        if b == 32 || b == 10 || b == 13 || b == 9 {
+            i += 1
+            continue
+        }
+        let start = i
+        if b == '"' {
+            i += 1
+            while i < src.len() && src[i] != '"' { i += if src[i] == '\\' { 2 } else { 1 } }
+            i = std.num.min<u64>(i + 1, src.len())
+        } else {
+            while i < src.len() && src[i] != '"' && src[i] > 32 { i += 1 }
+        }
+        out.push_bytes(src[start..i])
+    }
+    out.into_str() ?? ""
 }

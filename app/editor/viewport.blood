@@ -120,21 +120,25 @@ priv fn target_bounds(e: Editor, move target: ViewportTarget) -> Option<geo.Boun
     if elements.is_empty() { .None } else { .Some(shape.get_common_bounds(e.scene, elements)) }
 }
 
+/// What moves the viewport. A pinch and a zoom have kept to the constraints on the zoom themselves, and a viewport
+/// that is on its way back within its constraints goes on with it through a zoom.
+@derive(Copy, Eq, Show) pub enum ViewChange { Pan, Pinch, Zoom }
+
 /// `translate`: the person moves the viewport to `to`, or tries to when there is none. `false` when the program has it.
 /// A viewport that went past its constraints returns after a while.
-pub fn Editor.translate(mut e: Editor, to: Option<View>, zoom_pre_constrained: bool = false, preserve_snap_back: bool = false) -> bool {
+pub fn Editor.translate(mut e: Editor, to: Option<View>, change: ViewChange = .Pan) -> bool {
     if e.viewport.is_locked_transition_pending() { return false }
     if e.viewport.transition.is_some() {
         e.state.should_cache_ignore_zoom = false
         e.viewport.transition = .None
     }
-    if !preserve_snap_back { e.viewport.snap_back = .None }
+    if !(change is .Zoom) { e.viewport.snap_back = .None }
     let .Some(v) = to else { return true }
     let .Some(c) = e.state.scroll_constraints else {
         e.set_view(v)
         return true
     }
-    let zoomed = !zoom_pre_constrained && v.zoom != e.state.zoom
+    let zoomed = change is .Pan && v.zoom != e.state.zoom
     let overscroll = if zoomed { 0.0 } else { c.overscroll }
     if overscroll > 0.0 { e.set_timer(.SnapBack, SCROLL_CONSTRAINTS_SNAP_BACK_DELAY) }
     e.set_view(e.constrained(v, overscroll))

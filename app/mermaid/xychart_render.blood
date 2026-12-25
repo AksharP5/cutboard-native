@@ -1,0 +1,454 @@
+/// Draws XY charts. Port of Pele's `diagrams/xychart/render.ts` and `ticks.ts`.
+namespace mermaid
+
+const XY_TICK: f64 = 4.0
+const XY_LEGEND_ROW: f64 = 26.0
+const XY_LEGEND_GAP: f64 = 24.0
+const XY_LIMIT: f64 = 1e300
+
+/// A labelled place on an axis, as a fraction of its length.
+struct AxisMark { place: f64, label: Label }
+
+priv fn on_setting(conf: Conf, key: str, fallback: bool = true) -> bool { if conf.get(key) is .Bool(b) { b } else { fallback } }
+
+priv fn chart_dimension(value: Conf, fallback: f64) -> f64 {
+    if value is .Number(x) && x > 0.0 { geo.js.round(geo.js.min(geo.js.max(x, 100.0), 4000.0)) } else { fallback }
+}
+
+/// A number that is finite, kept in a range that sums stay finite in.
+priv fn finite(value: f64) -> Option<f64> { if std.f64.is_finite(value) { .Some(geo.js.min(geo.js.max(value, -XY_LIMIT), XY_LIMIT)) } else { .None } }
+
+/// A step of 1, 2 or 5 times a power of ten that divides `span` into about `count` parts. A step below one is the negative of its inverse, which is
+/// a whole number, so that values on the axis are found by division and print without rounding noise.
+priv fn axis_step(span: f64, count: f64) -> f64 {
+    let raw = span / geo.js.max(count, 1.0)
+    let power = std.f64.floor(std.f64.log10(raw))
+    let unit = raw / std.f64.pow(10.0, power)
+    let factor: f64 = if unit >= 7.07 { 10.0 } else if unit >= 3.16 { 5.0 } else if unit >= 1.41 { 2.0 } else { 1.0 }
+    if power < 0.0 { -std.f64.pow(10.0, -power) / factor } else { factor * std.f64.pow(10.0, power) }
+}
+
+priv fn tick_index(step: f64, value: f64) -> f64 { if step > 0.0 { value / step } else { value * -step } }
+priv fn tick_value(step: f64, index: f64) -> f64 { if step > 0.0 { index * step } else { index / -step } }
+
+/// The multiples of a step from `lo` to `hi`, both included.
+priv fn ticks_between(lo: f64, hi: f64, step: f64) -> Vec<f64> {
+    let i = geo.js.round(tick_index(step, lo))
+    if tick_value(step, i) < lo { i += 1.0 }
+    let last = geo.js.round(tick_index(step, hi))
+    if tick_value(step, last) > hi { last -= 1.0 }
+    let out: Vec<f64> = []
+    while i <= last && out.len() < 100 {
+        out.push(tick_value(step, i))
+        i += 1.0
+    }
+    out
+}
+
+/// A label with its left edge, center or right edge at `x`. A plain one-line label keeps its place when the text is wider or narrower than measured.
+priv fn anchored(label: Label, x: f64, y: f64, anchor: str) -> str {
+    if label.lines.len() == 1 && label.lines[0].len() == 1 && label.lines[0][0].style == 0 {
+        return "<text x=\"${num(x)}\" y=\"${num(y + label.size * 0.35)}\" text-anchor=\"$anchor\">${esc(label.lines[0][0].text)}</text>"
+    }
+    label_svg(label, x + (match anchor {
+        "start" => label.width / 2.0
+        "end" => -label.width / 2.0
+        _ => 0.0
+    }), y, "")
+}
+
+/// `lo` and `hi` are the range of the value axis, `exact` when it is as written. Places on the category axis are fractions of its length: `slot` is
+/// that of one category, and `inset` how far the first and last points are from the ends. `top` and `left` are where the plot starts.
+struct XyDrawing {
+    db: XyChartDb
+    look: Look
+    small: f64
+    tiny: f64
+    horizontal: bool
+    show_values: bool
+    bars: f64 = 0.0
+    lo: f64 = 0.0
+    hi: f64 = 0.0
+    exact: bool = false
+    count: u64 = 1
+    slot: f64 = 1.0
+    inset: f64 = 0.0
+    categories: Vec<Label> = []
+    category_w: f64 = 0.0
+    category_h: f64 = 0.0
+    left: f64 = 0.0
+    top: f64 = 0.0
+    plot_w: f64 = 0.0
+    plot_h: f64 = 0.0
+}
+
+/// The range as written, or taken from the data, where bars stand on zero.
+fn XyDrawing.set_range(mut d: XyDrawing) {
+    let lo = finite(d.db.min)
+    let hi = finite(d.db.max)
+    if d.db.ranged && lo is .Some(a) && hi is .Some(b) && a != b {
+        d.lo = a
+        d.hi = b
+        d.exact = true
+        return
+    }
+    d.lo = std.f64.INFINITY
+    d.hi = -std.f64.INFINITY
+    for plot in d.db.plots {
+        for raw in plot.values {
+            let .Some(x) = raw else { continue }
+            let .Some(value) = finite(x) else { continue }
+            if value < d.lo { d.lo = value }
+            if value > d.hi { d.hi = value }
+        }
+    }
+    if d.lo > d.hi {
+        d.lo = 0.0
+        d.hi = 0.0
+    }
+    if d.bars > 0.0 {
+        d.lo = geo.js.min(d.lo, 0.0)
+        d.hi = geo.js.max(d.hi, 0.0)
+    }
+    if d.lo != d.hi { return }
+    if d.lo == 0.0 {
+        d.hi = 1.0
+    } else {
+        d.lo -= d.lo.abs() / 2.0
+        d.hi += d.hi.abs() / 2.0
+    }
+}
+
+/// The range that isn't exact grows to whole steps.
+fn XyDrawing.value_marks(mut d: XyDrawing, length: f64, spacing: f64) -> Vec<AxisMark> needs { Widths } {
+    let step = axis_step((d.hi - d.lo).abs(), geo.js.max(2.0, geo.js.min(10.0, std.f64.floor(length / spacing))))
+    if !d.exact {
+        d.lo = tick_value(step, std.f64.floor(tick_index(step, d.lo) + 1e-9))
+        d.hi = tick_value(step, std.f64.ceil(tick_index(step, d.hi) - 1e-9))
+    }
+    let out: Vec<AxisMark> = []
+    for value in ticks_between(geo.js.min(d.lo, d.hi), geo.js.max(d.lo, d.hi), step) { out.push(AxisMark { place: d.scale(value), label: d.text(number_text(value), d.small, 4000.0) }) }
+    out
+}
+
+fn XyDrawing.text(d: XyDrawing, raw: str, size: f64, max: f64) -> Label needs { Widths } { layout_label(raw, false, d.look.face, size, max) }
+
+fn XyDrawing.scale(d: XyDrawing, value: f64) -> f64 { (value - d.lo) / (d.hi - d.lo) }
+
+/// The range of a category axis of numbers, when both ends are finite and differ.
+fn XyDrawing.number_range(d: XyDrawing) -> Option<(f64, f64)> {
+    if !d.db.x.linear { return .None }
+    let .Some(a) = finite(d.db.x.min) else { return .None }
+    let .Some(b) = finite(d.db.x.max) else { return .None }
+    if a == b { .None } else { .Some((a, b)) }
+}
+
+fn XyDrawing.place(d: XyDrawing, i: u64, n: u64) -> f64 {
+    if !d.db.x.linear { return (i.to_f64() + 0.5) * d.slot }
+    let part = if n > 1 { i.to_f64() / (n - 1).to_f64() } else if d.number_range() is .Some(_) { 0.0 } else { 0.5 }
+    d.inset + part * (1.0 - 2.0 * d.inset)
+}
+
+/// Labels that would run into each other are thinned out.
+fn XyDrawing.category_marks(d: XyDrawing, length: f64) -> Vec<AxisMark> needs { Widths } {
+    let out: Vec<AxisMark> = []
+    if !d.db.x.linear {
+        let need = if d.categories.is_empty() { 8.0 } else if d.horizontal { d.category_h } else { d.category_w + 12.0 }
+        let every = geo.js.max(1.0, std.f64.ceil(need / (length * d.slot))).to_u64()
+        let i: u64 = 0
+        while i < d.db.x.categories.len() {
+            out.push(AxisMark { place: (i.to_f64() + 0.5) * d.slot, label: if i < d.categories.len() { d.categories[i].clone() } else { d.text("", d.small, 0.0) } })
+            i += every
+        }
+    } else if d.number_range() is .Some((x0, x1)) {
+        let step = axis_step((x1 - x0).abs(), geo.js.max(2.0, geo.js.min(10.0, std.f64.floor(length / (if d.horizontal { 32.0 } else { 80.0 })))))
+        for value in ticks_between(geo.js.min(x0, x1), geo.js.max(x0, x1), step) {
+            out.push(AxisMark { place: d.inset + (value - x0) / (x1 - x0) * (1.0 - 2.0 * d.inset), label: d.text(number_text(value), d.small, 4000.0) })
+        }
+    } else if finite(d.db.x.min) is .Some(x0) {
+        out.push(AxisMark { place: 0.5, label: d.text(number_text(x0), d.small, 4000.0) })
+    }
+    out
+}
+
+fn XyDrawing.px(d: XyDrawing, c: f64, v: f64) -> f64 { d.left + (if d.horizontal { v } else { c }) * d.plot_w }
+fn XyDrawing.py(d: XyDrawing, c: f64, v: f64) -> f64 { if d.horizontal { d.top + c * d.plot_h } else { d.top + d.plot_h - v * d.plot_h } }
+
+/// A line across the plot at a place on the value axis.
+fn XyDrawing.rule(d: XyDrawing, v: f64) -> str {
+    let bottom = d.top + d.plot_h
+    if d.horizontal { "M${xy(d.px(0.0, v), d.top)}V${num(bottom)}" } else { "M${xy(d.left, d.py(0.0, v))}H${num(d.left + d.plot_w)}" }
+}
+
+fn XyDrawing.baseline(d: XyDrawing) -> f64 { geo.js.min(geo.js.max(d.scale(0.0), 0.0), 1.0) }
+
+/// How long the part of the category axis is that one category has.
+fn XyDrawing.span(d: XyDrawing) -> f64 { (if d.horizontal { d.plot_h } else { d.plot_w }) * d.slot }
+
+/// A series declared before the categories can hold more values than there are categories.
+fn XyDrawing.shown(d: XyDrawing, plot: XyPlot) -> u64 { if d.db.x.linear { plot.values.len() } else { std.num.min<u64>(plot.values.len(), d.count) } }
+
+/// The bars of a series, `nth` among those with bars; their values go to `beyond`, past the ends of the bars.
+fn XyDrawing.bars_svg(d: XyDrawing, plot: XyPlot, nth: f64, mut beyond: str) -> str needs { Widths } {
+    let thick = d.span() * 0.7 / geo.js.max(d.bars, 1.0)
+    let gap = if d.bars > 1.0 { geo.js.min(2.0, thick * 0.2) } else { 0.0 }
+    let offset = (nth - (d.bars - 1.0) / 2.0) * thick - (thick - gap) / 2.0
+    let base = d.baseline()
+    let tiny_h = d.text("0", d.tiny, 4000.0).height
+    let rects = ""
+    let n = d.shown(plot)
+    for i in 0..n {
+        let .Some(raw) = plot.values[i] else { continue }
+        let .Some(value) = finite(raw) else { continue }
+        let c = d.place(i, n)
+        let v = geo.js.min(geo.js.max(d.scale(value), 0.0), 1.0)
+        let from = geo.js.min(base, v)
+        let to = geo.js.max(base, v)
+        let bx = if d.horizontal { d.px(c, from) } else { d.px(c, 0.0) + offset }
+        let by = if d.horizontal { d.py(c, 0.0) + offset } else { d.py(c, to) }
+        let bw = if d.horizontal { (to - from) * d.plot_w } else { thick - gap }
+        let bh = if d.horizontal { thick - gap } else { (to - from) * d.plot_h }
+        rects.push("<rect x=\"${num(bx)}\" y=\"${num(by)}\" width=\"${num(bw)}\" height=\"${num(bh)}\"/>")
+        if !d.show_values { continue }
+        let label = number_text(value)
+        let up = v >= base
+        let tx = bx + bw / 2.0
+        let ty = by + bh / 2.0
+        let anchor = "middle"
+        if d.horizontal {
+            if bh < d.tiny { continue }
+            tx = if up { bx + bw + 6.0 } else { bx - 6.0 }
+            anchor = if up { "start" } else { "end" }
+        } else {
+            if text_width(label, d.tiny, 0, d.look.face) + 2.0 > d.span() / d.bars { continue }
+            ty = if up { by - (tiny_h / 2.0 + 2.0) } else { by + bh + (tiny_h / 2.0 + 2.0) }
+        }
+        beyond.push("<text x=\"${num(tx)}\" y=\"${num(ty + d.tiny * 0.35)}\" text-anchor=\"$anchor\">$label</text>")
+    }
+    rects
+}
+
+/// The line of a series, cut where it leaves the value range, and its dots; the labels of its points go to `labels`.
+fn XyDrawing.line_svg(d: XyDrawing, plot: XyPlot, color: str, mut labels: str) -> str needs { Widths } {
+    let path = ""
+    let dots = ""
+    let pen = false
+    let before: Option<(f64, f64)> = .None
+    let n = d.shown(plot)
+    for i in 0..n {
+        let value: Option<f64> = if plot.values[i] is .Some(raw) { finite(raw) } else { .None }
+        let .Some(x) = value else {
+            before = .None
+            continue
+        }
+        let c = d.place(i, n)
+        let v = d.scale(x)
+        let visible = v >= 0.0 && v <= 1.0
+        if before is .Some((pc, pv)) {
+            let dv = v - pv
+            let t0: f64 = 0.0
+            let t1: f64 = 1.0
+            if dv != 0.0 {
+                let a = -pv / dv
+                let b = (1.0 - pv) / dv
+                t0 = geo.js.max(t0, geo.js.min(a, b))
+                t1 = geo.js.min(t1, geo.js.max(a, b))
+            } else if !visible {
+                t0 = 2.0
+            }
+            if t0 <= t1 {
+                let c0 = pc + (c - pc) * t0
+                let v0 = pv + dv * t0
+                let c1 = pc + (c - pc) * t1
+                let v1 = pv + dv * t1
+                if !pen || t0 > 0.0 { path.push("M${xy(d.px(c0, v0), d.py(c0, v0))}") }
+                path.push("L${xy(d.px(c1, v1), d.py(c1, v1))}")
+            }
+        } else if visible {
+            path.push("M${xy(d.px(c, v), d.py(c, v))}")
+        }
+        pen = visible
+        before = .Some((c, v))
+        if !visible { continue }
+        let cx = d.px(c, v)
+        let cy = d.py(c, v)
+        if d.span() >= 12.0 { dots.push("<circle cx=\"${num(cx)}\" cy=\"${num(cy)}\" r=\"3\"/>") }
+        if i >= plot.labels.len() { continue }
+        let label = d.text(plot.labels[i], d.tiny, 4000.0)
+        if label.height <= 0.0 { continue }
+        let half = label.width / 2.0
+        labels.push(if d.horizontal { anchored(label, cx + 10.0, cy, "start") } else { anchored(label, geo.js.max(geo.js.min(cx, d.left + d.plot_w - half), d.left + half), cy - 6.0 - label.height / 2.0, "middle") })
+    }
+    if !path.is_empty() { path = "<path d=\"$path\" fill=\"none\" stroke=\"$color\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>" }
+    "$path$dots"
+}
+
+struct XyLegend { items: Vec<(u64, Label)> = [], width: f64 = 0.0 }
+
+fn XyDrawing.legend(d: XyDrawing, width: f64) -> XyLegend needs { Widths } {
+    let out = XyLegend {}
+    for i in 0..d.db.plots.len() {
+        if d.db.plots[i].title.is_empty() { continue }
+        let label = d.text(d.db.plots[i].title, d.small, width * 0.3)
+        out.width = geo.js.max(out.width, label.width + SWATCH + 8.0)
+        out.items.push((i, label))
+    }
+    out
+}
+
+fn XyDrawing.legend_svg(d: XyDrawing, legend: XyLegend, x: f64, height: f64) -> str {
+    let total: f64 = 0.0
+    for item in legend.items { total += geo.js.max(XY_LEGEND_ROW, item.1.height + 6.0) }
+    let top = d.top + geo.js.max(0.0, (d.plot_h - total) / 2.0)
+    let out = ""
+    for item in legend.items {
+        let row = geo.js.max(XY_LEGEND_ROW, item.1.height + 6.0)
+        if top + row > height { break }
+        let y = top + row / 2.0
+        let plot = d.db.plots[item.0]
+        let color = series_color(item.0.to_i64())
+        let swatch = if plot.bar {
+            "<rect x=\"${num(x)}\" y=\"${num(y - SWATCH / 2.0)}\" width=\"12\" height=\"12\" rx=\"2\" fill=\"$color\"/>"
+        } else {
+            "<path d=\"M${xy(x, y)}h12\" stroke=\"$color\" stroke-width=\"2\" stroke-linecap=\"round\"/>"
+        }
+        out.push("<g class=\"pele-legend-item\" data-id=\"${esc_text(plot.title)}\">$swatch${label_svg(item.1, x + SWATCH + 8.0 + item.1.width / 2.0, y, "")}</g>")
+        top += row
+    }
+    out
+}
+
+/// The room past the end of the value axis of a horizontal chart, for what is written beside a point or a bar.
+fn XyDrawing.room_beside(d: XyDrawing) -> f64 needs { Widths } {
+    let label_w: f64 = 0.0
+    let value_w: f64 = 0.0
+    for plot in d.db.plots {
+        for label in plot.labels { label_w = geo.js.max(label_w, text_width(label, d.tiny, 0, d.look.face)) }
+        if !d.show_values || !d.horizontal || !plot.bar { continue }
+        for value in plot.values {
+            let text = if value is .Some(x) && finite(x) is .Some(f) { number_text(f) } else { "" }
+            value_w = geo.js.max(value_w, text_width(text, d.tiny, 0, d.look.face))
+        }
+    }
+    geo.js.max(if label_w > 0.0 { label_w + 12.0 } else { 0.0 }, if value_w > 0.0 { value_w + 8.0 } else { 0.0 })
+}
+
+priv fn widest_mark(marks: [AxisMark]) -> f64 {
+    let out: f64 = 0.0
+    for mark in marks { out = geo.js.max(out, mark.label.width) }
+    out
+}
+
+fn render_xychart(db: XyChartDb, config: Conf, look: Look) -> Drawing needs { Widths } fails { Fault } {
+    if db.plots.is_empty() { fail plain_fault("No Plot to render, please provide a plot with some data", .Semantic) }
+    let chart = config.get("xyChart")
+    let width = chart_dimension(chart.get("width"), 700.0)
+    let height = chart_dimension(chart.get("height"), 500.0)
+    let orientation = if db.orientation.is_empty() { chart.get("chartOrientation").text() ?? "" } else { db.orientation.clone() }
+    let d = XyDrawing { db: db.clone(), look: look.clone(), small: geo.js.round(look.size * 0.875), tiny: geo.js.round(look.size * 0.75), horizontal: orientation == "horizontal", show_values: on_setting(chart, "showDataLabel", false) }
+    let horizontal = d.horizontal
+    let small = d.small
+    let line_h = d.text("0", small, 4000.0).height
+    let title = layout_label(if on_setting(chart, "showTitle") { db.title[..] } else { "" }, false, look.face, look.size, width - 2.0 * PAD, STYLE_BOLD)
+    let legend = if on_setting(chart, "showLegend") { d.legend(width) } else { XyLegend {} }
+    let legend_room = if legend.items.is_empty() { 0.0 } else { legend.width + XY_LEGEND_GAP }
+    for plot in db.plots { if plot.bar { d.bars += 1.0 } }
+    d.set_range()
+
+    // Categories and bars sit in the middle of equal slots; the points of a line on a numeric axis run from end to end.
+    if db.x.linear { for plot in db.plots { d.count = std.num.max<u64>(d.count, plot.values.len()) } } else { d.count = std.num.max<u64>(db.x.categories.len(), 1) }
+    d.slot = 1.0 / d.count.to_f64()
+    d.inset = if !db.x.linear || d.bars > 0.0 { d.slot / 2.0 } else { 0.0 }
+
+    let category_conf = chart.get("xAxis")
+    let value_conf = chart.get("yAxis")
+    let left_conf = if horizontal { category_conf.clone() } else { value_conf.clone() }
+    let bottom_conf = if horizontal { value_conf } else { category_conf.clone() }
+    let left_title = d.text(if !on_setting(left_conf, "showTitle") { "" } else if horizontal { db.x.title[..] } else { db.y_title[..] }, small, height * 0.8)
+    let bottom_title = d.text(if !on_setting(bottom_conf, "showTitle") { "" } else if horizontal { db.y_title[..] } else { db.x.title[..] }, small, width * 0.8)
+    let left_tick = if on_setting(left_conf, "showTick") { XY_TICK } else { 0.0 }
+    let bottom_tick = if on_setting(bottom_conf, "showTick") { XY_TICK } else { 0.0 }
+    let left_labels = on_setting(left_conf, "showLabel")
+    let bottom_labels = on_setting(bottom_conf, "showLabel")
+
+    if !db.x.linear && on_setting(category_conf, "showLabel") {
+        let wrap = if horizontal { width * 0.3 } else { geo.js.max(48.0, (width - 2.0 * PAD - 64.0 - legend_room) * d.slot - 8.0) }
+        for category in db.x.categories {
+            let label = d.text(category, small, wrap)
+            d.category_w = geo.js.max(d.category_w, label.width)
+            d.category_h = geo.js.max(d.category_h, label.height)
+            d.categories.push(label)
+        }
+    }
+    let point_labels = false
+    for plot in db.plots { for label in plot.labels { if text_width(label, d.tiny, 0, look.face) > 0.0 { point_labels = true } } }
+
+    let bottom_label_h = if !bottom_labels { 0.0 } else if horizontal || db.x.linear { line_h } else { d.category_h }
+    let bottom_room = bottom_tick + (if bottom_label_h > 0.0 { bottom_label_h + 4.0 } else { 0.0 }) + (if bottom_title.height > 0.0 { bottom_title.height + 4.0 } else { 0.0 })
+    let headroom = if horizontal { 0.0 } else if point_labels || d.show_values { d.text("0", d.tiny, 4000.0).height + 4.0 } else if left_labels { line_h / 2.0 } else { 0.0 }
+    d.top = PAD + (if title.height > 0.0 { title.height + 12.0 } else { 0.0 }) + headroom
+    d.plot_h = geo.js.max(1.0, height - PAD - bottom_room - d.top)
+    let left_marks = if horizontal { d.category_marks(d.plot_h) } else { d.value_marks(d.plot_h, 56.0) }
+    let left_label_w = if left_labels { widest_mark(left_marks) } else { 0.0 }
+    d.left = PAD + (if left_title.height > 0.0 { left_title.height + 6.0 } else { 0.0 }) + (if left_label_w > 0.0 { left_label_w + 6.0 } else { 0.0 }) + left_tick
+    let reach = if horizontal { geo.js.min(width * 0.25, d.room_beside()) } else { 0.0 }
+    d.plot_w = geo.js.max(1.0, width - PAD - d.left - legend_room - reach)
+    let bottom_marks = if horizontal { d.value_marks(d.plot_w, 80.0) } else { d.category_marks(d.plot_w) }
+    if bottom_labels && legend_room + reach == 0.0 {
+        let over: f64 = 0.0
+        for mark in bottom_marks { over = geo.js.max(over, mark.place * d.plot_w + mark.label.width / 2.0 - d.plot_w) }
+        d.plot_w = geo.js.max(1.0, d.plot_w - over)
+    }
+    let right = d.left + d.plot_w
+    let bottom = d.top + d.plot_h
+
+    let grid = ""
+    for mark in (if horizontal { bottom_marks.clone() } else { left_marks.clone() }) { grid.push(d.rule(mark.place)) }
+    let axis = ""
+    let labels = ""
+    if on_setting(left_conf, "showAxisLine") { axis.push("M${xy(d.left, d.top)}V${num(bottom)}") }
+    if on_setting(bottom_conf, "showAxisLine") { axis.push("M${xy(d.left, bottom)}H${num(right)}") }
+    for mark in left_marks {
+        let y = if horizontal { d.top + mark.place * d.plot_h } else { bottom - mark.place * d.plot_h }
+        if left_tick > 0.0 { axis.push("M${xy(d.left, y)}h-4") }
+        if left_labels { labels.push(anchored(mark.label, d.left - left_tick - 6.0, y, "end")) }
+    }
+    for mark in bottom_marks {
+        let x = d.left + mark.place * d.plot_w
+        if bottom_tick > 0.0 { axis.push("M${xy(x, bottom)}v4") }
+        if bottom_labels { labels.push(anchored(mark.label, x, bottom + bottom_tick + 4.0 + mark.label.height / 2.0, "middle")) }
+    }
+    let base = d.baseline()
+    // Bars that go both ways get a line to stand on.
+    if d.bars > 0.0 && base > 0.0 && base < 1.0 { axis.push(d.rule(base)) }
+
+    // Lines are drawn over the bars wherever they were declared. A series keeps the color of its place in the text.
+    let series = ""
+    let lines = ""
+    let beyond = ""
+    let on_points = ""
+    let nth: f64 = 0.0
+    for i in 0..db.plots.len() {
+        let plot = db.plots[i]
+        let color = series_color(i.to_i64())
+        let id = if plot.title.is_empty() { "" } else { " data-id=\"${esc_text(plot.title)}\"" }
+        if plot.bar {
+            series.push("<g class=\"pele-series pele-bars\"$id fill=\"$color\">${d.bars_svg(plot, nth, mut beyond)}</g>")
+            nth += 1.0
+        } else {
+            lines.push("<g class=\"pele-series pele-line\"$id fill=\"$color\">${d.line_svg(plot, color, mut on_points)}</g>")
+        }
+    }
+    let titles = ""
+    if left_title.height > 0.0 { titles.push("<g transform=\"translate(${xy(PAD + left_title.height / 2.0, d.top + d.plot_h / 2.0)}) rotate(-90)\">${label_svg(left_title, 0.0, 0.0, "")}</g>") }
+    titles.push(label_svg(bottom_title, d.left + d.plot_w / 2.0, height - PAD - bottom_title.height / 2.0, ""))
+
+    let content = cat([
+        top_title(title, width), if grid.is_empty() { "" } else { "<path class=\"pele-grid\" d=\"$grid\" stroke=\"var(--_a)\"/>" }, "<g class=\"pele-plot\">$series$lines</g>"
+        if axis.is_empty() { "" } else { "<path class=\"pele-axis\" d=\"$axis\" fill=\"none\" stroke=\"var(--_b)\"/>" }
+        group_svg("class=\"pele-axis-labels\" font-size=\"${number_text(small)}\" fill=\"var(--_m)\"", labels), group_svg("class=\"pele-axis-titles\" font-size=\"${number_text(small)}\"", titles)
+        group_svg("class=\"pele-data-labels\" font-size=\"${number_text(d.tiny)}\"", beyond), group_svg("class=\"pele-point-labels\" font-size=\"${number_text(d.tiny)}\"", on_points)
+        group_svg("class=\"pele-legend\" font-size=\"${number_text(small)}\"", d.legend_svg(legend, right + reach + XY_LEGEND_GAP, height))
+    ])
+    svg_document("xychart", width, height, look, db.acc, content)
+}
