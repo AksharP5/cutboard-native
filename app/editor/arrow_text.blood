@@ -1,0 +1,44 @@
+/// Texts at the ends and along arrows. Port of `App.arrowText.ts`.
+namespace editor
+
+/// `getBindableEndpointAtPosition`: a free end of an arrow that a new text could label. Whatever lies above the arrow
+/// at the point is what the click is about instead.
+pub fn bindable_arrow_end_at(mut e: Editor, p: geo.Point) -> Option<shape.ArrowEndpoint> {
+    if !e.state.is_binding_enabled { return .None }
+    let end = shape.get_unbound_arrow_endpoint_at_point(p, e.scene, e.state.zoom)?
+    if e.get_element_at_position(p, HitOptions { include_locked: true }) is .Some(top) { if top > end.arrow { return .None } }
+    .Some(end)
+}
+
+/// `maybeDragNewText`: `true` when the element being drawn is a text that sits at the end of an arrow. The arrow says
+/// where it is, so only its width is dragged out.
+pub fn maybe_drag_new_arrow_text(mut e: Editor, new_element: u64, pointer: geo.Point) -> bool {
+    let x = e.scene.elements[new_element]
+    if !(x.ty is .Text) || !shape.is_endpoint_bound_text(x, e.scene) { return false }
+    let (anchor_ratio, anchor_x) = shape.get_endpoint_bound_text_drag_anchor(x)
+    let update = shape.drag_new_text_element(x, shape.NewTextDrag { anchor_x, anchor_ratio, pointer_x: pointer.x, zoom: e.state.zoom }, mut e.fonts)
+    let _ = e.scene.mutate(new_element, move update)
+    true
+}
+
+/// `isBoundTextGrabbable`: the point is on the label of the arrow, with nothing above it.
+pub fn is_arrow_text_grabbable(mut e: Editor, arrow: u64, p: geo.Point) -> bool {
+    let x = e.scene.elements[arrow]
+    if !(x.ty is .Arrow) || !shape.hit_element_bound_text(p, x, e.scene, e.get_element_hit_threshold(arrow) / 2.0) { return false }
+    let hits = e.get_elements_at_position(p)
+    let .Some(at) = hits.find_index({ i => i == arrow }) else { return false }
+    for i in hits[at + 1..] { if e.hit_element(p, i, false) { return false } }
+    true
+}
+
+/// `maybeDragLabel`: moves the label of the selected arrow along it. `true` when that is what the drag does.
+pub fn maybe_drag_arrow_label(mut e: Editor, mut p: Press, pointer: geo.Point) -> bool {
+    if !p.hit.arrow_label { return false }
+    e.set_cursor(.Grabbing)
+    let .Some(line) = std.mem.take(mut e.state.selected_linear_element) else { return true }
+    if line.is_dragging || geo.point_distance(p.origin, pointer) >= model.DRAGGING_THRESHOLD / e.state.zoom {
+        if shape.handle_bound_text_dragging(mut e.scene, mut line, pointer) { p.drag.has_occurred = true }
+    }
+    e.state.selected_linear_element = .Some(move line)
+    true
+}

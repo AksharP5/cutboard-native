@@ -1,0 +1,151 @@
+/// What every control is made of: a box that can be pressed, focused and dragged.
+namespace widget
+
+/// How a control behaves.
+pub struct Control {
+    pub disabled: bool = false
+    /// On or off, for controls that are; `None` for the rest.
+    pub checked: Option<bool> = .None
+    /// Some of what it stands for is on.
+    pub mixed: bool = false
+    /// Reports drags, see `Ui.drag`.
+    pub drags: bool = false
+    /// Can have the keyboard's focus.
+    pub focus: bool = true
+    /// Reached with the arrow keys within its radio group, tab list, menu, list or toolbar.
+    pub roves: bool = false
+    /// Opens something, and whether that is open.
+    pub opens: Option<bool> = .None
+    /// Gets the focus when the dialog it is in opens.
+    pub autofocus: bool = false
+    /// What it is set to, for the accessibility tree.
+    pub value: str = ""
+}
+
+fn Control.flags(c: Control) -> u32 {
+    let flags = PRESSABLE | SOLID
+    if c.disabled { flags |= DISABLED }
+    if c.checked is .Some(on) { flags |= if on { HAS_CHECK | CHECKED } else { HAS_CHECK } }
+    if c.mixed { flags |= HAS_CHECK | MIXED }
+    if c.drags { flags |= DRAGGABLE }
+    if c.focus { flags |= FOCUSABLE }
+    if c.roves { flags |= ROVING }
+    if c.opens is .Some(is_open) { flags |= if is_open { HAS_POPUP | EXPANDED } else { HAS_POPUP } }
+    if c.autofocus { flags |= AUTOFOCUS }
+    flags
+}
+
+/// A row that acts as one control, known by its `name`. Returns whether it was clicked. Its id is `Ui.last`, for
+/// `is_hovered`, `drag`, tooltips and anything that hangs on it.
+pub fn Ui.control(mut ui: Ui, b: Box, c: Control, body: (mut Ui) -> ()) -> bool {
+    let at = ui.begin_control(b, c)
+    body(mut ui)
+    ui.end_control(at)
+}
+
+fn Ui.begin_control(mut ui: Ui, b: Box, c: Control) -> u32 {
+    let at = ui.begin(b, .Row, c.flags())
+    let i = at.to_u64()
+    if b.key.is_empty() && !b.name.is_empty() { ui.rename(i, b.name) }
+    if ui.nodes[i].cursor is .Default && !c.disabled { ui.nodes[i].cursor = .Pointer }
+    if ui.nodes[i].role is .None { ui.nodes[i].role = .Button }
+    if !c.value.is_empty() { ui.nodes[i].value = ui.say(c.value) }
+    at
+}
+
+fn Ui.end_control(mut ui: Ui, at: u32) -> bool {
+    ui.finish()
+    let id = ui.nodes[at.to_u64()].id
+    ui.last = id
+    ui.is_clicked(id)
+}
+
+/// Gives the box just opened the id of its name, so that a control keeps its state however its siblings change.
+fn Ui.rename(mut ui: Ui, i: u64, name: str) {
+    let last = ui.open.len() - 1
+    let scope = ui.open[last].scope
+    let id = std.hash.wyhash(name, scope)
+    while ui.ids.get(id) is .Some(_) { id = std.hash.mix64(id.wrapping_add(0x9e37_79b9)) }
+    ui.nodes[i].id = id
+    ui.ids.set(id, i.to_u32())
+    ui.last = id
+    ui.open[last].scope = id
+}
+
+// Finding controls
+
+/// A control as assistive technology sees it.
+@derive(Eq, Show)
+pub struct Access {
+    pub id: u64
+    pub role: Role
+    pub name: str
+    pub value: str
+    pub bounds: geo.Bounds
+    /// Index of the one it is in, in the same list.
+    pub parent: Option<u64>
+    pub is_focused: bool
+    pub is_disabled: bool
+    pub checked: Option<bool>
+    pub is_mixed: bool
+    pub expanded: Option<bool>
+}
+
+/// Every control, text and group on screen, parents before their children.
+pub fn Ui.access(ui: Ui) -> Vec<Access> {
+    let out: Vec<Access> = []
+    let at: Vec<u64> = Vec.filled(ui.nodes.len(), std.u64.MAX)
+    for i in 0..ui.nodes.len() {
+        let node = ui.nodes[i]
+        let up = if i == 0 { std.u64.MAX } else { at[node.parent.to_u64()] }
+        at[i] = up
+        let is_text = if node.what is .Text { .. } { !node.has(HIDDEN) && !ui.is_named_by(i) } else { false }
+        if node.role is .None && !is_text || i >= ui.places.len() { continue }
+        at[i] = out.len()
+        out.push(ui.access_of(i, if up == std.u64.MAX { .None } else { .Some(up) }))
+    }
+    out
+}
+
+/// The parts of the screen that the interface keeps from the canvas, without those inside another.
+pub fn Ui.solid_bounds(ui: Ui) -> Vec<geo.Bounds> {
+    let out: Vec<geo.Bounds> = []
+    let end: u64 = 0
+    for i in 0..ui.places.len() {
+        if i < end || !ui.nodes[i].has(SOLID | PRESSABLE) { continue }
+        out.push(ui.places[i].rect())
+        end = ui.nodes[i].end.to_u64()
+    }
+    out
+}
+
+/// Whether a text only repeats the name of the control around it.
+fn Ui.is_named_by(ui: Ui, i: u64) -> bool {
+    let owner = ui.nodes[i].owner
+    owner != NOBODY && ui.said(ui.nodes[owner.to_u64()].name) == ui.said(ui.nodes[i].name)
+}
+
+fn Ui.access_of(ui: Ui, i: u64, parent: Option<u64>) -> Access {
+    let node = ui.nodes[i]
+    Access {
+        id: node.id
+        role: node.role
+        name: ui.said(node.name).to_owned()
+        value: ui.said(node.value).to_owned()
+        bounds: ui.places[i].rect()
+        parent
+        is_focused: ui.focus == node.id
+        is_disabled: node.has(DISABLED)
+        checked: if node.has(HAS_CHECK) { .Some(node.has(CHECKED)) } else { .None }
+        is_mixed: node.has(MIXED)
+        expanded: if node.has(HAS_POPUP) { .Some(node.has(EXPANDED)) } else { .None }
+    }
+}
+
+/// The first control on screen with this role and name.
+pub fn Ui.find(ui: Ui, role: Role, name: str) -> Option<Access> {
+    for i in 0..ui.places.len() {
+        if ui.nodes[i].role == role && ui.said(ui.nodes[i].name) == name { return .Some(ui.access_of(i, .None)) }
+    }
+    .None
+}

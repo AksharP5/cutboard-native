@@ -1,0 +1,316 @@
+/// Reads a flowchart back from its drawing: positions, sizes, routes and styles, with labels from the definition. Port of the
+/// converter's `pele/flowchart.ts`.
+namespace mermaid
+
+/// How a shape is painted: its `style`, `classDef` and `class` statements. What isn't set is empty.
+@derive(Default)
+pub struct BoxStyle { pub fill: str = "", pub stroke: str = "", pub stroke_width: str = "", pub dash: str = "" }
+
+struct FlowVertex {
+    id: str
+    shape: str
+    text: str
+    label_type: LabelType
+    area: Area
+    link: str
+    style: BoxStyle
+    color: str
+}
+
+/// A swimlane's header: a column on its side, its title reading upwards, or a row on its top.
+@derive(Copy)
+struct LaneHeader { width: f64, height: f64, upright: bool }
+
+struct FlowGroup { id: str, members: Vec<str>, text: str, label_type: LabelType, area: Area, style: BoxStyle, color: str, header: Option<LaneHeader> }
+
+struct FlowArrow {
+    start: str
+    end: str
+    arrow: str
+    text: str
+    label_type: LabelType
+    stroke: str
+    route: Vec<geo.Point>
+    first: geo.Point
+    label_position: Option<f64>
+    /// Routed at right angles, so drawn as an elbow arrow.
+    orthogonal: bool
+}
+
+/// A flowchart as drawn. `vertices` are in the order of a JavaScript object's keys.
+struct FlowChart { size: f64, groups: Vec<FlowGroup>, vertices: Vec<FlowVertex>, vertex_at: Map<str, u64>, arrows: Vec<FlowArrow> }
+
+const FLOW_SHAPE_TAGS: str = "rect, circle, ellipse, polygon, path"
+
+/// `getContainerStyle`.
+fn Svg.box_style(s: Svg, shape: u64) -> BoxStyle {
+    let out = BoxStyle {}
+    for d in css_declarations(s.attr(shape, "style")) {
+        match d.prop[..] {
+            "fill" => if is_usable_color(d.value) { out.fill = d.value.clone() }
+            "stroke" => if is_usable_color(d.value) { out.stroke = d.value.clone() }
+            "stroke-width" => out.stroke_width = d.value.clone()
+            "stroke-dasharray" => out.dash = d.value.clone()
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `getLabelStyle`: the color of a label.
+fn Svg.label_color(s: Svg, label: u64) -> str {
+    let out = ""
+    for d in css_declarations(s.attr(label, "style")) { if (d.prop == "fill" || d.prop == "color") && is_usable_color(d.value) { out = d.value.clone() } }
+    out
+}
+
+/// How far a point is from a shape's center, 1 on the outline: of a diamond, or else of an ellipse.
+priv fn outline_distance(diamond: bool, a: Area, p: geo.Point) -> f64 {
+    let dx = (p.x - (a.x + a.width / 2.0)) / (a.width / 2.0)
+    let dy = (p.y - (a.y + a.height / 2.0)) / (a.height / 2.0)
+    if diamond { (p.x - (a.x + a.width / 2.0)).abs() / (a.width / 2.0) + (p.y - (a.y + a.height / 2.0)).abs() / (a.height / 2.0) } else { geo.js.hypot(dx, dy) }
+}
+
+/// Shapes whose label Excalidraw fits in a rectangle inscribed in them.
+priv fn is_inscribed(shape: str) -> bool { shape is "diamond" | "circle" | "doublecircle" }
+
+const SQRT2: f64 = 1.4142135623730951
+const TEXT_PADDING: f64 = 10.0
+const EXCALIDRAW_LINE: f64 = 1.25
+
+/// `wrapLines`: how wide each line Excalidraw wraps the text in is, by line of the text; none when a word is too wide.
+priv fn wrap_lines(text: str, size: f64, max_width: f64) -> Option<Vec<Vec<f64>>> needs { Widths } {
+    let out: Vec<Vec<f64>> = []
+    for line in split(text, "\n") {
+        let widths: Vec<f64> = []
+        let current = ""
+        let current_width = 0.0
+        for word in split(line, " ") {
+            if word.is_empty() { continue }
+            let candidate = if current.is_empty() { word.clone() } else { "$current $word" }
+            let width = Widths.width(candidate, size, 0, .Excalifont)
+            if width <= max_width {
+                current = move candidate
+                current_width = width
+                continue
+            }
+            let word_width = Widths.width(word, size, 0, .Excalifont)
+            if word_width > max_width { return .None }
+            if !current.is_empty() { widths.push(current_width) }
+            current = word.clone()
+            current_width = word_width
+        }
+        widths.push(current_width)
+        out.push(widths)
+    }
+    .Some(out)
+}
+
+priv fn diamond_fits(a: Area, text: str, size: f64, scale: f64, no_orphans: bool) -> bool needs { Widths } {
+    let max_width = geo.js.round(a.width * scale / 2.0) - TEXT_PADDING - 1.0
+    let max_height = geo.js.round(a.height * scale / 2.0) - TEXT_PADDING
+    let wrapped = wrap_lines(text, size, max_width)
+    let .Some(paragraphs) = wrapped else { return false }
+    let count: u64 = 0
+    for p in paragraphs { count += p.len() }
+    if !(count.to_f64() * (size * EXCALIDRAW_LINE) <= max_height) { return false }
+    if no_orphans { for p in paragraphs { if p.len() >= 2 && !(p[p.len() - 1] >= max_width * (1.0 / 3.0)) { return false } } }
+    true
+}
+
+priv fn diamond_scale(a: Area, text: str, size: f64, most: f64, no_orphans: bool) -> Option<f64> needs { Widths } {
+    let scale = 1.0
+    while scale <= most {
+        if diamond_fits(a, text, size, scale, no_orphans) { return .Some(scale) }
+        scale += 0.02
+    }
+    .None
+}
+
+priv fn resized(a: Area, width: f64, height: f64) -> Area { Area { x: a.x - (width - a.width) / 2.0, y: a.y - (height - a.height) / 2.0, width, height } }
+
+/// `fitShapeToLabel`: diamonds and circles grow around their center until their label fits, as Excalidraw would grow them downwards.
+priv fn fit_to_label(shape: str, a: Area, text: str, lines: [str], size: f64) -> Area needs { Widths } {
+    if shape == "diamond" {
+        if text.is_empty() { return a }
+        let scale = diamond_scale(a, text, size, 1.35, true) ?? (diamond_scale(a, text, size, 4.0, false) ?? 4.0)
+        return resized(a, a.width * scale, a.height * scale)
+    }
+    if !is_inscribed(shape) || lines.is_empty() { return a }
+    let widest = std.f64.NEG_INFINITY
+    for line in lines { widest = geo.js.max(widest, Widths.width(line, size, 0, .Excalifont)) }
+    let tall = lines.len().to_f64() * size * EXCALIDRAW_LINE
+    let inset = if shape == "doublecircle" { 10.0 } else { 0.0 }
+    let across = SQRT2 * (widest + TEXT_PADDING + 1.0) + inset
+    let down = SQRT2 * (tall + TEXT_PADDING + 1.0) + inset
+    let side = geo.js.max(geo.js.max(a.width, a.height), geo.js.max(across, down))
+    resized(a, side, side)
+}
+
+/// `attachRouteStartToShape`: the route starts where the line from the shape's center to the rest of it crosses the outline.
+priv fn attach_start(move route: Vec<geo.Point>, shape: str, a: Area) -> Vec<geo.Point> {
+    if !is_inscribed(shape) { return route }
+    let diamond = shape == "diamond"
+    for next in 1..route.len() {
+        let distance = outline_distance(diamond, a, route[next])
+        if !(distance > 1.01) { continue }
+        let c = a.center()
+        let scale = 1.0 / distance
+        let out: Vec<geo.Point> = [geo.Point { x: c.x + (route[next].x - c.x) * scale, y: c.y + (route[next].y - c.y) * scale }]
+        for p in route[next..] { out.push(p) }
+        return out
+    }
+    route
+}
+
+/// `attachOrthogonalRouteStartToShape`: the first leg runs on, or is cut short, to where it meets the outline. None when it misses it.
+priv fn attach_orthogonal_start(move route: Vec<geo.Point>, shape: str, a: Area) -> Option<Vec<geo.Point>> {
+    if !is_inscribed(shape) { return .Some(route) }
+    let start = route[0]
+    let next = route[1]
+    let c = a.center()
+    let vertical = (start.x - next.x).abs() < 0.5
+    let offset = if vertical { (start.x - c.x).abs() / (a.width / 2.0) } else { (start.y - c.y).abs() / (a.height / 2.0) }
+    let ahead = if vertical { next.y - c.y } else { next.x - c.x }
+    let side = geo.js.sign(ahead)
+    if !(offset < 1.0) || side == 0.0 || side.is_nan() { return .None }
+    let reach = if shape == "diamond" { 1.0 - offset } else { (1.0 - offset * offset).sqrt() }
+    let outline = if vertical { c.y + side * (a.height / 2.0) * reach } else { c.x + side * (a.width / 2.0) * reach }
+    if ((if vertical { next.y } else { next.x }) - outline) * side < 1.0 { return .None }
+    route[0] = if vertical { geo.Point { x: start.x, y: outline } } else { geo.Point { x: outline, y: start.y } }
+    .Some(route)
+}
+
+/// The end of the edge at a vertex, attached to its outline. `at` is `NONE` for an end that isn't at a vertex.
+priv fn attach_orthogonal(route: Option<Vec<geo.Point>>, vertices: [FlowVertex], from: u64, to: u64) -> Option<Vec<geo.Point>> {
+    let out = route.clone()
+    if out is .Some(points) && from != NONE { out = attach_orthogonal_start(points.clone(), vertices[from].shape, vertices[from].area) }
+    if out is .Some(points) && to != NONE {
+        let turned = attach_orthogonal_start(reversed(points), vertices[to].shape, vertices[to].area)
+        out = if turned is .Some(r) { .Some(reversed(r)) } else { .None }
+    }
+    out
+}
+
+/// An edge's line; its arrowheads are shapes of their own.
+fn Svg.edge_line(s: Svg, group: u64) -> u64 {
+    for path in s.all(group, "path") { if !s.attr(path, "class").contains("pele-marker") { return path } }
+    NONE
+}
+
+fn Svg.flow_vertex(s: Svg, node: FlowNode, group: u64) -> Option<FlowVertex> needs { Widths } {
+    let found = s.bounds(group)
+    let .Some(area) = found else { return .None }
+    let label = s.first(group, ".pele-label")
+    let text = decode_mermaid_text(node.text)
+    if node.shape != "diamond" { text = s.wrapped_text(text, label) }
+    let shape = s.first(group, FLOW_SHAPE_TAGS)
+    .Some(FlowVertex {
+        id: node.id.clone(), shape: node.shape.clone(), label_type: node.label_type, link: s.attr(s.first(group, "a[href]"), "href"), style: s.box_style(shape)
+        color: s.label_color(label), area: fit_to_label(node.shape, area, text, s.text_lines(label), s.size), text
+    })
+}
+
+fn Svg.flow_group(s: Svg, sub: FlowSubgraph, group: u64, title: u64) -> Option<FlowGroup> {
+    let found = s.bounds(group)
+    let .Some(area) = found else { return .None }
+    let header: Option<LaneHeader> = .None
+    if s.has_class(group, "pele-lane") {
+        // A lane is drawn as its box, then its header's.
+        let boxes: Vec<u64> = []
+        for child in s.children(group) { if s.tag(child) == "rect" { boxes.push(child) } }
+        if boxes.len() > 1 && s.bounds(boxes[1]) is .Some(h) { header = .Some(LaneHeader { width: h.width, height: h.height, upright: h.height >= area.height - 1.0 }) }
+    }
+    let label = s.first(group, ".pele-cluster-label")
+    if label == NONE { label = s.first(title, ".pele-cluster-label") }
+    .Some(FlowGroup { id: sub.id.clone(), members: sub.nodes.clone(), text: decode_mermaid_text(sub.title), label_type: sub.label_type, area, style: s.box_style(s.first(group, FLOW_SHAPE_TAGS)), color: s.label_color(label), header })
+}
+
+fn Svg.flow_arrow(s: Svg, edge: FlowEdge, group: u64, label: u64, vertices: [FlowVertex], from: u64, to: u64, stepped: bool) -> Option<FlowArrow> {
+    let line = s.edge_line(group)
+    if line == NONE { return .None }
+    let path = s.extend_to_markers(s.path_route(line), s.all(group, ".pele-marker"))
+    let straight: Option<Vec<geo.Point>> = .Some(simplify_route(path))
+    // Stepped routes stay orthogonal, but a loop is still a curve.
+    let square: Option<Vec<geo.Point>> = if stepped && is_orthogonal_route(straight ?? []) { attach_orthogonal(straight, vertices, from, to) } else { .None }
+    let orthogonal = square is .Some(_)
+    let route = square ?? path
+    if !orthogonal {
+        if from != NONE { route = attach_start(move route, vertices[from].shape, vertices[from].area) }
+        if to != NONE { route = reversed(attach_start(reversed(route), vertices[to].shape, vertices[to].area)) }
+    }
+    route = simplify_route(route)
+    if route.len() < 2 { return .None }
+    .Some(FlowArrow {
+        start: edge.start.clone(), end: edge.end.clone(), arrow: edge.arrow.clone(), label_type: edge.label_type, stroke: edge.stroke.clone(), first: route[0], orthogonal
+        text: s.wrapped_text(decode_mermaid_text(edge.text), s.first(label, "text"))
+        label_position: if edge.text.is_empty() { .None } else { s.label_position(route, label) }
+        route: if orthogonal { route } else { even_out_route(route) }
+    })
+}
+
+/// Whether one of the ids is a group and the other is in it, however deep.
+priv fn is_nested(parents: Map<str, str>, id: str, group: str) -> bool {
+    let visited: Set<str> = Set.new()
+    let up = parents.lookup(id)
+    while up is .Some(p) {
+        if visited.contains(p) { return false }
+        if p == group { return true }
+        visited.insert(p.clone())
+        up = parents.lookup(p)
+    }
+    false
+}
+
+/// `parsePeleFlowchart`. `stepped` says whether the diagram's curve is stepped, for the edges whose drawing doesn't tell; it is a retelling of
+/// the definition, so it is only asked for then.
+fn read_flowchart(db: FlowDb, s: Svg, swimlane: bool, p: Parsed, extra: Conf) -> FlowChart needs { Widths } {
+    let node_groups = s.by_id("g.pele-node[data-id]")
+    let edge_groups = s.by_id("g.pele-edge[data-id]")
+    let edge_labels = s.by_id("g.pele-edge-label[data-id]")
+    let clusters = s.by_id("g.pele-cluster[data-id]")
+    let titles = s.by_id("g.pele-cluster-title[data-id]")
+
+    let found: Vec<FlowVertex> = []
+    for node in db.nodes {
+        let group = node_groups.get(node.id)
+        if group != NONE && s.flow_vertex(node, group) is .Some(v) { found.push(v.clone()) }
+    }
+    let ids: Vec<str> = []
+    for v in found { ids.push(v.id.clone()) }
+    let vertices: Vec<FlowVertex> = []
+    let vertex_at: Map<str, u64> = Map.new()
+    for k in model.js_key_positions(ids) {
+        vertex_at.insert(ids[k].clone(), vertices.len())
+        vertices.push(found[k].clone())
+    }
+
+    let parents: Map<str, str> = Map.new()
+    for g in db.subgraphs { for id in g.nodes { parents.insert(id.clone(), g.id.clone()) } }
+
+    let samples: Vec<CurveSample> = []
+    for e in db.edges {
+        let line = if e.curve.is_empty() && db.default_curve.is_empty() { s.edge_line(edge_groups.get(e.id)) } else { NONE }
+        if line != NONE { samples.push(CurveSample { path: s.attr(line, "d"), route: simplify_route(s.path_route(line)), is_loop: e.start == e.end }) }
+    }
+    let told = drawn_stepped(samples)
+    let diagram_stepped = if told is .Some(t) { t } else { is_stepped_definition(p.text, extra) }
+
+    let arrows: Vec<FlowArrow> = []
+    for e in db.edges {
+        if is_nested(parents, e.start, e.end) || is_nested(parents, e.end, e.start) { continue }
+        let group = edge_groups.get(e.id)
+        if group == NONE { continue }
+        let own = if e.curve.is_empty() { db.default_curve.clone() } else { e.curve.clone() }
+        let stepped = swimlane || (if own.is_empty() { diagram_stepped } else { own.starts_with("step") })
+        let arrow = s.flow_arrow(e, group, edge_labels.get(e.id), vertices, vertex_at.lookup(e.start) ?? NONE, vertex_at.lookup(e.end) ?? NONE, stepped)
+        if arrow is .Some(a) { arrows.push(a.clone()) }
+    }
+
+    let groups: Vec<FlowGroup> = []
+    for g in db.subgraphs {
+        let group = clusters.get(g.id)
+        if group != NONE && s.flow_group(g, group, titles.get(g.id)) is .Some(x) { groups.push(x.clone()) }
+    }
+    FlowChart { size: s.size, groups, vertices, vertex_at, arrows }
+}

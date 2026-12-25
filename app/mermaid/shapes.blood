@@ -1,0 +1,327 @@
+/// The shapes flowchart nodes are drawn in. Port of Pele's `svg/shapes.ts`.
+namespace mermaid
+
+/// The size of a shape around a label, and how far its label sits below its center.
+@derive(Copy)
+struct ShapeSize { w: f64, h: f64, dy: f64 = 0.0 }
+
+const PAD_X: f64 = 18.0
+const PAD_Y: f64 = 12.0
+/// Kept clear at each end of a straight side, for the corner.
+const SHAPE_CORNER: f64 = 12.0
+
+priv fn cap_height(w: f64) -> f64 { geo.js.min(12.0, geo.js.max(6.0, w / 14.0)) }
+
+priv fn triangle_size(tw: f64, th: f64, flip: bool) -> ShapeSize {
+    let w = geo.js.max(1.6 * tw + 40.0, 80.0)
+    let h = (th + 10.0) / (1.0 - (tw + 8.0) / w)
+    let dy = h / 2.0 - 10.0 - th / 2.0
+    ShapeSize { w, h, dy: if flip { -dy } else { dy } }
+}
+
+fn shape_size(shape: str, tw: f64, th: f64) -> ShapeSize {
+    let w = tw + 2.0 * PAD_X
+    let h = th + 2.0 * PAD_Y
+    match shape {
+        "stadium" => ShapeSize { w: tw + h * 0.5 + 2.0 * PAD_X - 8.0, h }
+        "fr-rect" => ShapeSize { w: w + 16.0, h }
+        "cyl" => {
+            let full = geo.js.max(w, 56.0)
+            ShapeSize { w: full, h: h + 2.0 * cap_height(full), dy: cap_height(full) / 2.0 }
+        }
+        "lin-cyl" => {
+            let full = geo.js.max(w, 56.0)
+            ShapeSize { w: full, h: h + 2.0 * cap_height(full) + 8.0, dy: cap_height(full) / 2.0 + 4.0 }
+        }
+        "circle" => {
+            let d = geo.js.max((tw * tw + th * th).sqrt() + 16.0, 44.0)
+            ShapeSize { w: d, h: d }
+        }
+        "dbl-circ" => {
+            let d = geo.js.max((tw * tw + th * th).sqrt() + 26.0, 54.0)
+            ShapeSize { w: d, h: d }
+        }
+        "ellipse" => ShapeSize { w: tw * 1.3 + 2.0 * PAD_X, h: th * 1.2 + 2.0 * PAD_Y }
+        "diam" => {
+            let a = tw + 16.0
+            let b = th + 8.0
+            ShapeSize { w: a + 1.6 * b, h: a / 1.6 + b }
+        }
+        "hex" | "lean-r" | "lean-l" | "trap-b" | "trap-t" => ShapeSize { w: w + h / 2.0, h }
+        "odd" | "delay" => ShapeSize { w: w + h / 4.0, h }
+        "text" => ShapeSize { w: tw + 8.0, h: th + 8.0 }
+        "sm-circ" | "f-circ" => ShapeSize { w: 14.0, h: 14.0 }
+        "fr-circ" => ShapeSize { w: 18.0, h: 18.0 }
+        "fork" => ShapeSize { w: 72.0, h: 8.0 }
+        "hourglass" => ShapeSize { w: 32.0, h: 40.0 }
+        "cross-circ" => ShapeSize { w: 44.0, h: 44.0 }
+        "bolt" => ShapeSize { w: 36.0, h: 56.0 }
+        "lin-rect" => ShapeSize { w: w + 8.0, h }
+        "div-rect" => ShapeSize { w, h: h + 8.0, dy: 4.0 }
+        "win-pane" | "st-rect" => ShapeSize { w: w + 8.0, h: h + 8.0, dy: 4.0 }
+        "tri" => triangle_size(tw, th, false)
+        "flip-tri" => triangle_size(tw, th, true)
+        "sl-rect" => ShapeSize { w, h: h + 10.0, dy: 5.0 }
+        "notch-pent" => ShapeSize { w, h }
+        "h-cyl" => ShapeSize { w: w + 2.0 * geo.js.min(12.0, h / 4.0), h }
+        "doc" | "tag-doc" => ShapeSize { w, h: h + 10.0, dy: -5.0 }
+        "lin-doc" => ShapeSize { w: w + 8.0, h: h + 10.0, dy: -5.0 }
+        "flag" => ShapeSize { w, h: h + 16.0 }
+        "folder" => ShapeSize { w: geo.js.max(w, 64.0), h: h + 8.0, dy: 4.0 }
+        "bucket" => ShapeSize { w: w + 20.0, h: h + 10.0, dy: 3.0 }
+        "console" | "browser" => ShapeSize { w: geo.js.max(w, 72.0), h: h + 12.0, dy: 6.0 }
+        "person" => ShapeSize { w: geo.js.max(w, 56.0), h: h + 26.0, dy: 13.0 }
+        "bang" => ShapeSize { w: w + 28.0, h: h + 24.0 }
+        "cloud" => ShapeSize { w: w + 32.0, h: h + 24.0 }
+        "brace" | "brace-r" => ShapeSize { w: w + 12.0, h }
+        "braces" => ShapeSize { w: w + 24.0, h }
+        "curv-trap" => ShapeSize { w: w + h * 0.6, h }
+        "docs" => ShapeSize { w: w + 8.0, h: h + 18.0, dy: -1.0 }
+        "bow-rect" => ShapeSize { w: w + h * 0.4, h }
+        "collapsedGroup" => ShapeSize { w: w + 8.0, h: h + 8.0, dy: -2.0 }
+        _ => ShapeSize { w: geo.js.max(w, 2.0 * PAD_X + 12.0), h }
+    }
+}
+
+/// How far an ellipse's outline has fallen away from its bounding box, `t` from the middle of a side `half` long.
+priv fn bulge(t: f64, half: f64, depth: f64) -> f64 {
+    let k = geo.js.min(1.0, t.abs() / half)
+    depth * (1.0 - (1.0 - k * k).sqrt())
+}
+
+/// Distance from the bounding box to the outline on a side: 0 top, 1 right, 2 bottom, 3 left; `t` is how far along the side
+/// from its middle, to the right or down.
+fn shape_inset(shape: str, w: f64, h: f64, side: i64, t: f64 = 0.0) -> f64 {
+    let across = side & 1 == 1
+    match shape {
+        "circle" | "dbl-circ" | "ellipse" | "sm-circ" | "f-circ" | "fr-circ" | "cross-circ" => if across { bulge(t, h / 2.0, w / 2.0) } else { bulge(t, w / 2.0, h / 2.0) }
+        "stadium" => if across { bulge(t, h / 2.0, h / 2.0) } else { 0.0 }
+        "cyl" | "lin-cyl" => if across { 0.0 } else { bulge(t, w / 2.0, cap_height(w)) }
+        "diam" => if across { t.abs() * w / h } else { t.abs() * h / w }
+        "hex" => if across { t.abs() / 2.0 } else { 0.0 }
+        "odd" => if side == 3 { h / 4.0 } else { 0.0 }
+        "lean-r" | "lean-l" | "trap-b" | "trap-t" => if across { h / 8.0 } else { 0.0 }
+        "tri" | "flip-tri" | "bolt" => if across { w / 4.0 } else { 0.0 }
+        "sl-rect" => if side == 0 { 5.0 } else { 0.0 }
+        "hourglass" => if across { w / 2.0 } else { 0.0 }
+        "doc" | "docs" | "tag-doc" | "lin-doc" => if side == 2 { 10.0 } else { 0.0 }
+        "flag" => if across { 0.0 } else { 8.0 }
+        "bucket" => if across { h / 12.0 } else { 0.0 }
+        "bang" => 3.0
+        "cloud" => if across { 2.0 } else { 1.0 }
+        "bow-rect" => if side == 1 { h * 0.2 } else { 0.0 }
+        _ => 0.0
+    }
+}
+
+/// How much of a side of the shape edges may spread along, centered on its middle, when the flow runs down or, if `sideways`,
+/// across. 0 keeps them at the middle.
+fn shape_span(shape: str, w: f64, h: f64, sideways: bool) -> f64 {
+    let side = if sideways { h } else { w }
+    let span = match shape {
+        "rect" | "rounded" | "fr-rect" | "text" | "notch-rect" | "lin-rect" | "div-rect" | "win-pane" | "notch-pent" | "datastore" | "console" |
+        "browser" | "tag-rect" => side - 2.0 * SHAPE_CORNER
+        "stadium" => if sideways { h * 0.6 } else { w - h }
+        "cyl" => if sideways { h - 2.0 * SHAPE_CORNER - 12.0 } else { w * 0.6 }
+        "lin-cyl" => if sideways { h - 2.0 * SHAPE_CORNER - 20.0 } else { w * 0.6 }
+        "circle" | "dbl-circ" | "ellipse" | "sm-circ" | "f-circ" | "fr-circ" | "cross-circ" | "diam" => side * 0.6
+        "hex" => if sideways { h * 0.5 } else { w - h / 2.0 - SHAPE_CORNER }
+        "odd" => if sideways { 0.0 } else { w - 2.0 * SHAPE_CORNER }
+        "lean-r" | "lean-l" | "trap-b" | "trap-t" => if sideways { 0.0 } else { w - 2.0 * (h / 4.0) - 2.0 * SHAPE_CORNER }
+        "fork" => side - 8.0
+        "st-rect" => side - 2.0 * SHAPE_CORNER - 8.0
+        _ => 0.0
+    }
+    geo.js.max(0.0, span)
+}
+
+fn shape_has_label(shape: str) -> bool { !(shape is "sm-circ" | "f-circ" | "fr-circ" | "fork" | "hourglass" | "cross-circ" | "bolt") }
+
+/// Whether the shape takes the fill of its style.
+fn shape_filled(shape: str) -> bool { !(shape is "text" | "brace" | "brace-r" | "braces") }
+
+priv fn cat(parts: [str]) -> str { join(parts, "") }
+priv fn xy(x: f64, y: f64) -> str { "${num(x)},${num(y)}" }
+
+priv fn polygon(points: [f64], a: str) -> str {
+    let out = "<polygon points=\""
+    for i in 0..points.len() / 2 {
+        if i > 0 { out.push(" ") }
+        out.push(xy(points[2 * i], points[2 * i + 1]))
+    }
+    out.push("\"$a/>")
+    out
+}
+
+priv fn rect_svg(w: f64, h: f64, a: str, rx: str = "") -> str {
+    "<rect x=\"${num(-w / 2.0)}\" y=\"${num(-h / 2.0)}\" width=\"${num(w)}\" height=\"${num(h)}\"$rx$a/>"
+}
+
+priv fn open_path(d: str, line: str) -> str { "<path d=\"$d\" fill=\"none\"$line/>" }
+priv fn circle_svg(r: f64, a: str) -> str { "<circle r=\"${num(r)}\"$a/>" }
+
+priv fn brace_svg(x: f64, h: f64, dir: f64, line: str) -> str {
+    let y = h / 2.0
+    let k = num(6.0 * dir)
+    let back = num(-6.0 * dir)
+    open_path("M${xy(x, -y)}q$k,0 $k,6V-6q0,6 $k,6q$back,0 $back,6V${num(y - 6.0)}q0,6 $back,6", line)
+}
+
+priv fn wave_svg(w: f64, h: f64, a: str) -> str {
+    let x = w / 2.0
+    let q = w / 4.0
+    "<path d=\"M${xy(-x, -h / 2.0)}H${num(x)}V${num(h / 2.0 - 10.0)}q${num(-q)},-12 ${num(-2.0 * q)},0t${num(-2.0 * q)},0Z\"$a/>"
+}
+
+priv fn arc_to(rx: f64, ry: f64, sweep: str, x: f64, y: f64) -> str { "A${xy(rx, ry)} 0 0 $sweep ${xy(x, y)}" }
+
+priv fn cylinder_svg(w: f64, h: f64, a: str) -> str {
+    let rx = w / 2.0
+    let ry = cap_height(w)
+    let top = -h / 2.0 + ry
+    let bottom = h / 2.0 - ry
+    "<path d=\"M${xy(-rx, top)}${arc_to(rx, ry, "1", rx, top)}V${num(bottom)}${arc_to(rx, ry, "1", -rx, bottom)}Z\"$a/>"
+}
+
+/// Writes a shape of size `w` by `h` around the origin. `a` holds the attributes of its outline, `line` those of the lines in it.
+fn draw_shape(shape: str, w: f64, h: f64, a: str, line: str) -> str {
+    let x = w / 2.0
+    let y = h / 2.0
+    let s = h / 4.0
+    match shape {
+        "rounded" => rect_svg(w, h, a, " rx=\"${num(geo.js.min(12.0, h / 2.0))}\"")
+        "stadium" => rect_svg(w, h, a, " rx=\"${num(h / 2.0)}\"")
+        "fr-rect" => cat([rect_svg(w, h, rounded(a)), open_path("M${xy(-(x - 8.0), -y)}V${num(y)}M${xy(x - 8.0, -y)}V${num(y)}", line)])
+        "cyl" => {
+            let ry = cap_height(w)
+            cat([cylinder_svg(w, h, a), open_path("M${xy(-x, -y + ry)}${arc_to(x, ry, "0", x, -y + ry)}", line)])
+        }
+        "lin-cyl" => {
+            let ry = cap_height(w)
+            let top = -y + ry
+            cat([cylinder_svg(w, h, a), open_path("M${xy(-x, top)}${arc_to(x, ry, "0", x, top)}M${xy(-x, top + 8.0)}${arc_to(x, ry, "0", x, top + 8.0)}", line)])
+        }
+        "circle" | "sm-circ" => circle_svg(x, a)
+        "dbl-circ" => cat([circle_svg(x, a), circle_svg(x - 5.0, " fill=\"none\"$line")])
+        "f-circ" => circle_svg(x, " fill=\"var(--_l)\"$line")
+        "fr-circ" => cat([circle_svg(x, a), circle_svg(x - 4.0, " fill=\"var(--_l)\"$line")])
+        "ellipse" => "<ellipse rx=\"${num(x)}\" ry=\"${num(y)}\"$a/>"
+        "diam" => polygon([0.0, -y, x, 0.0, 0.0, y, -x, 0.0], a)
+        "hex" => polygon([-x + s, -y, x - s, -y, x, 0.0, x - s, y, -x + s, y, -x, 0.0], a)
+        "odd" => polygon([-x, -y, x, -y, x, y, -x, y, -x + s, 0.0], a)
+        "lean-r" => polygon([-x + s, -y, x, -y, x - s, y, -x, y], a)
+        "lean-l" => polygon([-x, -y, x - s, -y, x, y, -x + s, y], a)
+        "trap-b" => polygon([-x + s, -y, x - s, -y, x, y, -x, y], a)
+        "trap-t" => polygon([-x, -y, x, -y, x - s, y, -x + s, y], a)
+        "text" => rect_svg(w, h, " fill=\"none\" stroke=\"none\"")
+        "fork" => rect_svg(w, h, " fill=\"var(--_l)\"$line", " rx=\"2\"")
+        "notch-rect" => polygon([-x + 10.0, -y, x, -y, x, y, -x, y, -x, -y + 10.0], a)
+        "lin-rect" => cat([rect_svg(w, h, rounded(a)), open_path("M${xy(-x + 8.0, -y)}V${num(y)}", line)])
+        "div-rect" => cat([rect_svg(w, h, rounded(a)), open_path("M${xy(-x, -y + 8.0)}H${num(x)}", line)])
+        "win-pane" => cat([rect_svg(w, h, rounded(a)), open_path("M${xy(-x + 8.0, -y)}V${num(y)}M${xy(-x, -y + 8.0)}H${num(x)}", line)])
+        "tri" => polygon([0.0, -y, x, y, -x, y], a)
+        "flip-tri" => polygon([-x, -y, x, -y, 0.0, y], a)
+        "sl-rect" => polygon([-x, -y + 10.0, x, -y, x, y, -x, y], a)
+        "notch-pent" => polygon([-x + 10.0, -y, x - 10.0, -y, x, -y + 10.0, x, y, -x, y, -x, -y + 10.0], a)
+        "hourglass" => polygon([-x, -y, x, -y, -x, y, x, y], a)
+        "delay" => "<path d=\"M${xy(-x, -y)}H${num(x - y)}${arc_to(y, y, "1", x - y, y)}H${num(-x)}Z\"$a/>"
+        "h-cyl" => {
+            let rx = geo.js.min(12.0, s)
+            let l = -x + rx
+            let r = x - rx
+            cat(["<path d=\"M${xy(l, -y)}H${num(r)}${arc_to(rx, y, "1", r, y)}H${num(l)}${arc_to(rx, y, "1", l, -y)}Z\"$a/>", open_path("M${xy(r, -y)}${arc_to(rx, y, "0", r, y)}", line)])
+        }
+        "cross-circ" => {
+            let k = x * std.f64.sqrt(0.5)
+            cat([circle_svg(x, a), open_path("M${xy(-k, -k)}L${xy(k, k)}M${xy(k, -k)}L${xy(-k, k)}", line)])
+        }
+        "st-rect" => {
+            let out = ""
+            for i in 0..3 {
+                let d = i.to_f64() * 4.0
+                out.push("<rect x=\"${num(-x + 8.0 - d)}\" y=\"${num(-y + d)}\" width=\"${num(w - 8.0)}\" height=\"${num(h - 8.0)}\"${rounded(a)}/>")
+            }
+            out
+        }
+        "doc" => wave_svg(w, h, a)
+        "flag" => {
+            let top = y - 8.0
+            let q = w / 4.0
+            "<path d=\"M${xy(-x, -top)}q${num(q)},-10 ${num(2.0 * q)},0t${num(2.0 * q)},0V${num(top)}q${num(-q)},10 ${num(-2.0 * q)},0t${num(-2.0 * q)},0Z\"$a/>"
+        }
+        "datastore" => cat([rect_svg(w, h, a.clone().replace("stroke=\"var(--_b)\"", "stroke=\"none\"")), open_path("M${xy(-x, -y)}H${num(x)}M${xy(-x, y)}H${num(x)}", line)])
+        "folder" => {
+            let tab = geo.js.min(w * 0.4, 48.0)
+            "<path d=\"M${xy(-x, -y)}H${num(-x + tab)}L${xy(-x + tab + 8.0, -y + 8.0)}H${num(x)}V${num(y)}H${num(-x)}Z\"$a/>"
+        }
+        "bucket" => {
+            let taper = h / 6.0
+            cat(["<path d=\"M${xy(-x, -y + 5.0)}${arc_to(x, 5.0, "1", x, -y + 5.0)}L${xy(x - taper, y - 5.0)}${arc_to(x - taper, 5.0, "1", -x + taper, y - 5.0)}Z\"$a/>", open_path("M${xy(-x, -y + 5.0)}${arc_to(x, 5.0, "0", x, -y + 5.0)}", line)])
+        }
+        "console" => cat([rect_svg(w, h, rounded(a)), open_path("M${xy(-x, -y + 12.0)}H${num(x)}M${xy(-x + 7.0, -y + 4.0)}l3,2.5l-3,2.5M${xy(-x + 13.0, -y + 9.0)}h4", line)])
+        "browser" => {
+            let out = cat([rect_svg(w, h, rounded(a)), open_path("M${xy(-x, -y + 12.0)}H${num(x)}", line)])
+            for i in 0..3 { out.push("<circle cx=\"${num(-x + 8.0 + i.to_f64() * 7.0)}\" cy=\"${num(-y + 6.0)}\" r=\"1.5\" fill=\"none\"$line/>") }
+            out
+        }
+        "person" => "<rect x=\"${num(-x)}\" y=\"${num(-y + 26.0)}\" width=\"${num(w)}\" height=\"${num(h - 26.0)}\" rx=\"12\"$a/><circle cy=\"${num(-y + 14.0)}\" r=\"13\"$a/>"
+        "bang" => {
+            let points: Vec<f64> = []
+            for i in 0..28 {
+                let angle = std.f64.PI * i.to_f64() / 14.0 - std.f64.PI / 2.0
+                let k = if i % 2 == 0 { 1.0 } else { 0.82 }
+                points.push(geo.js.cos(angle) * x * k)
+                points.push(geo.js.sin(angle) * y * k)
+            }
+            polygon(points, a)
+        }
+        "cloud" => {
+            let r = y * 0.55
+            "<path d=\"M${xy(-x + r, y)}${arc_to(r, r, "1", -x + r * 0.6, -y * 0.1)}${arc_to(x * 0.42, y * 0.7, "1", -x * 0.1, -y * 0.72)}${arc_to(x * 0.4, y * 0.62, "1", x * 0.62, -y * 0.42)}${arc_to(r * 1.05, r * 1.05, "1", x - r, y)}Z\"$a/>"
+        }
+        "brace" => cat([rect_svg(w, h, " fill=\"none\" stroke=\"none\""), brace_svg(-x + 12.0, h, -1.0, line)])
+        "brace-r" => cat([rect_svg(w, h, " fill=\"none\" stroke=\"none\""), brace_svg(x - 12.0, h, 1.0, line)])
+        "braces" => cat([rect_svg(w, h, " fill=\"none\" stroke=\"none\""), brace_svg(-x + 12.0, h, -1.0, line), brace_svg(x - 12.0, h, 1.0, line)])
+        "bolt" => polygon([w * 0.15, -y, -x, h * 0.08, -w * 0.05, h * 0.08, -w * 0.15, y, x, -h * 0.08, w * 0.05, -h * 0.08], a)
+        "curv-trap" => {
+            let k = h * 0.3
+            "<path d=\"M${xy(-x + k, -y)}H${num(x - k)}${arc_to(k, y, "1", x - k, y)}H${num(-x + k)}L${num(-x)},0Z\"$a/>"
+        }
+        "docs" => {
+            let out = ""
+            for shift in ["4,-4", "0,0", "-4,4"] { out.push("<g transform=\"translate($shift)\">${wave_svg(w - 8.0, h - 8.0, a)}</g>") }
+            out
+        }
+        "bow-rect" => {
+            let k = h * 0.2
+            "<path d=\"M${xy(-x + k, -y)}H${num(x)}${arc_to(k, y, "0", x, y)}H${num(-x + k)}${arc_to(k, y, "1", -x + k, -y)}Z\"$a/>"
+        }
+        "tag-rect" => cat([rect_svg(w, h, rounded(a)), open_path("M${xy(x - 12.0, y)}L${xy(x, y - 12.0)}", line)])
+        "tag-doc" => cat([wave_svg(w, h, a), open_path("M${xy(x - 12.0, y - 14.0)}L${xy(x, y - 26.0)}", line)])
+        "lin-doc" => cat([wave_svg(w, h, a), open_path("M${xy(-x + 8.0, -y)}V${num(y - 6.0)}", line)])
+        "collapsedGroup" => "<rect x=\"${num(-x + 6.0)}\" y=\"${num(-y + 8.0)}\" width=\"${num(w - 12.0)}\" height=\"${num(h - 8.0)}\"${rounded(a)}/><rect x=\"${num(-x)}\" y=\"${num(-y)}\" width=\"${num(w)}\" height=\"${num(h - 4.0)}\"${rounded(a)}/>"
+        _ => rect_svg(w, h, rounded(a))
+    }
+}
+
+/// The side of a node's layout box that the end of a route at `at` lies on: 0 top, 1 right, 2 bottom, 3 left, or -1.
+fn end_side(route: [f64], at: u64, c: CNode) -> i64 {
+    let dx = route[at] - c.x
+    let dy = route[at + 1] - c.y
+    if (dy.abs() - c.h / 2.0).abs() < 0.5 { return if dy < 0.0 { 0 } else { 2 } }
+    if (dx.abs() - c.w / 2.0).abs() < 0.5 { return if dx < 0.0 { 3 } else { 1 } }
+    -1
+}
+
+/// Moves a route end from a node's layout box onto the outline of the shape drawn in it.
+fn inset_route(mut route: Vec<f64>, at: u64, shape: str, w: f64, h: f64, c: CNode) {
+    if c.is_group { return }
+    let side = end_side(route, at, c)
+    if side == 0 || side == 2 {
+        let amount = shape_inset(shape, w, h, side, route[at] - c.x) + (c.h - h) / 2.0
+        route[at + 1] += if side == 0 { amount } else { -amount }
+    } else if side >= 0 {
+        let amount = shape_inset(shape, w, h, side, route[at + 1] - c.y) + (c.w - w) / 2.0
+        route[at] += if side == 3 { amount } else { -amount }
+    }
+}

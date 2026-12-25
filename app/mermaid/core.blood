@@ -1,0 +1,99 @@
+/// Reading a definition: limits, preprocessing, detection, and errors placed in the source. Port of Pele's `core.ts`.
+namespace mermaid
+
+const MAX_TEXT_SIZE: u64 = 50_000
+
+/// A definition ready for its diagram's parser.
+struct Source {
+    kind: DiagramType
+    /// The text the parser reads.
+    text: str
+    title: Option<str>
+    /// The definition's own configuration over the converter's.
+    config: Conf
+    line_offset: u64
+    priv written: str
+    priv steps: Vec<Vec<Edit>>
+}
+
+priv fn spacing(node: f64, rank: f64) -> Conf {
+    let c = Conf.empty()
+    c.set("nodeSpacing", .Number(node))
+    c.set("rankSpacing", .Number(rank))
+    c
+}
+
+/// The converter's configuration: more room than Pele leaves, as Excalidraw's strokes and arrowheads are heavier. Any
+/// section a definition has itself replaces the whole section here.
+priv fn converter_config(stepped: bool) -> Conf {
+    let flowchart = spacing(60.0, 72.0)
+    flowchart.set("curve", .Text(if stepped { "step" } else { "linear" }))
+    let sequence = Conf.empty()
+    sequence.set("actorMargin", .Number(60.0))
+    sequence.set("messageMargin", .Number(52.5))
+    let out = Conf.empty()
+    out.set("flowchart", move flowchart)
+    out.set("class", spacing(60.0, 84.0))
+    out.set("er", spacing(72.0, 96.0))
+    out.set("state", spacing(60.0, 66.0))
+    out.set("sequence", move sequence)
+    out
+}
+
+/// The diagram a definition holds, or none when it can't be told.
+pub fn detect_type(text: str) -> Option<DiagramType> {
+    let pre = try preprocess(text)
+    if pre is .Ok(p) { detect_diagram(p.text) } else { .None }
+}
+
+priv fn read_source(text: str, limit: u64, extra: Conf) -> Source fails { Fault } {
+    if units(text) > limit { fail plain_fault("Diagram source is longer than the limit of $limit characters.", .Limit) }
+    let pre = preprocess(text)?
+    let .Some(kind) = detect_diagram(pre.text) else { fail plain_fault("No diagram type detected for the given text.", .UnsupportedDiagram) }
+    let steps = pre.steps.clone()
+    let body = if kind is .Agentflow | .Eventmodeling { pre.with_comments.clone() } else { cleanup_comments(pre.with_comments, mut steps) }
+    let parsed = encode_entities(body, mut steps)
+    parsed.push("\n")
+    Source { kind, text: move parsed, title: pre.title.clone(), config: overlay(extra, pre.config), line_offset: pre.line_offset,
+             written: "${normalize_breaks(text)}\n", steps }
+}
+
+/// The place in the definition that `offset` of the parsed text comes from.
+priv fn Source.origin(s: Source, offset: u64) -> u64 {
+    let place = offset
+    let k = s.steps.len()
+    while k > 0 {
+        k -= 1
+        place = step_input(s.steps[k], place)
+    }
+    std.num.min<u64>(place, s.written.len())
+}
+
+/// Puts the places that `written_line` and its like stand for into a message.
+priv fn Source.fill_places(s: Source, message: str) -> str {
+    if !message.contains("\u{2}") { return message[..].clone() }
+    let out = ""
+    let last: u64 = 0
+    for m in rx("\u{2}([LCOD])(\\d+),(\\d+)\u{3}").find_all(message) {
+        let place = s.origin(to_number(m.text(message, 2)).to_u64())
+        let more = to_number(m.text(message, 3)).to_u64()
+        let before: view str = s.written[..place]
+        out.push(message[last..m.start()])
+        let n = match m.text(message, 1) {
+            "L" => count_byte(before, '\n') + 1 + more
+            "C" => units(before[(last_index_of(before, "\n") + 1).to_u64()..]) + 1 + more
+            "O" => units(before)
+            _ => units(s.written[place..s.origin(more)])
+        }
+        out.push("$n")
+        last = m.end()
+    }
+    out.push(message[last..])
+    out
+}
+
+/// The error with its place in the definition written into the message, and entity codes as they were written.
+fn Source.placed(s: Source, e: Fault) -> Fault {
+    let message = if e.at < 0 { e.message.clone() } else { located(s.text, e.at.to_u64(), s.written, s.steps, e.message, e.style) }
+    Fault { message: written_codes(s.fill_places(message)), code: e.code }
+}

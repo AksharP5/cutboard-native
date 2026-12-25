@@ -1,0 +1,28 @@
+/// Fixtures of upstream cover `intersect_element_with_line_segment`; this holds the shortcut to it.
+namespace shape
+
+test "the nearest crossing is the one of the whole outline" {
+    let random = geo.Random.new(20261228)
+    let types: [model.ElementType; 6] = [.Rectangle, .Diamond, .StickyNote, .Image, .Frame, .Text]
+    let near_corners: u64 = 0
+    for k in 0u64..4000 {
+        let e = model.Element {
+            id: "e", ty: types[k % 6], x: random.next() * 100.0, y: random.next() * 100.0, width: 1.0 + random.next() * 300.0, height: 1.0 + random.next() * 300.0
+            angle: if k % 3 == 0 { random.next() * 6.2 } else { 0.0 }
+        }
+        if k % 4 != 0 { e.roundness = .Some(model.Roundness { ty: (k % 4).to_u8() }) }
+        let scene = model.Scene.new([e.clone()])
+        let gap = 5.0 + random.next() * 4.0
+        // Half of the segments go by a corner, inside or outside of it.
+        let corner = geo.pt(e.x + e.width * (k / 6 % 2).to_f64(), e.y + e.height * (k / 12 % 2).to_f64())
+        let spread = if k % 2 == 0 { 30.0 } else { 300.0 }
+        let from = geo.pt(corner.x + (random.next() - 0.5) * spread * 4.0, corner.y + (random.next() - 0.5) * spread * 4.0)
+        let through = geo.pt(corner.x + (random.next() - 0.5) * spread, corner.y + (random.next() - 0.5) * spread)
+        let line = geo.line_segment(from, from.add(through.sub(from).scale(1.0 + random.next() * 3.0)))
+        let want = nearest_to(intersect_element_with_line_segment(e, scene, line, gap), from)
+        let got = nearest_crossing(e, scene, line, gap, from)
+        if got != want { std.test.fail_msg("$k: got ${got ?? geo.Point.ZERO}, want ${want ?? geo.Point.ZERO}") }
+        if want.is_some() && k % 2 == 0 { near_corners += 1 }
+    }
+    assert near_corners > 1000
+}

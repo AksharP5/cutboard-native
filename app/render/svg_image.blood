@@ -1,0 +1,430 @@
+/// SVG images as display lists, sharp at any zoom. What a browser does behind `new Image()`, without filters, foreign
+/// objects, animations and scripts.
+namespace render
+
+/// What elements take over from the one around them.
+struct SvgInk {
+    fill: str = "black"
+    stroke: str = "none"
+    color: str = "black"
+    fill_opacity: f64 = 1.0
+    stroke_opacity: f64 = 1.0
+    rule: raster.Rule = .NonZero
+    clip_rule: raster.Rule = .NonZero
+    line: raster.StrokeStyle = raster.StrokeStyle { miter_limit: 4.0 }
+    family: str = ""
+    size: f64 = 16.0
+    anchor: str = "start"
+    keeps_spaces: bool = false
+    is_hidden: bool = false
+    markers: [str; 3] = ["none", "none", "none"]
+    /// The size of the nearest viewport, which percentages are of.
+    width: f64
+    height: f64
+    /// How much larger things are drawn than they are here.
+    zoom: f64 = 1.0
+}
+
+struct SvgPainter {
+    doc: SvgDocument
+    is_dark: bool
+    /// Pictures the lists refer to. A drawing with any is baked.
+    images: ImageCache = ImageCache.new()
+    has_images: bool = false
+    /// Elements that may still be drawn: a few `use` elements inside each other can stand for billions.
+    left: u64 = 300_000
+}
+
+fn is_svg_group(name: str) -> bool { name == "g" || name == "a" || name == "switch" || name == "svg" }
+
+priv fn is_svg_shape(name: str) -> bool {
+    match name { "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" => true, _ => false }
+}
+
+/// `naturalWidth` and `naturalHeight`.
+fn SvgDocument.size(d: SvgDocument) -> (f64, f64) {
+    let box = svg_numbers(d.value(0, "viewBox") ?? "")
+    let has_box = box.len() == 4 && box[2] > 0.0 && box[3] > 0.0
+    let width = d.fixed_size("width")
+    let height = d.fixed_size("height")
+    if width is .Some(w) { if height is .Some(h) { return (w, h) } }
+    if has_box {
+        if width is .Some(w) { return (w, w * box[3] / box[2]) }
+        if height is .Some(h) { return (h * box[2] / box[3], h) }
+        return (box[2], box[3])
+    }
+    (width ?? 300.0, height ?? 150.0)
+}
+
+priv fn SvgDocument.fixed_size(d: SvgDocument, name: str) -> Option<f64> {
+    let text = d.value(0, name) ?? return .None
+    if text.contains("%") { return .None }
+    let size = svg_length(text, 0.0, 16.0) ?? return .None
+    if size > 0.0 { .Some(size) } else { .None }
+}
+
+fn SvgPainter.draw_all(mut p: SvgPainter, mut fonts: typeface.Fonts, zoom: f64) -> raster.List needs { std.tasks.Tasks } {
+    let out = raster.List.new()
+    let (width, height) = p.doc.size()
+    let ink = p.ink_of(0, SvgInk { width, height, zoom })
+    p.draw_viewport(0, geo.Bounds { x2: width, y2: height }, ink, mut out, mut fonts)
+    out
+}
+
+/// A color under the dark mode filter, which leaves the opacity alone.
+fn SvgPainter.color(p: SvgPainter, text: str, ink: SvgInk, opacity: f64) -> raster.Color {
+    let color = p.light_color(text, ink, opacity)
+    if p.is_dark { darkened(color) } else { color }
+}
+
+fn SvgPainter.light_color(p: SvgPainter, text: str, ink: SvgInk, opacity: f64) -> raster.Color {
+    let shown = with_commas(if std.text.lower(text) == "currentcolor" { ink.color } else { text })
+    if model.parse_color(shown).format is .Invalid { return raster.Color.TRANSPARENT }
+    themed(shown, false, opacity)
+}
+
+/// `rgb(1 2 3 / 40%)` the old way, `rgba(1,2,3,0.4)`.
+priv fn with_commas(color: str) -> str {
+    let open = color.find("(") ?? return color.clone()
+    let close = color.find(")") ?? return color.clone()
+    let list = color[open + 1..close].clone()
+    let parts = [part.clone() for part in list.replace("/", " ").replace(",", " ").split(" ") if part != ""]
+    if parts.len() < 3 { return color.clone() }
+    let name = std.text.lower(color[0..open]).replace("a", "")
+    if parts.len() == 3 { return "$name(${parts[0]},${parts[1]},${parts[2]})" }
+    "${name}a(${parts[0]},${parts[1]},${parts[2]},${share_of(parts[3])})"
+}
+
+fn darkened(color: raster.Color) -> raster.Color {
+    let c = model.Color { r: color.r.to_f64(), g: color.g.to_f64(), b: color.b.to_f64() }.dark_mode()
+    raster.Color { r: std.f64.round(c.r).to_u8(), g: std.f64.round(c.g).to_u8(), b: std.f64.round(c.b).to_u8(), a: color.a }
+}
+
+fn SvgPainter.ink_of(p: SvgPainter, at: u32, around: SvgInk) -> SvgInk {
+    let ink = around.clone()
+    let values = p.doc.nodes[at.to_u64()].values
+    for (name, value) in values.entries() {
+        if value == "inherit" { continue }
+        match name {
+            "fill" => ink.fill = value.clone()
+            "stroke" => ink.stroke = value.clone()
+            "color" => ink.color = value.clone()
+            "fill-opacity" => ink.fill_opacity = share_of(value)
+            "stroke-opacity" => ink.stroke_opacity = share_of(value)
+            "fill-rule" => ink.rule = if value == "evenodd" { .EvenOdd } else { .NonZero }
+            "clip-rule" => ink.clip_rule = if value == "evenodd" { .EvenOdd } else { .NonZero }
+            "stroke-linecap" => ink.line.cap = match value { "round" => .Round, "square" => .Square, _ => .Butt }
+            "stroke-linejoin" => ink.line.join = match value { "round" => .Round, "bevel" => .Bevel, _ => .Miter }
+            "stroke-miterlimit" => ink.line.miter_limit = svg_length(value, 0.0, 0.0) ?? 4.0
+            "font-family" => ink.family = value.clone()
+            "font-size" => ink.size = svg_length(value, around.size, around.size) ?? around.size
+            "text-anchor" => ink.anchor = value.clone()
+            "white-space" => ink.keeps_spaces = value == "pre" || value == "pre-wrap" || value == "break-spaces"
+            "xml:space" => ink.keeps_spaces = value == "preserve"
+            "visibility" => ink.is_hidden = value != "visible"
+            "marker" => ink.markers = [value.clone(), value.clone(), value.clone()]
+            "marker-start" => ink.markers[0] = value.clone()
+            "marker-mid" => ink.markers[1] = value.clone()
+            "marker-end" => ink.markers[2] = value.clone()
+            _ => {}
+        }
+    }
+    let across = ink.diagonal()
+    if p.doc.value(at, "stroke-width") is .Some(text) { ink.line.width = svg_length(text, across, ink.size) ?? ink.line.width }
+    if p.doc.value(at, "stroke-dashoffset") is .Some(text) { ink.line.dash_offset = svg_length(text, across, ink.size) ?? 0.0 }
+    if p.doc.value(at, "stroke-dasharray") is .Some(text) {
+        ink.line.dash = [svg_length(part, across, ink.size) ?? 0.0 for part in text.replace(",", " ").split(" ") if part.trim() != "" && part.trim() != "none"]
+        let sum: f64 = 0.0
+        let is_valid = true
+        for d in ink.line.dash {
+            sum += d
+            is_valid = is_valid && d >= 0.0
+        }
+        if !is_valid || !(sum > 0.0) { ink.line.dash = [] }
+    }
+    ink
+}
+
+/// What percentages of neither width nor height are of.
+fn SvgInk.diagonal(ink: SvgInk) -> f64 { std.f64.sqrt((ink.width * ink.width + ink.height * ink.height) / 2.0) }
+
+fn share_of(text: str) -> f64 { geo.clamp(svg_length(text, 1.0, 1.0) ?? 1.0, 0.0, 1.0) }
+
+/// A length attribute: `whole` is what percentages are of.
+fn SvgPainter.length(p: SvgPainter, at: u32, name: str, whole: f64, ink: SvgInk, missing: f64 = 0.0) -> f64 {
+    svg_length(p.doc.value(at, name) ?? return missing, whole, ink.size) ?? missing
+}
+
+/// The ink an element far from the one being drawn has, from everything around it.
+fn SvgPainter.ink_at(p: SvgPainter, at: u32, near: SvgInk) -> SvgInk {
+    let chain: Vec<u32> = [at]
+    while chain[chain.len() - 1] != 0 { chain.push(p.doc.nodes[chain[chain.len() - 1].to_u64()].parent) }
+    let ink = SvgInk { width: near.width, height: near.height, zoom: near.zoom }
+    while chain.try_pop() is .Some(node) { ink = p.ink_of(node, ink) }
+    ink
+}
+
+fn SvgPainter.draw_children(mut p: SvgPainter, at: u32, ink: SvgInk, mut out: raster.List, mut fonts: typeface.Fonts, depth: u32) needs { std.tasks.Tasks } {
+    for child in p.doc.nodes[at.to_u64()].children.clone() { p.draw(child, ink, mut out, mut fonts, depth) }
+}
+
+fn SvgPainter.draw(mut p: SvgPainter, at: u32, around: SvgInk, mut out: raster.List, mut fonts: typeface.Fonts, depth: u32) needs { std.tasks.Tasks } {
+    let name = p.doc.nodes[at.to_u64()].name.clone()
+    let is_group = is_svg_group(name) || name == "use"
+    let is_shape = is_svg_shape(name)
+    if !is_group && !is_shape && name != "text" && name != "image" { return }
+    if p.left == 0 || depth > 250 || p.doc.value(at, "display") == .Some("none") { return }
+    p.left -= 1
+
+    let ink = p.ink_of(at, around)
+    let transform = svg_transform(p.doc.value(at, "transform") ?? "")
+    ink.zoom *= std.f64.sqrt((transform.a * transform.d - transform.b * transform.c).abs())
+    let opacity = share_of(p.doc.value(at, "opacity") ?? "1")
+    let blend: raster.Blend = if p.doc.value(at, "mix-blend-mode") == .Some("multiply") { .Multiply } else { .SrcOver }
+    let has_layer = opacity < 1.0 || blend is .Multiply
+    if has_layer { out.push_layer(opacity, blend) }
+    out.push_transform(transform)
+
+    let mask = p.reference(at, "mask", "mask")
+    let inner = raster.List.new()
+    let is_clipped = false
+    if p.reference(at, "clip-path", "clipPath") is .Some(clip) {
+        let (path, rule) = p.clip_region(clip, p.box_of(at, ink, 0), ink)
+        inner.push_clip_path(path, rule, true)
+        is_clipped = true
+    }
+    if name == "svg" {
+        let x = p.length(at, "x", around.width, ink)
+        let y = p.length(at, "y", around.height, ink)
+        let w = p.length(at, "width", around.width, ink, around.width)
+        let h = p.length(at, "height", around.height, ink, around.height)
+        p.draw_viewport_within(at, geo.Bounds { x1: x, y1: y, x2: x + w, y2: y + h }, ink, mut inner, mut fonts, depth + 1)
+    } else if name == "use" {
+        p.draw_use(at, ink, mut inner, mut fonts, depth + 1)
+    } else if name == "switch" {
+        for child in p.doc.nodes[at.to_u64()].children.clone() {
+            if p.doc.nodes[child.to_u64()].name != "" && p.doc.nodes[child.to_u64()].name != "foreignObject" {
+                p.draw(child, ink, mut inner, mut fonts, depth + 1)
+                break
+            }
+        }
+    } else if is_group {
+        p.draw_children(at, ink, mut inner, mut fonts, depth + 1)
+    } else if !ink.is_hidden {
+        if name == "text" { p.draw_text(at, ink, mut inner, mut fonts) } else if name == "image" { p.draw_image(at, ink, mut inner) } else {
+            let path = p.shape_path(at, ink)
+            p.paint_shape(path, ink, mut inner, mut fonts, depth + 1)
+        }
+    }
+    if is_clipped { inner.pop() }
+
+    if mask is .Some(mask) { p.draw_masked(inner, mask, p.box_of(at, ink, 0), ink, mut out, mut fonts, depth + 1) } else { out.append(inner, geo.Affine.IDENTITY) }
+    out.pop()
+    if has_layer { out.pop() }
+}
+
+/// The element of the kind asked for behind `url(#id)`.
+fn SvgPainter.reference(p: SvgPainter, at: u32, property: str, kind: str) -> Option<u32> {
+    let text = p.doc.value(at, property) ?? return .None
+    if !text.starts_with("url(") { return .None }
+    let target = p.doc.target(text) ?? return .None
+    if p.doc.nodes[target.to_u64()].name == kind { .Some(target) } else { .None }
+}
+
+priv fn SvgPainter.draw_viewport(mut p: SvgPainter, at: u32, place: geo.Bounds, ink: SvgInk, mut out: raster.List, mut fonts: typeface.Fonts) needs { std.tasks.Tasks } {
+    p.draw_viewport_within(at, place, ink, mut out, mut fonts, 0)
+}
+
+/// Draws what is in an `svg` or `symbol` so that its view box fits `place`.
+fn SvgPainter.draw_viewport_within(
+    mut p: SvgPainter, at: u32, place: geo.Bounds, given: SvgInk, mut out: raster.List, mut fonts: typeface.Fonts, depth: u32
+) needs { std.tasks.Tasks } {
+    if !(place.width() > 0.0 && place.height() > 0.0) { return }
+    let ink = given.clone()
+    let box = svg_numbers(p.doc.value(at, "viewBox") ?? "")
+    let fit = geo.Affine.translation(place.x1, place.y1)
+    ink.width = place.width()
+    ink.height = place.height()
+    if box.len() == 4 {
+        if !(box[2] > 0.0 && box[3] > 0.0) { return }
+        fit = fit_box(geo.Bounds { x1: box[0], y1: box[1], x2: box[0] + box[2], y2: box[1] + box[3] }, place, p.doc.value(at, "preserveAspectRatio") ?? "")
+        ink.width = box[2]
+        ink.height = box[3]
+        ink.zoom *= std.f64.sqrt(fit.a * fit.d)
+    }
+    let is_clipped = p.doc.value(at, "overflow") != .Some("visible") || at == 0
+    if is_clipped { out.push_clip_rect(place) }
+    out.push_transform(fit)
+    p.draw_children(at, ink, mut out, mut fonts, depth)
+    out.pop()
+    if is_clipped { out.pop() }
+}
+
+/// `preserveAspectRatio`
+fn fit_box(box: geo.Bounds, place: geo.Bounds, how: str) -> geo.Affine {
+    let kx = place.width() / box.width()
+    let ky = place.height() / box.height()
+    if how.trim().starts_with("none") { return geo.Affine { a: kx, d: ky, e: place.x1 - box.x1 * kx, f: place.y1 - box.y1 * ky } }
+    let k = if how.contains("slice") { geo.js.max(kx, ky) } else { geo.js.min(kx, ky) }
+    let ax = if how.contains("xMin") { 0.0f64 } else if how.contains("xMax") { 1.0f64 } else { 0.5f64 }
+    let ay = if how.contains("YMin") { 0.0f64 } else if how.contains("YMax") { 1.0f64 } else { 0.5f64 }
+    geo.Affine {
+        a: k, d: k
+        e: place.x1 + (place.width() - box.width() * k) * ax - box.x1 * k
+        f: place.y1 + (place.height() - box.height() * k) * ay - box.y1 * k
+    }
+}
+
+priv fn SvgPainter.draw_use(mut p: SvgPainter, at: u32, given: SvgInk, mut out: raster.List, mut fonts: typeface.Fonts, depth: u32) needs { std.tasks.Tasks } {
+    let target = p.doc.target(p.doc.value(at, "href") ?? return ()) ?? return ()
+    let x = p.length(at, "x", given.width, given)
+    let y = p.length(at, "y", given.height, given)
+    out.push_transform(geo.Affine.translation(x, y))
+    let name = p.doc.nodes[target.to_u64()].name.clone()
+    if name == "symbol" || name == "svg" {
+        let ink = p.ink_of(target, given)
+        let w = p.length(at, "width", given.width, given, p.length(target, "width", given.width, given, given.width))
+        let h = p.length(at, "height", given.height, given, p.length(target, "height", given.height, given, given.height))
+        p.draw_viewport_within(target, geo.Bounds { x2: w, y2: h }, ink, mut out, mut fonts, depth)
+    } else {
+        p.draw(target, given, mut out, mut fonts, depth)
+    }
+    out.pop()
+}
+
+priv fn SvgPainter.draw_image(mut p: SvgPainter, at: u32, ink: SvgInk, mut out: raster.List) {
+    let data = model.parse_data_url(p.doc.value(at, "href") ?? return ()) ?? return ()
+    let read = decode_pixels(data.bytes) catch { _ => return () }
+    let width = read.width.to_f64()
+    let height = read.height.to_f64()
+    let x = p.length(at, "x", ink.width, ink)
+    let y = p.length(at, "y", ink.height, ink)
+    // A missing side follows the other one.
+    let w = p.length(at, "width", ink.width, ink, -1.0)
+    let h = p.length(at, "height", ink.height, ink, -1.0)
+    if w < 0.0 { w = if h < 0.0 { width } else { h * width / height } }
+    if h < 0.0 { h = w * height / width }
+    let place = geo.Bounds { x1: x, y1: y, x2: x + w, y2: y + h }
+    if !(w > 0.0 && h > 0.0) { return }
+    let whole = geo.Bounds { x2: width, y2: height }
+    let fit = fit_box(whole, place, p.doc.value(at, "preserveAspectRatio") ?? "")
+    if p.is_dark { darken(mut read) }
+    let id = p.images.store.insert(move read)
+    p.has_images = true
+    out.push_clip_rect(place)
+    out.push_transform(fit)
+    out.image(id, whole, whole, 1.0, if p.doc.value(at, "image-rendering") == .Some("pixelated") { .Nearest } else { .Linear })
+    out.pop()
+    out.pop()
+}
+
+/// Puts the dark mode filter over a picture.
+priv fn darken(mut pixels: raster.Pixels) {
+    let straight = pixels.to_straight()
+    let at: u64 = 0
+    let last: u32 = 0
+    let shown: u32 = 0
+    let has_last = false
+    while at < straight.len() {
+        let color = straight[at].to_u32() << 16 | straight[at + 1].to_u32() << 8 | straight[at + 2].to_u32()
+        if !has_last || color != last {
+            let c = darkened(raster.Color.rgb(straight[at], straight[at + 1], straight[at + 2]))
+            shown = c.r.to_u32() << 16 | c.g.to_u32() << 8 | c.b.to_u32()
+            last = color
+            has_last = true
+        }
+        straight[at] = (shown >> 16).to_u8()
+        straight[at + 1] = (shown >> 8 & 255).to_u8()
+        straight[at + 2] = (shown & 255).to_u8()
+        at += 4
+    }
+    pixels = raster.Pixels.from_straight(pixels.width, pixels.height, move straight)
+}
+
+// Text
+
+priv struct SvgPiece { text: str, ink: SvgInk, x: Option<f64>, y: Option<f64>, dx: f64, dy: f64 }
+
+priv fn SvgPainter.collect_text(mut p: SvgPainter, at: u32, ink: SvgInk, mut out: Vec<SvgPiece>, mut start: SvgPiece) {
+    if p.doc.value(at, "x") is .Some(x) { start.x = svg_length(first_word(x), ink.width, ink.size) }
+    if p.doc.value(at, "y") is .Some(y) { start.y = svg_length(first_word(y), ink.height, ink.size) }
+    if p.doc.value(at, "dx") is .Some(x) { start.dx += svg_length(first_word(x), ink.width, ink.size) ?? 0.0 }
+    if p.doc.value(at, "dy") is .Some(y) { start.dy += svg_length(first_word(y), ink.height, ink.size) ?? 0.0 }
+    for child in p.doc.nodes[at.to_u64()].children.clone() {
+        if p.left == 0 { return }
+        p.left -= 1
+        let name = p.doc.nodes[child.to_u64()].name.clone()
+        if name == "" {
+            let text = p.doc.nodes[child.to_u64()].text.replace("\r", "").replace("\n", " ").replace("\t", " ")
+            if !ink.keeps_spaces {
+                while text.contains("  ") { text = text.replace("  ", " ") }
+                let is_after_space = out.is_empty() || start.x.is_some() || start.y.is_some() || out[out.len() - 1].text.ends_with(" ")
+                if is_after_space && text.starts_with(" ") { text = text[1..text.len()].clone() }
+            }
+            if text == "" { continue }
+            out.push(SvgPiece { text, ink: ink.clone(), x: start.x, y: start.y, dx: start.dx, dy: start.dy })
+            start.x = .None
+            start.y = .None
+            start.dx = 0.0
+            start.dy = 0.0
+        } else if (name == "tspan" || name == "a" || name == "textPath") && p.doc.value(child, "display") != .Some("none") {
+            p.collect_text(child, p.ink_of(child, ink), mut out, mut start)
+        }
+    }
+}
+
+priv fn first_word(list: str) -> str { list.replace(",", " ").trim().split(" ")[0].clone() }
+
+priv fn SvgPainter.draw_text(mut p: SvgPainter, at: u32, ink: SvgInk, mut out: raster.List, mut fonts: typeface.Fonts) needs { std.tasks.Tasks } {
+    let pieces: Vec<SvgPiece> = []
+    let start = SvgPiece { text: "", ink: ink.clone(), x: .Some(0.0), y: .Some(0.0), dx: 0.0, dy: 0.0 }
+    p.collect_text(at, ink, mut pieces, mut start)
+    if !pieces.is_empty() && !ink.keeps_spaces { pieces[pieces.len() - 1].text = std.text.trim_end(pieces[pieces.len() - 1].text) }
+    let pen = geo.pt(0.0, 0.0)
+    let from: u64 = 0
+    while from < pieces.len() {
+        // Pieces up to the next place given are anchored together.
+        let to = from + 1
+        while to < pieces.len() && pieces[to].x.is_none() { to += 1 }
+        let lines: Vec<typeface.LineLayout> = []
+        let width: f64 = 0.0
+        for i in from..to {
+            let font = fonts.font(.BuiltIn(svg_font_family(pieces[i].ink.family)), pieces[i].ink.size)
+            let line = typeface.layout_line(mut fonts, pieces[i].text, font, typeface.is_rtl(pieces[i].text))
+            width += line.width + (if i > from { pieces[i].dx } else { 0.0 })
+            for run in line.runs { p.has_images = p.has_images || run.is_color }
+            lines.push(move line)
+        }
+        pen.x = pieces[from].x ?? pen.x
+        pen.x -= match pieces[from].ink.anchor { "middle" => width / 2.0, "end" => width, _ => 0.0 }
+        for i in from..to {
+            let piece = pieces[i]
+            pen.y = (piece.y ?? pen.y) + piece.dy
+            pen.x += piece.dx
+            if !piece.ink.is_hidden && piece.ink.fill != "none" {
+                let paint = if piece.ink.fill.starts_with("url(") { piece.ink.color.clone() } else { piece.ink.fill.clone() }
+                let color = p.color(paint, piece.ink, piece.ink.fill_opacity)
+                out.push_transform(geo.Affine.translation(pen.x, pen.y))
+                push_runs(mut out, mut fonts, mut p.images, lines[i - from], piece.ink.size, color)
+                out.pop()
+            }
+            pen.x += lines[i - from].width
+        }
+        from = to
+    }
+}
+
+/// The bundled family closest to a CSS list of families.
+priv fn svg_font_family(list: str) -> u32 {
+    for part in list.split(",") {
+        let name = std.text.lower(part.replace("\"", "").replace("'", "").trim())
+        if name == "excalifont" || name == "cursive" { return 5 }
+        if name == "virgil" { return 1 }
+        if name.contains("mono") || name.contains("consolas") || name.contains("courier") || name == "menlo" || name == "cascadia" { return 3 }
+        if name == "nunito" { return 6 }
+        if name.starts_with("lilita") { return 7 }
+        if name.starts_with("comic") { return 8 }
+        if name != "" { return model.FONT_HELVETICA }
+    }
+    model.FONT_HELVETICA
+}

@@ -1,0 +1,537 @@
+/// Draws ER diagrams. Port of Pele's `diagrams/er/graph.ts`, `markers.ts` and `render.ts`.
+namespace mermaid
+
+struct ErNode {
+    id: str
+    label: str
+    alias: str = ""
+    attributes: Vec<ErAttribute> = []
+    is_group: bool = false
+    parent: str = ""
+    styles: Vec<str>
+    css: str
+    dir: str = ""
+}
+
+struct ErEdge { id: str, start: str, end: str, label: str, start_marker: ErCardinality, end_marker: ErCardinality, dashed: bool }
+
+struct ErGraph { nodes: Vec<ErNode> = [], edges: Vec<ErEdge> = [] }
+
+const ER_MARKER: f64 = 18.0
+const ER_LOOP: f64 = 28.0
+const ER_MIN_WIDTH: f64 = 96.0
+const CELL_PAD: f64 = 12.0
+const CELL_GAP: f64 = 16.0
+const ROW_PAD: f64 = 9.0
+
+/// The declarations of classes, trimmed, each class's own colors once more after the rest.
+fn ErDb.compiled(db: ErDb, names: [str], own: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in names {
+        for def in db.classes {
+            if def.id != name { continue }
+            for s in def.styles { out.push(trim(s)) }
+            for s in def.styles { if s.contains("color") && !s.contains("fill") { out.push(trim(s)) } }
+        }
+    }
+    for s in own { out.push(s.clone()) }
+    out
+}
+
+/// Subgraphs as groups, entities as nodes with their class styles, and relationships as edges with a marker at each end.
+priv fn build_er_graph(db: ErDb) -> ErGraph {
+    let g = ErGraph {}
+    let parents: Map<str, str> = Map.new()
+    let subgraphs: Set<str> = Set.new()
+    for k in 0..db.subgraphs.len() {
+        let sub = db.subgraphs[db.subgraphs.len() - 1 - k]
+        subgraphs.insert(sub.id.clone())
+        for id in sub.nodes { parents.insert(id.clone(), sub.id.clone()) }
+    }
+    for k in 0..db.subgraphs.len() {
+        let sub = db.subgraphs[db.subgraphs.len() - 1 - k]
+        g.nodes.push(ErNode {
+            id: sub.id.clone(), label: sub.title.clone(), is_group: true, parent: parents.lookup(sub.id) ?? "", styles: db.compiled(sub.classes, sub.styles)
+            css: join(sub.classes, " "), dir: sub.dir.clone()
+        })
+    }
+    // A name that is also a subgraph's id stands for the subgraph, and relationships written before the subgraph follow it.
+    let moved: Map<str, str> = Map.new()
+    for e in db.entities {
+        if subgraphs.contains(e.label) {
+            moved.insert(e.id.clone(), e.label.clone())
+            continue
+        }
+        g.nodes.push(ErNode {
+            id: e.id.clone(), label: e.label.clone(), alias: e.alias.clone(), attributes: e.attributes.clone(), parent: parents.lookup(e.label) ?? ""
+            styles: db.compiled(split(e.css, " "), e.styles), css: e.css.clone()
+        })
+    }
+    for i in 0..db.relationships.len() {
+        let r = db.relationships[i]
+        g.edges.push(ErEdge {
+            id: "id_${r.a}_${r.b}_$i", start: moved.lookup(r.a) ?? r.a.clone(), end: moved.lookup(r.b) ?? r.b.clone(), label: r.role.clone()
+            start_marker: r.card_b, end_marker: r.card_a, dashed: !r.identifying
+        })
+    }
+    g
+}
+
+priv fn ErTip.of(x: f64, y: f64, dx: f64, dy: f64) -> ErTip { ErTip { x, y, dx, dy } }
+
+/// A point `back` along the line from (x, y), and `side` across it.
+priv fn marker_point(x: f64, y: f64, dx: f64, dy: f64, back: f64, side: f64) -> str { "${num(x - dx * back - dy * side)},${num(y - dy * back + dx * side)}" }
+
+/// The end of a line that meets a box at (x, y) while travelling along the unit vector (dx, dy).
+@derive(Copy)
+struct ErTip { x: f64, y: f64, dx: f64, dy: f64 }
+
+/// A point `back` along the line, and `side` across it.
+fn ErTip.at(t: ErTip, back: f64, side: f64) -> str { "${num(t.x - t.dx * back - t.dy * side)},${num(t.y - t.dy * back + t.dx * side)}" }
+
+fn ErTip.bar(t: ErTip, back: f64) -> str { "M${t.at(back, -5.0)}L${t.at(back, 5.0)}" }
+
+fn ErTip.ring(t: ErTip, back: f64) -> str { "<circle class=\"pele-marker\" cx=\"${num(t.x - t.dx * back)}\" cy=\"${num(t.y - t.dy * back)}\" r=\"3.5\" fill=\"var(--_bg)\"/>" }
+
+/// A crow's foot marker over the end of a line.
+fn ErTip.marker(t: ErTip, card: ErCardinality) -> str {
+    let foot = "M${t.at(0.0, -6.0)}L${t.at(10.0, 0.0)}L${t.at(0.0, 6.0)}"
+    match card {
+        .OnlyOne => "<path class=\"pele-marker\" d=\"${t.bar(6.0)}${t.bar(10.0)}\"/>"
+        .ZeroOrOne => "<path class=\"pele-marker\" d=\"${t.bar(6.0)}\"/>${t.ring(13.5)}"
+        .OneOrMore => "<path class=\"pele-marker\" d=\"$foot${t.bar(13.5)}\"/>"
+        .ZeroOrMore => "<path class=\"pele-marker\" d=\"$foot\"/>${t.ring(14.0)}"
+        .MdParent => "<path class=\"pele-marker\" d=\"M${t.at(0.0, 0.0)}L${t.at(6.0, 4.0)}L${t.at(12.0, 0.0)}L${t.at(6.0, -4.0)}Z\" fill=\"var(--_bg)\"/>"
+    }
+}
+
+/// A row of a table: type, name, keys and comment.
+struct ErRow { cells: Vec<Label>, h: f64 }
+
+struct ErCard {
+    style: ResolvedStyle
+    label: Label
+    w: f64 = 0.0
+    h: f64 = 0.0
+    head_h: f64 = 0.0
+    rows: Vec<ErRow> = []
+    /// Left edge of each column, measured from the left edge of the box.
+    cols: Vec<f64> = []
+    row_size: f64
+    key_size: f64
+    /// Whether relationships to itself loop out of the bottom side rather than the right.
+    below: bool = false
+}
+
+/// A relationship from an entity to itself, with the stretch of the side it loops out of.
+struct ErLoop { node: u64, edge: u64, band: f64 = 0.0, at: f64 = 0.0 }
+
+/// Writes a measured label starting at x, with the baseline of its first line at y.
+priv fn text_left(label: Label, x: f64, y: f64, attrs: str) -> str {
+    if label.lines.is_empty() { return "" }
+    if label.lines.len() == 1 && label.lines[0].len() == 1 && label.lines[0][0].style == 0 {
+        return "<text$attrs x=\"${num(x)}\" y=\"${num(y)}\">${esc(label.lines[0][0].text)}</text>"
+    }
+    let shared = shared_style(label)
+    let shift = label.size * 0.35
+    let top = y - shift - label.line_height / 2.0
+    let out = "<text${text_style(attrs, shared)} xml:space=\"preserve\">"
+    for i in 0..label.lines.len() {
+        let placed = false
+        for span in label.lines[i] {
+            if span.text.is_empty() { continue }
+            let pos = if placed { "" } else { " x=\"${num(x)}\" y=\"${num(top + label.line_middle(i) + shift)}\"" }
+            out.push("<tspan$pos${span_style(span.style & (255 - shared))}>${esc(span.text)}</tspan>")
+            placed = true
+        }
+    }
+    out.push("</text>")
+    out
+}
+
+/// Mermaid reads `~` pairs as angle brackets. They are written as entities so that `<int>` is not taken for a tag.
+priv fn cell_text(raw: str) -> str {
+    let out = parse_generic_types(raw)
+    if out == raw { out } else { out.replace("<", "&lt;").replace(">", "&gt;") }
+}
+
+/// Sizes an entity's box and lays out its table.
+priv fn size_entity(mut card: ErCard, node: ErNode, face: Face, base: u8, name_size: f64, least: f64, bands: f64) needs { Widths } {
+    let name_h = geo.js.max(card.label.height, geo.js.round(name_size * 1.5))
+    if node.attributes.is_empty() {
+        card.w = geo.js.max(card.label.width + 36.0, least)
+        card.h = geo.js.max(name_h + 24.0, if card.below { 0.0 } else { bands + 8.0 })
+        return
+    }
+    let widths: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for a in node.attributes {
+        let cells: Vec<Label> = [
+            layout_label(cell_text(a.type_name), true, face, card.row_size, 1e6, base), layout_label(cell_text(a.name), true, face, card.row_size, 1e6, base)
+            layout_label(join(a.keys, ", "), false, face, card.key_size, 1e6, base), layout_label(cell_text(a.comment), true, face, card.row_size, 260.0, base)
+        ]
+        let h = geo.js.round(card.row_size * 1.5)
+        for k in 0..4 {
+            widths[k] = geo.js.max(widths[k], cells[k].width)
+            h = geo.js.max(h, cells[k].height)
+        }
+        card.h += h + ROW_PAD
+        card.rows.push(ErRow { cells, h: h + ROW_PAD })
+    }
+    let columns: f64 = 0.0
+    let inner: f64 = 0.0
+    for w in widths {
+        if w == 0.0 { continue }
+        inner += w + (if columns > 0.0 { CELL_GAP } else { 0.0 })
+        columns += 1.0
+    }
+    card.w = geo.js.max(geo.js.max(inner + 2.0 * CELL_PAD, card.label.width + 36.0), least)
+    // A box wider than its table shares the spare width between the columns.
+    let spare = if columns > 0.0 { (card.w - inner - 2.0 * CELL_PAD) / columns } else { 0.0 }
+    let x = CELL_PAD
+    for w in widths {
+        card.cols.push(x)
+        if w > 0.0 { x += w + spare + CELL_GAP }
+    }
+    card.head_h = name_h + 18.0
+    card.h += card.head_h
+}
+
+/// Drops the points in the middle of straight runs.
+priv fn straighten_route(route: [f64]) -> Vec<f64> {
+    let out = std.slice.to_vec(route[..3])
+    let n = route.len() / 3
+    for i in 1..n {
+        let k = 3 * i
+        let prev = out.len() - 3
+        if i + 1 < n {
+            let flat = false
+            for axis in 0..2 { if (out[prev + axis] - route[k + axis]).abs() < 0.01 && (route[k + axis] - route[k + 3 + axis]).abs() < 0.01 { flat = true } }
+            if flat { continue }
+        }
+        for x in route[k..k + 3] { out.push(x) }
+    }
+    out
+}
+
+@derive(Copy)
+struct ErEnd { edge: u64, at: u64, toward: f64 }
+
+/// The layout brings every edge that ends on one side of a box to the middle of that side, where their markers would cover each other. This
+/// spaces them along the side, at most `most` apart, in the order they fan out. `sizes` are the boxes as drawn.
+priv fn spread_ends(mut edges: Vec<CEdge>, nodes: [CNode], sizes: [(f64, f64)], most: f64) {
+    let sides: Vec<(u64, Vec<ErEnd>)> = []
+    for i in 0..edges.len() {
+        let e = edges[i].clone()
+        if e.src == e.dst || e.route.len() < 6 { continue }
+        let last = e.route.len() - 3
+        for first in [true, false] {
+            let node = if first { e.src } else { e.dst }
+            let at = if first { 0 } else { last }
+            let next = if first { 3 } else { last - 3 }
+            let side = end_side(e.route, at, nodes[node])
+            if side < 0 { continue }
+            let key = node * 4 + side.to_u64()
+            let end = ErEnd { edge: i, at, toward: e.route[next + (key & 1)] }
+            let found = NONE
+            for k in 0..sides.len() { if sides[k].0 == key { found = k } }
+            if found == NONE { sides.push((key, [end])) } else { sides[found].1.push(end) }
+        }
+    }
+    for k in 0..sides.len() {
+        let list = sides[k].1.clone()
+        if list.len() < 2 { continue }
+        let node = sides[k].0 / 4
+        let vertical = sides[k].0 & 1
+        let c = nodes[node]
+        let (w, h) = sizes[node]
+        let gaps = (list.len() - 1).to_f64()
+        let step = geo.js.max(geo.js.min(most, ((if vertical == 1 { h } else { w }) - 28.0) / gaps), 0.0)
+        list.sort_by { a, b => compare(a.toward, b.toward) }
+        for i in 0..list.len() { edges[list[i].edge].route[list[i].at + vertical] = (if vertical == 1 { c.y } else { c.x }) + (i.to_f64() - gaps / 2.0) * step }
+    }
+}
+
+/// An entity with loops is laid out larger than it is drawn; this moves a route end from the side of that larger box onto the entity's own.
+priv fn inset_entity(mut route: Vec<f64>, at: u64, card: ErCard, c: CNode) {
+    if c.is_group { return }
+    let dx = route[at] - c.x
+    let dy = route[at + 1] - c.y
+    if c.w != card.w && (dx.abs() - c.w / 2.0).abs() < 0.5 { route[at] -= geo.js.sign(dx) * (c.w - card.w) / 2.0 }
+    if c.h != card.h && (dy.abs() - c.h / 2.0).abs() < 0.5 { route[at + 1] -= geo.js.sign(dy) * (c.h - card.h) / 2.0 }
+}
+
+/// The table of an entity's attributes under its name, in its box.
+priv fn table_svg(card: ErCard, name: str, shape: str) -> str {
+    let x0 = -card.w / 2.0
+    let y0 = -card.h / 2.0
+    let text = card.style.text
+    let color = ink_fill(card.style)
+    let muted = if color.is_empty() { " fill=\"var(--_m)\"" } else { color.clone() }
+    let row_line = geo.js.round(card.row_size * 1.5)
+    let stripes = ""
+    let cells = ""
+    let y = y0 + card.head_h
+    for r in 0..card.rows.len() {
+        let row = card.rows[r]
+        if r % 2 == 0 {
+            let span = "x=\"${num(x0)}\" width=\"${num(card.w)}\""
+            if r == card.rows.len() - 1 {
+                // The last row follows the box's rounded bottom corners: a rounded rect, squared off on top.
+                stripes.push("<rect $span y=\"${num(y)}\" height=\"${num(row.h)}\"$ROUNDED/><rect $span y=\"${num(y)}\" height=\"${num(row.h / 2.0)}\"/>")
+            } else {
+                stripes.push("<rect $span y=\"${num(y)}\" height=\"${num(row.h)}\"/>")
+            }
+        }
+        let baseline = y + ROW_PAD / 2.0 + row_line / 2.0 + card.row_size * 0.35
+        cells.push(text_left(row.cells[0], x0 + card.cols[0], baseline, " class=\"pele-er-type\"$muted$text"))
+        cells.push(text_left(row.cells[1], x0 + card.cols[1], baseline, " class=\"pele-er-name\"$color$text"))
+        cells.push(text_left(row.cells[2], x0 + card.cols[2], baseline, " class=\"pele-er-keys\" font-size=\"${number_text(card.key_size)}\"$muted$text"))
+        cells.push(text_left(row.cells[3], x0 + card.cols[3], baseline, " class=\"pele-er-comment\"$muted$text"))
+        y += row.h
+    }
+    let line = if card.style.stroke.is_empty() { "var(--_b)" } else { esc(card.style.stroke) }
+    // Rows are shaded light on light fills and dark on dark fills, to preserve the contrast of the text. Over a fill the diagram chose the
+    // shading is a tint of that fill; the opacity is on the group because the two parts of the last row overlap.
+    let tone = ink(card.style.shape)
+    let shade = if tone == ON_LIGHT { ON_DARK } else if tone == ON_DARK { ON_LIGHT } else { "var(--_bg)" }
+    let tint = if card.style.shape.contains("fill:") { " opacity=\"0.6\"" } else { "" }
+    let head = "<rect $shape${rounded("$SHAPE_ATTRS${card.style.shape}")}/><g class=\"pele-er-stripes\" fill=\"$shade\"$tint>$stripes</g>"
+    let divider = "<path class=\"pele-er-divider\" d=\"M${num(x0)},${num(y0 + card.head_h)}H${num(x0 + card.w)}\" stroke=\"$line\"/>"
+    "$head$divider<rect $shape fill=\"none\" stroke=\"var(--_b)\"${rounded(card.style.line)}/>$name<g class=\"pele-er-attributes\" font-size=\"${number_text(card.row_size)}\">$cells</g>"
+}
+
+priv fn entity_svg(card: ErCard, node: ErNode, c: CNode, classes: str) -> str {
+    let shape = "x=\"${num(-card.w / 2.0)}\" y=\"${num(-card.h / 2.0)}\" width=\"${num(card.w)}\" height=\"${num(card.h)}\""
+    let name = label_svg(card.label, 0.0, if card.rows.is_empty() { 0.0 } else { -card.h / 2.0 + card.head_h / 2.0 }, " class=\"pele-label\"${ink_fill(card.style)}${card.style.text}")
+    if "$classes ".contains(" internal-link ") && !name.is_empty() {
+        // The name ends up in an href, so it gets the same check as a URL.
+        let display = decode_entities(if node.alias.is_empty() { node.label } else { node.alias })
+        let target = esc(display)
+        name = "<a class=\"internal-link\"${if internal_link(display) { " href=\"$target\" rel=\"noopener\"" } else { "" }} data-href=\"$target\">$name</a>"
+    }
+    let body = if card.rows.is_empty() { "<rect $shape${rounded("$SHAPE_ATTRS${card.style.shape}")}/>$name" } else { table_svg(card, name, shape) }
+    "<g class=\"pele-node pele-entity$classes\" data-id=\"${esc_text(node.label)}\" transform=\"translate(${num(c.x)},${num(c.y)})\">$body</g>"
+}
+
+/// The line of a relationship and the markers at its ends.
+struct ErLine { d: str, start: str, end: str }
+
+/// The line of an entity's relationship to itself. Also places its label beyond the loop.
+priv fn er_loop_line(own: ErLoop, e: ErEdge, card: ErCard, c: CNode, label: Label, mut ce: CEdge) -> ErLine {
+    let spread = geo.js.max(geo.js.min(own.band / 2.0 - 6.0, 13.0), 1.0)
+    let far = ER_MARKER + ER_LOOP * 0.75 + 6.0
+    if card.below {
+        let x = c.x + own.at
+        let y = c.y + card.h / 2.0
+        let turn = num(y + ER_MARKER)
+        let out = num(y + ER_MARKER + ER_LOOP)
+        ce.label_x = x
+        ce.label_y = y + far + label.height / 2.0
+        return ErLine {
+            d: "M${num(x - spread)},${num(y)}V${turn}C${num(x - spread)},$out ${num(x + spread)},$out ${num(x + spread)},${turn}V${num(y)}"
+            start: ErTip.of(x - spread, y, 0.0, -1.0).marker(e.start_marker), end: ErTip.of(x + spread, y, 0.0, -1.0).marker(e.end_marker)
+        }
+    }
+    let x = c.x + card.w / 2.0
+    let y = c.y + own.at
+    let turn = num(x + ER_MARKER)
+    let out = num(x + ER_MARKER + ER_LOOP)
+    ce.label_x = x + far + label.width / 2.0
+    ce.label_y = y
+    ErLine {
+        d: "M${num(x)},${num(y - spread)}H${turn}C$out,${num(y - spread)} $out,${num(y + spread)} $turn,${num(y + spread)}H${num(x)}"
+        start: ErTip.of(x, y - spread, -1.0, 0.0).marker(e.start_marker), end: ErTip.of(x, y + spread, -1.0, 0.0).marker(e.end_marker)
+    }
+}
+
+/// The line of a relationship between two entities. A curve stops short of each box so that the marker sits on a straight run of line.
+priv fn er_edge_line(e: ErEdge, route: [f64]) -> ErLine {
+    let n = route.len()
+    let dx = (route[n - 3] - route[0]).abs()
+    let dy = (route[n - 2] - route[1]).abs()
+    let direct = n == 6 && (dx < 0.01 || dy < 0.01 || geo.js.hypot(dx, dy) <= 3.0 * ER_MARKER)
+    let stub = if direct { 0.0 } else { ER_MARKER }
+    let path = route_path(route, "", stub, stub, own_reach(stub), own_reach(stub))
+    ErLine {
+        d: if stub > 0.0 { "M${num(path.sx)},${num(path.sy)}L${path.d[1..]}L${num(path.ex)},${num(path.ey)}" } else { path.d.clone() }
+        start: ErTip.of(path.sx, path.sy, path.sdx, path.sdy).marker(e.start_marker), end: ErTip.of(path.ex, path.ey, path.edx, path.edy).marker(e.end_marker)
+    }
+}
+
+fn render_er(db: ErDb, config: Conf, look: Look) -> Drawing needs { Widths } {
+    let conf = config.get("er")
+    let graph = build_er_graph(db)
+    let size = look.size
+    let small = geo.js.round(size * 0.875)
+    let face = look.face
+    let index: Map<str, u64> = Map.new()
+    for i in 0..graph.nodes.len() { index.insert(graph.nodes[i].id.clone(), i) }
+
+    let edges: Vec<CEdge> = []
+    let labels: Vec<Label> = []
+    let drawn: Vec<ErEdge> = []
+    // Loops, those of one node together, in the order the nodes first have one.
+    let loops: Vec<ErLoop> = []
+    for e in graph.edges {
+        let src = index.lookup(e.start) ?? NONE
+        let dst = index.lookup(e.end) ?? NONE
+        if src == NONE || dst == NONE { continue }
+        let label = layout_label(e.label, true, face, small, 200.0)
+        if src == dst { loops.push(ErLoop { node: src, edge: edges.len() }) }
+        edges.push(CEdge { src, dst, label_w: if label.width > 0.0 { label.width + 12.0 } else { 0.0 }, label_h: if label.height > 0.0 { label.height + 4.0 } else { 0.0 } })
+        labels.push(label)
+        drawn.push(e.clone())
+    }
+
+    let cards: Vec<ErCard> = []
+    let nodes: Vec<CNode> = []
+    for i in 0..graph.nodes.len() {
+        let node = graph.nodes[i].clone()
+        nodes.push(CNode {
+            w: 0.0, h: 0.0, is_group: node.is_group, seq: i.to_f64(), dir: if node.dir.is_empty() { .None } else { .Some(direction(node.dir)) }
+            parent: if node.parent.is_empty() { NONE } else { index.lookup(node.parent) ?? NONE }
+        })
+    }
+    let root = direction(db.direction)
+    for i in 0..graph.nodes.len() {
+        let node = graph.nodes[i].clone()
+        let style = resolve_style(node.styles)
+        let base = (if style.bold { STYLE_BOLD } else { 0 }) | (if style.italic { STYLE_ITALIC } else { 0 })
+        let name_size = style.font_size ?? size
+        let label = if node.is_group {
+            layout_label(node.label, true, face, name_size, 4000.0, base)
+        } else {
+            layout_label(if node.alias.is_empty() { node.label } else { node.alias }, true, face, name_size, 240.0, base)
+        }
+        let card = ErCard { row_size: style.font_size ?? small, key_size: style.font_size ?? geo.js.round(size * 0.75), style, label }
+        // Loops leave by a side the layout keeps free of other edges: the right when ranks run down, the bottom when they run across.
+        let own: Vec<u64> = []
+        for k in 0..loops.len() { if loops[k].node == i { own.push(k) } }
+        card.below = !own.is_empty() && !node.is_group && flows_sideways(nodes, i, root)
+        let reach = 0.0
+        let bands = 0.0
+        for k in own {
+            let text = labels[loops[k].edge]
+            loops[k].band = geo.js.max(38.0, if card.below { text.width + 12.0 } else { text.height + 6.0 })
+            bands += loops[k].band
+            reach = geo.js.max(reach, if card.below { text.height } else { text.width })
+        }
+        if node.is_group {
+            nodes[i].pad_x = GROUP_PAD
+            nodes[i].pad_top = if card.label.height > 0.0 { card.label.height + 16.0 } else { GROUP_PAD }
+            nodes[i].pad_bottom = GROUP_PAD
+            nodes[i].min_w = geo.js.max(card.label.width + 2.0 * GROUP_PAD - 12.0, ER_MIN_WIDTH)
+        } else {
+            size_entity(mut card, node, face, base, name_size, geo.js.max(ER_MIN_WIDTH, if card.below { bands + 8.0 } else { 0.0 }), bands)
+            // The layout keeps a node centered in its box, so room for loops is added on both sides.
+            let room = if own.is_empty() { 0.0 } else { 2.0 * (ER_MARKER + ER_LOOP * 0.75 + 10.0 + reach) }
+            nodes[i].w = card.w + (if card.below { 0.0 } else { room })
+            nodes[i].h = card.h + (if card.below { room } else { 0.0 })
+        }
+        cards.push(card)
+    }
+
+    let layout = compound_layout(mut nodes, mut edges, root, LayeredOptions {
+        node_sep: number_option(conf, "nodeSpacing", 48.0), edge_sep: 20.0, rank_sep: number_option(conf, "rankSpacing", 64.0), port_sep: 24.0
+    })
+    let sizes: Vec<(f64, f64)> = []
+    for i in 0..nodes.len() { sizes.push(if nodes[i].is_group { (nodes[i].w, nodes[i].h) } else { (cards[i].w, cards[i].h) }) }
+    spread_ends(mut edges, nodes, sizes, 18.0)
+    // A subgraph gets its size from the layout, so its loops hang outside it and may widen the diagram.
+    let layout_width = layout.width
+    for own in loops {
+        let c = nodes[own.node]
+        if c.is_group { layout_width = geo.js.max(layout_width, c.x + c.w / 2.0 + ER_MARKER + ER_LOOP * 0.75 + 10.0 + labels[own.edge].width) }
+    }
+    let title = title_label(db.title, face, size, 4000.0)
+    let title_height = if title.height > 0.0 { title.height + 12.0 } else { 0.0 }
+    let inner = geo.js.max(layout_width, title.width)
+    shift_layout(mut nodes, mut edges, PAD + (inner - layout_width) / 2.0, PAD + title_height)
+    let width = std.f64.ceil(inner + 2.0 * PAD)
+    let height = std.f64.ceil(layout.height + title_height + 2.0 * PAD)
+
+    let crossings = Crossings { at: Map.new() }
+    for e in edges { crossings.mark(e.route) }
+    let clusters = ""
+    let fills: Vec<Fill> = []
+    let nodes_out = ""
+    for i in 0..cards.len() {
+        let c = nodes[i]
+        let node = graph.nodes[i]
+        let classes = class_names(rx("^default\\s?").replace_all(node.css, ""))
+        if !c.is_group {
+            nodes_out.push(entity_svg(cards[i], node, c, classes))
+            continue
+        }
+        cards[i].w = c.w
+        cards[i].h = c.h
+        let card = cards[i]
+        let x = c.x - c.w / 2.0
+        let y = c.y - c.h / 2.0
+        if paints(card.style.shape) { fills.push(Fill { box: (x, y, x + c.w, y + c.h), shape: card.style.shape.clone() }) }
+        let faint = if sets_fill(card.style.shape) { "" } else { " fill-opacity=\"0.5\"" }
+        let name = label_svg(card.label, cluster_title_x(c, card.label.width, crossings, GROUP_PAD), y + 8.0 + card.label.height / 2.0, " class=\"pele-cluster-label\"${ink_fill(card.style, "var(--_m)")}${card.style.text}")
+        clusters.push("<g class=\"pele-cluster$classes\" data-id=\"${esc_text(node.id)}\"><rect x=\"${num(x)}\" y=\"${num(y)}\" width=\"${num(c.w)}\" height=\"${num(c.h)}\" fill=\"var(--_a)\"$faint stroke=\"var(--_b)\"${rounded(card.style.shape)}/>$name</g>")
+    }
+
+    // Loops share the side they leave by, squeezed together if it is too short for them.
+    for i in 0..cards.len() {
+        let total = 0.0
+        for own in loops { if own.node == i { total += own.band } }
+        if total == 0.0 { continue }
+        let scale = geo.js.min(1.0, geo.js.max((if cards[i].below { cards[i].w } else { cards[i].h }) - 8.0, 0.0) / total)
+        let at = -total * scale / 2.0
+        for k in 0..loops.len() {
+            if loops[k].node != i { continue }
+            loops[k].band *= scale
+            loops[k].at = at + loops[k].band / 2.0
+            at += loops[k].band
+        }
+    }
+
+    let edges_out = ""
+    let casings = ""
+    let labels_out = ""
+    for i in 0..edges.len() {
+        let src = edges[i].src
+        let dst = edges[i].dst
+        let e = drawn[i]
+        let line = ErLine { d: "", start: "", end: "" }
+        if src == dst {
+            for own in loops { if own.edge == i { line = er_loop_line(own, e, cards[src], nodes[src], labels[i], mut edges[i]) } }
+        } else {
+            if edges[i].route.len() < 6 { continue }
+            let route = straighten_route(edges[i].route)
+            inset_entity(mut route, 0, cards[src], nodes[src])
+            inset_entity(mut route, route.len() - 3, cards[dst], nodes[dst])
+            line = er_edge_line(e, route)
+        }
+        let over: Option<str> = .None
+        match fill_under(line.d, [], fills) {
+            .Nothing => {}
+            .Border => over = .Some("")
+            .Fill(k) => {
+                let ink = edge_ink(fills[k])
+                if !ink.is_empty() {
+                    line.start = hollow_on(line.start, fills[k])
+                    line.end = hollow_on(line.end, fills[k])
+                }
+                over = .Some(ink)
+            }
+        }
+        if over == .Some("") { casings.push(casing(line.d, "${line.start}${line.end}")) }
+        let ink = over ?? ""
+        let stroke = if ink.is_empty() { "" } else { " stroke=\"$ink\"" }
+        let kind = if e.dashed { "non-identifying" } else { "identifying" }
+        edges_out.push("<g class=\"pele-edge pele-er-$kind\" data-id=\"${esc_text(e.id)}\"$stroke><path d=\"${line.d}\"${if e.dashed { " stroke-dasharray=\"4 3\"" } else { "" }}/>${line.start}${line.end}</g>")
+        if labels[i].width > 0.0 { labels_out.push(edge_label_svg(e.id, labels[i], edges[i].label_x, edges[i].label_y, "")) }
+    }
+
+    let content = label_svg(title, width / 2.0, PAD + title.height / 2.0, " class=\"pele-title\" font-weight=\"var(--_tw)\"")
+    if !clusters.is_empty() { content.push("<g class=\"pele-clusters\">$clusters</g>") }
+    content.push(casings_svg(casings))
+    if !edges_out.is_empty() { content.push("<g class=\"pele-edges\" fill=\"none\" stroke=\"var(--_l)\" stroke-linecap=\"round\">$edges_out</g>") }
+    if !labels_out.is_empty() { content.push("<g class=\"pele-edge-labels\" font-size=\"${number_text(small)}\">$labels_out</g>") }
+    content.push("<g class=\"pele-nodes\">$nodes_out</g>")
+    svg_document("er", width, height, look, db.acc, content)
+}

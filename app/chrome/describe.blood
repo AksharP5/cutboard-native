@@ -1,0 +1,137 @@
+/// The whole interface, top down. Port of `components/LayerUI.tsx` and `MobileMenu.tsx`.
+namespace chrome
+
+const CLEAR: raster.Color = raster.Color { r: 0, g: 0, b: 0, a: 0 }
+
+fn describe_all(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    p.regions = Regions.of(RegionInput {
+        screen: ui.screen()
+        metrics: ui.metrics
+        device: p.device
+        sidebar: p.docked
+        has_toolbar: p.shows_toolbar(e)
+        has_pen_button: e.state.pen_detected
+        has_minimap: p.shows_minimap(mut e)
+    })
+    describe_element_popups(mut p, mut e, mut ui)
+    if p.device.is_phone() { describe_phone(mut p, mut e, mut ui) } else { describe_desktop(mut p, mut e, mut ui) }
+    let docked = describe_sidebar(mut p, mut e, mut ui)
+    // The regions move aside for it at once.
+    if docked != p.docked { ui.invalidate() }
+    p.docked = docked
+    describe_link_popup(mut p, mut e, mut ui)
+    describe_element_link(mut p, mut e, mut ui)
+    describe_context_menu(mut p, mut e, mut ui)
+    describe_cursor_hint(mut p, mut ui)
+    describe_loading(p, e, mut ui)
+    describe_file_drop(p, e, mut ui)
+    describe_toast(mut p, mut e, mut ui)
+    describe_dialogs(mut p, mut e, mut ui)
+    describe_palette(mut p, mut e, mut ui)
+    describe_help(mut p, mut e, mut ui)
+    p.follow_eye_dropper(e)
+    describe_eye_dropper(mut p, mut e, mut ui)
+}
+
+priv fn describe_desktop(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let r = p.regions
+    let is_zen = e.state.zen_mode_enabled
+    describe_welcome(mut p, mut e, mut ui)
+    ui.stack(widget.Box { key: "corner", pin: .Some(widget.Pin { l: r.area.x1, t: r.area.y1 }) }) { ui => main_menu(mut p, mut e, mut ui) }
+    p.regions.covered = geo.Bounds { x1: 0.0, y1: 0.0, x2: 0.0, y2: 0.0 }
+    if p.shows_toolbar(e) {
+        describe_toolbar(mut p, mut e, mut ui)
+        if !is_zen { describe_hint(mut p, mut e, mut ui) }
+        p.regions.covered.y1 = r.toolbar.y2
+    }
+    if e.shows_style_panel() {
+        if p.zen_fade(mut ui, is_zen) is .Some(look) {
+            if p.device.is_compact() { describe_styles_column(mut p, mut e, mut ui, look) } else { describe_styles_panel(mut p, mut e, mut ui, look) }
+        }
+    }
+    if p.shows_toolbar(e) {
+        if p.zen_fade(mut ui, is_zen) is .Some(look) {
+            let h = ui.metrics.large_button
+            ui.stack(widget.Box { key: "library corner", style: .Some(look), pin: .Some(widget.Pin { l: r.area.x2 - h, t: r.area.y1 }) }) { ui => library_button(mut p, mut e, mut ui) }
+        }
+    }
+    let beside = ui.screen().w - r.area.x2 + (if p.docked > 0.0 { 0.0 } else { ui.metrics.large_button + 12.0 })
+    ui.row(widget.Box { key: "png jobs", gap: 12.0, pin: .Some(widget.Pin { r: beside, t: r.area.y1 }) }) { ui => describe_png_jobs(mut p, mut ui) }
+    describe_stats(mut p, mut e, mut ui)
+    describe_scroll_back(mut p, mut e, mut ui)
+    if p.shows_minimap(mut e) {
+        if p.zen_fade(mut ui, is_zen) is .Some(look) { describe_minimap(mut p, mut e, mut ui, look) }
+    }
+    describe_footer(mut p, mut e, mut ui, is_zen)
+}
+
+/// How tall the button back to the drawing is there.
+priv const PHONE_SCROLL_BACK: f64 = 40.0
+
+priv fn describe_phone(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let screen = ui.screen()
+    describe_welcome(mut p, mut e, mut ui)
+    let covered = geo.Bounds { x1: 0.0, y1: 0.0, x2: 0.0, y2: 0.0 }
+    if !e.state.view_mode_enabled {
+        let w = geo.js.min(screen.w - 28.0, 450.0)
+        ui.column(key: "bottom bar", w: .Px(w), pin: .Some(widget.Pin { l: (screen.w - w) / 2.0, b: 10.0 })) { ui =>
+            if e.state.scrolled_outside && e.state.open_menu.is_none() && e.state.open_sidebar.is_none() {
+                ui.row(w: .Fill, justify: .Center, pad: widget.Pad { b: 8.0 }) { ui => scroll_back_button(mut p, mut e, mut ui, .None, PHONE_SCROLL_BACK) }
+            }
+            describe_styles_row(mut p, mut e, mut ui, w)
+            ui.block(h: .Px(4.0))
+            describe_phone_tools(mut p, mut e, mut ui, w - 8.0)
+        }
+        covered.y2 = 54.0
+    } else if e.state.scrolled_outside && e.state.open_menu.is_none() {
+        scroll_back_button(mut p, mut e, mut ui, .Some(widget.Pin { l: (screen.w - p.scroll_back_width) / 2.0, b: 30.0 }), PHONE_SCROLL_BACK)
+    }
+    p.regions.covered = covered
+    if e.is_linking() { return }
+    let margin = ui.metrics.margin
+    // Smaller than the buttons of the toolbar.
+    let usual = ui.metrics.large_button
+    ui.metrics.large_button = 32.0
+    ui.row(key: "top bar", pin: .Some(widget.Pin { l: margin, t: margin, r: margin }), justify: .Between) { ui =>
+        main_menu(mut p, mut e, mut ui)
+        ui.row(gap: 12.0) { ui =>
+            describe_png_jobs(mut p, mut ui)
+            if e.state.view_mode_enabled { exit_view_mode(mut p, mut e, mut ui) } else {
+                pen_button(mut p, mut e, mut ui)
+                library_button(mut p, mut e, mut ui)
+            }
+        }
+    }
+    ui.metrics.large_button = usual
+}
+
+/// `ExitViewModeButton`.
+priv fn exit_view_mode(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    if ui.button(p.t("labels.viewMode"), skin: .Corner, icon: .Some(widget.Icon.Pencil)) { let _ = p.run_named(mut e, .ViewMode) }
+}
+
+/// `DefaultSidebar.Trigger`.
+priv fn library_button(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let is_open = e.state.open_sidebar is .Some(_)
+    // Beside a docked sidebar there is nothing to open.
+    if is_open && p.docked > 0.0 { return }
+    let name = capitalized(p.t("toolBar.library"))
+    if ui.button(name, skin: .Corner, icon: .Some(widget.Icon.SidebarRight), is_on: .Some(is_open)) {
+        e.state.open_sidebar = if is_open { .None } else { .Some(model.OpenSidebar { tab: .Some(.Library) }) }
+        e.state.open_menu = .None
+        e.state.open_popup = .None
+        p.commit(mut e)
+    }
+    p.sidebar.trigger = ui.last()
+    ui.tooltip(name, delay: TITLE_DELAY)
+}
+
+/// How long the parts that zen mode does without take to fade.
+priv const ZEN_FADE: f64 = 500.0
+
+/// The look of such a part, or `.None` once it is gone. The part next to be described is what fades.
+fn Parts.zen_fade(p: Parts, mut ui: widget.Ui, is_zen: bool) -> Option<widget.Style> {
+    if !is_zen { return .Some(widget.Style { ease: ZEN_FADE.to_f32(), enter: if p.was_zen { .Fade(ZEN_FADE.to_f32()) } else { .None } }) }
+    if ui.timer(ui.id("zen fade"), ZEN_FADE) || !p.has_drawn { return .None }
+    .Some(widget.Style { base: widget.Look { opacity: 0.0 }, ease: ZEN_FADE.to_f32() })
+}

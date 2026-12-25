@@ -1,0 +1,154 @@
+namespace platform
+
+test "keys are named as browsers name them" {
+    let pressed: [(u32, u32, str, str); 14] = [
+        (4, 'a', "KeyA", "a"), (4, 'A', "KeyA", "A"), (29, 'y', "KeyZ", "y"), (30, '!', "Digit1", "!")
+        (39, '0', "Digit0", "0"), (40, 13, "Enter", "Enter"), (41, 27, "Escape", "Escape"), (42, 8, "Backspace", "Backspace")
+        (44, ' ', "Space", " "), (76, 127, "Delete", "Delete"), (82, 0x4000_0052, "ArrowUp", "ArrowUp"), (52, 0xe4, "Quote", "ä")
+        (227, 0x4000_00e3, "MetaLeft", "Meta"), (43, 0x2000_0001, "Tab", "Tab"),
+    ]
+    for (scancode, keycode, code, key) in pressed {
+        assert code_of(scancode) == code
+        assert key_of(keycode, true) == key
+    }
+    assert key_of(0x4000_005c, true) == "4"
+    assert key_of(0x4000_005c, false) == "ArrowLeft"
+    assert key_of(0x4000_0101, true) == "AltGraph"
+    assert code_of(104) == "F13"
+}
+
+test "AltGr is not Alt" {
+    let m = Mods.from_sdl(0x4000)
+    assert m.alt_graph && !m.alt
+    assert Mods.from_sdl(0x0200).alt
+}
+
+test "every cursor upstream asks for has one of its own" {
+    let used = [
+        "pointer", "text", "crosshair", "move", "grab", "grabbing", "not-allowed", "wait", "ew-resize", "ns-resize", "nesw-resize"
+        "nwse-resize", "n-resize", "s-resize", "e-resize", "w-resize", "ne-resize", "nw-resize", "se-resize", "sw-resize", "none",
+    ]
+    for css in used { assert Cursor.from_css(css) != Cursor.Default }
+    assert Cursor.from_css("") == Cursor.Default
+    assert Cursor.from_css("auto") == Cursor.Default
+}
+
+test "a wheel that sends whole notches is not precise, a touchpad is" {
+    let sense = WheelSense {}
+    assert !classify_wheel(mut sense, 0.0, 1.0, 1_000_000_000)
+    // Only Linux reports the 120ths of a high-resolution wheel.
+    assert classify_wheel(mut sense, 0.0, 0.125, 1_010_000_000) == !(std.os.target() is .Linux)
+    assert classify_wheel(mut sense, 0.0, 0.37, 1_020_000_000)
+    // A touchpad's fling can pass through whole numbers.
+    assert classify_wheel(mut sense, 0.0, 1.0, 1_030_000_000)
+    assert !classify_wheel(mut sense, 0.0, 1.0, 3_000_000_000)
+}
+
+test "an open dialog starts inside its folder, a save dialog proposes its file" {
+    assert start_location(0, "/home/ada/Drawings") == "/home/ada/Drawings/"
+    assert start_location(0, "/home/ada/") == "/home/ada/"
+    assert start_location(0, "C:\\") == "C:\\"
+    assert start_location(1, "/home/ada/a.excalidraw") == "/home/ada/a.excalidraw"
+}
+
+priv layer LinuxHome: std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        match name {
+            "HOME" => .Some("/home/ada")
+            "XDG_CONFIG_HOME" => .Some("/etc/ada")
+            "XDG_CACHE_HOME" => .Some("relative")
+            "XDG_RUNTIME_DIR" => .Some("/run/user/7")
+            _ => .None
+        }
+    }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "test" }
+}
+
+priv layer WindowsHome: std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        match name {
+            "USERPROFILE" => .Some("C:\\Users\\Ada")
+            "APPDATA" => .Some("D:\\Roaming")
+            _ => .None
+        }
+    }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "test" }
+}
+
+test "each system keeps files in its own place" {
+    provide { std.sys.Env = LinuxHome } {
+        let linux = app_dirs_on(.Linux, "cutboard")?
+        assert linux.data == "/home/ada/.local/share/cutboard"
+        assert linux.config == "/etc/ada/cutboard"
+        assert linux.cache == "/home/ada/.cache/cutboard"
+        assert linux.runtime == "/run/user/7/cutboard"
+        assert app_dirs_on(.MacOs, "Cutboard")?.data == "/home/ada/Library/Application Support/Cutboard"
+    }
+    provide { std.sys.Env = WindowsHome } {
+        let windows = app_dirs_on(.Windows, "Cutboard")?
+        assert windows.data == "D:\\Roaming\\Cutboard"
+        assert windows.cache == "C:\\Users\\Ada\\AppData\\Local\\Cutboard\\cache"
+        assert (try app_dirs_on(.Linux, "cutboard")) is .Err(_)
+    }
+}
+
+test "paths and file addresses convert both ways" {
+    assert file_url("/tmp/a b/#1 ä.excalidraw") == "file:///tmp/a%20b/%231%20%C3%A4.excalidraw"
+    assert file_url("C:\\Users\\Ada\\x.png") == "file:///C:/Users/Ada/x.png"
+    assert file_url("\\\\nas\\share\\x.png") == "file://nas/share/x.png"
+    let list = "# copied\r\nfile:///tmp/a%20b/%231%20%C3%A4.excalidraw\r\nfile://localhost/x\r\nfile://elsewhere/y\r\nhttps://a.b/c\r\nfile:///C:/x.png\r\n"
+    assert paths_from_uri_list(list) == ["/tmp/a b/#1 ä.excalidraw", "/x", "C:/x.png"]
+}
+
+test "MIME names of text collapse to one" {
+    assert plain_mime("UTF8_STRING") == "text/plain"
+    assert plain_mime("text/plain;charset=utf-8") == "text/plain"
+    assert plain_mime("text/html; charset=utf-8") == "text/html"
+}
+
+test "the Windows HTML envelope measures bytes" {
+    let bytes = cf_html("<b>ä</b>")
+    let text = std.text.from_utf8_lossy(bytes)
+    let from = html_offset(text, "StartFragment:") ?? 0
+    let to = html_offset(text, "EndFragment:") ?? 0
+    assert std.text.from_utf8_lossy(bytes[from..to]) == "<b>ä</b>"
+    assert std.text.from_utf8_lossy(bytes[html_offset(text, "StartHTML:") ?? 0..]).starts_with("<html>")
+    assert (html_offset(text, "EndHTML:") ?? 0) == bytes.len() - 1
+    assert html_fragment(bytes) == "<b>ä</b>"
+    assert html_fragment(str_bytes("<i>bare</i>\0")) == "<i>bare</i>"
+}
+
+test "Windows text has CR LF ends outside and LF inside" {
+    let wide = wide_text("a\nb\r\né")
+    assert wide == [97u8, 0, 13, 0, 10, 0, 98, 0, 13, 0, 10, 0, 0xe9, 0, 0, 0]
+    assert narrow_text(wide) == "a\nb\né"
+}
+
+test "files copied in Explorer become file addresses" {
+    let drop = std.bytes.Bytes.new()
+    for word in [20u32, 0, 0, 0, 1] { drop.push_u32_le(word) }
+    for path in ["C:\\a b.png", "D:\\c"] {
+        for unit in std.utf16.utf8_to_utf16(path) { drop.push_u16_le(unit) }
+        drop.push_u16_le(0)
+    }
+    drop.push_u16_le(0)
+    assert uri_list(drop.into_vec()) == "file:///C:/a%20b.png\r\nfile:///D:/c\r\n"
+}
+
+test "a clipboard bitmap gets the header a .bmp file has" {
+    let dib = std.bytes.Bytes.new()
+    for word in [40u32, 1, 1, 1 | 32 << 16, 0, 4, 0, 0, 0, 0, 0xff00_ff00] { dib.push_u32_le(word) }
+    let file = bmp_file(dib.into_vec())
+    assert file.len() == 58
+    assert file[0] == 'B' && file[1] == 'M'
+    assert u32_at(file, 2) == 58
+    assert u32_at(file, 10) == 54
+}

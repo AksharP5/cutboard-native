@@ -1,0 +1,149 @@
+/// Every control of the styles does what it says, to the selection and to what is drawn next.
+namespace chrome
+
+/// Presses the control with this name, whatever it is.
+fn Stage.press(mut s: Stage, name: str) needs { std.test.Asserts } fails { NoControl } {
+    for role in [widget.Role.Radio, .Button, .MenuItem, .MenuItemCheckbox, .MenuItemRadio, .Switch] {
+        if s.has(role, name) {
+            s.click(role, name)?
+            return
+        }
+    }
+    fail NoControl { name: name.clone() }
+}
+
+priv fn styled(x: model.Element) -> str {
+    let edges = if x.roundness is .Some(r) { "round ${r.ty}" } else { "sharp" }
+    "${x.stroke_color} ${x.background_color} ${x.fill_style} ${x.stroke_width} ${x.stroke_style} ${x.roughness} $edges"
+}
+
+priv fn pointed(x: model.Element) -> str {
+    let edges = if x.elbowed { "elbow" } else if x.roundness.is_some() { "curved" } else { "sharp" }
+    "$edges ${x.start_arrowhead} ${x.end_arrowhead}"
+}
+
+priv fn expect(name: str, found: str, wanted: str) needs { std.test.Asserts } { if found != wanted { std.test.fail_msg("$name: $found, not $wanted") } }
+
+priv const RECTANGLE: [(str, str); 21] = [
+    ("#e03131", "#e03131 transparent FillStyle.Solid 2.0 StrokeStyle.Solid 1.0 round 3")
+    ("#1e1e1e", "#1e1e1e transparent FillStyle.Solid 2.0 StrokeStyle.Solid 1.0 round 3")
+    ("#ffc9c9", "#1e1e1e #ffc9c9 FillStyle.Solid 2.0 StrokeStyle.Solid 1.0 round 3")
+    ("Hachure (Alt-Click)", "#1e1e1e #ffc9c9 FillStyle.Hachure 2.0 StrokeStyle.Solid 1.0 round 3")
+    ("Cross-hatch", "#1e1e1e #ffc9c9 FillStyle.CrossHatch 2.0 StrokeStyle.Solid 1.0 round 3")
+    ("Solid", "#1e1e1e #ffc9c9 FillStyle.Solid 2.0 StrokeStyle.Solid 1.0 round 3")
+    ("transparent", "#1e1e1e transparent FillStyle.Solid 2.0 StrokeStyle.Solid 1.0 round 3")
+    ("Thin", "#1e1e1e transparent FillStyle.Solid 1.0 StrokeStyle.Solid 1.0 round 3")
+    ("Bold", "#1e1e1e transparent FillStyle.Solid 4.0 StrokeStyle.Solid 1.0 round 3")
+    ("Medium", "#1e1e1e transparent FillStyle.Solid 2.0 StrokeStyle.Solid 1.0 round 3")
+    ("Dashed", "#1e1e1e transparent FillStyle.Solid 2.0 StrokeStyle.Dashed 1.0 round 3")
+    ("Dotted", "#1e1e1e transparent FillStyle.Solid 2.0 StrokeStyle.Dotted 1.0 round 3")
+    ("Solid", "#1e1e1e transparent FillStyle.Solid 2.0 StrokeStyle.Solid 1.0 round 3")
+    ("Architect", "#1e1e1e transparent FillStyle.Solid 2.0 StrokeStyle.Solid 0.0 round 3")
+    ("Cartoonist", "#1e1e1e transparent FillStyle.Solid 2.0 StrokeStyle.Solid 2.0 round 3")
+    ("Artist", "#1e1e1e transparent FillStyle.Solid 2.0 StrokeStyle.Solid 1.0 round 3")
+    ("Sharp", "#1e1e1e transparent FillStyle.Solid 2.0 StrokeStyle.Solid 1.0 sharp")
+    ("Round", "#1e1e1e transparent FillStyle.Solid 2.0 StrokeStyle.Solid 1.0 round 3")
+    ("#1971c2", "#1971c2 transparent FillStyle.Solid 2.0 StrokeStyle.Solid 1.0 round 3")
+    ("#2f9e44", "#2f9e44 transparent FillStyle.Solid 2.0 StrokeStyle.Solid 1.0 round 3")
+    ("#f08c00", "#f08c00 transparent FillStyle.Solid 2.0 StrokeStyle.Solid 1.0 round 3")
+]
+
+test "the styles of a rectangle, one after the other, and what is drawn next has them too" { provide { std.sys.SystemFs } {
+    let s = Stage.open()?
+    defer s.close()
+    s.draw("r")
+    for (name, wanted) in RECTANGLE {
+        s.press(name)?
+        expect(name, styled(s.e.scene.elements[0]), wanted)
+        let had = s.e.scene.elements[0].stroke_color.clone()
+        s.key("z", CTRL)
+        s.key("z", editor.Mods { shift: true, ctrl: true })
+        expect("$name again", styled(s.e.scene.elements[0]), wanted)
+        assert s.e.scene.elements[0].stroke_color == had
+    }
+    s.press("Bold")?
+    s.press("Dashed")?
+    s.draw("d", 850.0, 350.0, 950.0, 450.0)
+    expect("next", styled(s.e.scene.elements[1]), "#f08c00 transparent FillStyle.Solid 4.0 StrokeStyle.Dashed 1.0 round 2")
+} }
+
+priv const ARROW: [(str, str); 3] = [("Sharp arrow", "sharp Option.None Option.Some { value: Arrowhead.Arrow }"), ("Elbow arrow", "elbow Option.None Option.Some { value: Arrowhead.Arrow }"), ("Curved arrow", "curved Option.None Option.Some { value: Arrowhead.Arrow }")]
+
+test "the kinds of arrows and their heads" { provide { std.sys.SystemFs } {
+    let s = Stage.open()?
+    defer s.close()
+    s.draw("a")
+    for (name, wanted) in ARROW {
+        s.press(name)?
+        expect(name, pointed(s.e.scene.elements[0]), wanted)
+    }
+    s.press("arrowhead_end")?
+    s.press("Triangle")?
+    expect("Triangle", pointed(s.e.scene.elements[0]), "curved Option.None Option.Some { value: Arrowhead.Triangle }")
+    if !s.has(.Button, "arrowhead_start") { std.test.fail_msg("the picker took the buttons away") }
+    s.key("Escape")
+    assert !s.has(.Button, "Triangle")
+    s.press("arrowhead_start")?
+    s.press("More options")?
+    s.key("d")
+    expect("Diamond", pointed(s.e.scene.elements[0]), "curved Option.Some { value: Arrowhead.Diamond } Option.Some { value: Arrowhead.Triangle }")
+    assert s.e.state.active_tool.ty is .Selection
+} }
+
+priv const ALIGNMENTS: [(str, bool, f64); 6] = [("Align left", true, 0.0), ("Align right", true, 1.0), ("Center horizontally", true, 0.5), ("Align top", false, 0.0), ("Align bottom", false, 1.0), ("Center vertically", false, 0.5)]
+
+test "layers, alignment, distribution, groups, copies and removal" { provide { std.sys.SystemFs } {
+    let s = Stage.open()?
+    defer s.close()
+    s.draw("r")
+    s.draw("o", 850.0, 350.0, 950.0, 450.0)
+    s.press("Send to back — Ctrl+Shift+[")?
+    assert s.e.scene.elements[0].ty is .Ellipse
+    s.press("Bring forward — Ctrl+]")?
+    assert s.e.scene.elements[1].ty is .Ellipse
+    s.press("Send backward — Ctrl+[")?
+    assert s.e.scene.elements[0].ty is .Ellipse
+    s.press("Bring to front — Ctrl+Shift+]")?
+    assert s.e.scene.elements[1].ty is .Ellipse
+    s.draw("d", 600.0, 520.0, 700.0, 620.0)
+    s.key("a", CTRL)
+    s.press("Distribute horizontally")?
+    s.press("Distribute vertically")?
+    for (name, across, side) in ALIGNMENTS {
+        s.press(name)?
+        let first = s.e.scene.elements[0]
+        let wanted = if across { first.x + first.width * side } else { first.y + first.height * side }
+        for x in s.e.scene.elements {
+            let at = if across { x.x + x.width * side } else { x.y + x.height * side }
+            if (at - wanted).abs() > 0.001 { std.test.fail_msg("$name: $at $wanted") }
+        }
+    }
+    s.press("Group selection")?
+    assert s.e.scene.elements[0].group_ids.len() == 1
+    s.press("Ungroup selection")?
+    assert s.e.scene.elements[0].group_ids.is_empty()
+    s.press("Duplicate")?
+    assert s.e.scene.elements.len() == 6
+    s.press("Delete")?
+    let left = [x.id.clone() for x in s.e.scene.elements if !x.is_deleted]
+    assert left.len() == 3
+} }
+
+test "a sketch has its kind of pressure" { provide { std.sys.SystemFs } {
+    let s = Stage.open()?
+    defer s.close()
+    s.scribble()
+    s.press("Constant")?
+    assert s.e.scene.elements[0].stroke_variability is .Constant
+    s.press("Variable")?
+    assert s.e.scene.elements[0].stroke_variability is .Variable
+} }
+
+test "opacity follows the slider" { provide { std.sys.SystemFs } {
+    let s = Stage.open()?
+    defer s.close()
+    s.draw("r")
+    s.drag(195.0, 507.0, 113.0, 507.0)
+    let half = s.e.scene.elements[0].opacity
+    if half < 40.0 || half > 60.0 { std.test.fail_msg("opacity $half") }
+} }

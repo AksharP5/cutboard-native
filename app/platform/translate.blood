@@ -1,0 +1,426 @@
+/// Turns SDL's events into `Event`.
+namespace platform
+
+priv struct DropState {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    files: Vec<str> = []
+    text: str = ""
+}
+
+/// Tells a touchpad from a notched wheel, which SDL reports through one event.
+@derive(Copy)
+priv struct WheelSense { precise: bool = false, last_ns: u64 = 0 }
+
+priv const PEEK: i32 = 1
+priv const TAKE: i32 = 2
+priv const LAST_EVENT: u32 = 0xffff
+
+priv const KEY_DOWN: u32 = 0x300
+priv const MOUSE_MOTION: u32 = 0x400
+priv const FINGER_MOTION: u32 = 0x702
+priv const PEN_MOTION: u32 = 0x1306
+priv const PEN_AXIS: u32 = 0x1307
+
+/// Taps this close in time and space count as one double press.
+priv const MULTI_TAP_NS: u64 = 500_000_000
+priv const MULTI_TAP_DISTANCE: f64 = 24.0
+
+/// The event in `app.raw`, or `None` when it means nothing to the app.
+priv fn translate(mut app: App) -> Option<Event> needs { Sdl } {
+    let kind = raw_u32(app.raw, 0)
+    let window = raw_u32(app.raw, 16)
+    match kind {
+        0x100 => .Some(.Quit)
+        0x108 => .Some(.Theme(system_theme()))
+        0x204 => if raw_i32(app.raw, 20) == 1 { .None } else { .Some(.Redraw { window }) }
+        0x206 | 0x207 | 0x214 => {
+            while take_if(mut app.raw, { next => is_resize(raw_u32(next, 0)) && raw_u32(next, 16) == window }) {}
+            .Some(.Resize { window })
+        }
+        0x209 | 0x20a | 0x20b | 0x217 | 0x218 => .Some(.WindowState { window, state: window_state(Sdl.get_window_from_id(window)) })
+        0x20d => .Some(.PointerLeave { window })
+        0x20e => {
+            app.mods = Mods.from_sdl(Sdl.get_mod_state())
+            .Some(.Focus { window, gained: true })
+        }
+        0x20f => {
+            app.mods = Mods {}
+            app.composing = false
+            .Some(.Focus { window, gained: false })
+        }
+        0x210 => .Some(.CloseRequest { window })
+        0x300 | 0x301 => .Some(.Key(key_event(mut app, kind == 0x300)))
+        0x302 => {
+            let text = read_c_str(app.raw[3])
+            app.composing = !text.is_empty()
+            .Some(.Compose(Composition {
+                window
+                text
+                cursor: std.num.max(raw_i32(app.raw, 32), 0).to_u64()
+                selected: std.num.max(raw_i32(app.raw, 36), 0).to_u64()
+            }))
+        }
+        0x303 => {
+            app.composing = false
+            .Some(.Text { window, text: read_c_str(app.raw[3]) })
+        }
+        0x400 => .Some(.Pointer(mouse_motion(mut app)))
+        0x401 | 0x402 => .Some(.Pointer(mouse_button(mut app)))
+        0x403 => .Some(.Wheel(wheel_event(mut app)))
+        0x700 | 0x701 | 0x702 | 0x703 => finger_event(mut app, kind)
+        0x710 | 0x711 | 0x712 => .Some(.Pinch(pinch_event(mut app, kind)))
+        0x900 => .Some(.ClipboardChanged)
+        0x1000 | 0x1001 | 0x1002 | 0x1003 | 0x1004 => drop_event(mut app, kind)
+        0x1301 => .Some(.PointerLeave { window })
+        0x1302 | 0x1303 | 0x1304 | 0x1305 | 0x1306 | 0x1307 => pen_event(mut app, kind)
+        0x2000 | 0x2001 => .Some(.LayersLost { window })
+        _ => if kind == app.user_event + WAKE {
+            .Some(.Wake { code: raw_i32(app.raw, 20) })
+        } else if kind == app.user_event + DIALOG_DONE {
+            if app.open_dialogs > 0 { app.open_dialogs -= 1 }
+            .Some(.Dialog(take_dialog(app.raw)))
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn is_resize(kind: u32) -> bool { kind == 0x206 || kind == 0x207 || kind == 0x214 }
+
+/// Logical pixels per SDL window unit, which is a point on macOS and Wayland and a physical pixel on Windows and X11.
+priv fn unit_scale(window: u64) -> f64 needs { Sdl } {
+    if window == 0 { return 1.0 }
+    let scale = Sdl.get_window_display_scale(window).to_f64()
+    let density = Sdl.get_window_pixel_density(window).to_f64()
+    if scale > 0.0 && density > 0.0 { density / scale } else { 1.0 }
+}
+
+priv fn key_event(mut app: App, down: bool) -> Key needs { Sdl } {
+    let raw_mods = raw_u16(app.raw, 32)
+    app.mods = Mods.from_sdl(raw_mods)
+    let scancode = raw_u32(app.raw, 24)
+    let base = raw_u32(app.raw, 28)
+    // Ctrl, Cmd and, off macOS, Alt never change the character a browser reports.
+    let typing: u16 = if std.os.target() is .MacOs { 0x7303 } else { 0x7003 }
+    let keycode = if base & 0x6000_0000 != 0 || base < 32 {
+        base
+    } else {
+        let typed = Sdl.get_key_from_scancode(scancode.to_i32(), raw_mods & typing, false)
+        if typed == 0 { base } else { typed }
+    }
+    Key {
+        window: raw_u32(app.raw, 16)
+        down
+        repeat: raw_u8(app.raw, 37) != 0
+        code: code_of(scancode)
+        key: key_of(keycode, app.mods.num_lock || std.os.target() is .MacOs)
+        mods: app.mods
+        composing: app.composing
+        time_ns: app.raw[1]
+    }
+}
+
+/// `SDL_BUTTON_*MASK` to `PointerEvent.buttons`: middle and right swap places.
+priv fn dom_buttons(sdl: u32) -> u32 { sdl & 0b11001 | (sdl & 2) << 1 | (sdl & 4) >> 1 }
+
+priv fn mouse_at(mut app: App, x: f64, y: f64) {
+    app.mouse_x = x
+    app.mouse_y = y
+}
+
+priv fn mouse_motion(mut app: App) -> Pointer needs { Sdl } {
+    let window = raw_u32(app.raw, 16)
+    let k = unit_scale(Sdl.get_window_from_id(window))
+    let source = app.raw[2]
+    let buttons = raw_u32(app.raw, 24)
+    app.samples.clear()
+    app.buttons = dom_buttons(buttons)
+    let p = Pointer { window, mods: app.mods, buttons: app.buttons }
+    p.pressure = if p.buttons != 0 { 0.5 } else { 0.0 }
+    loop {
+        p.x = raw_f64(app.raw, 28) * k
+        p.y = raw_f64(app.raw, 32) * k
+        p.dx += raw_f64(app.raw, 36) * k
+        p.dy += raw_f64(app.raw, 40) * k
+        p.time_ns = app.raw[1]
+        app.samples.push(Sample { x: p.x, y: p.y, pressure: p.pressure, time_ns: p.time_ns })
+        let more = take_if(mut app.raw) { next => raw_u32(next, 0) == MOUSE_MOTION && next[2] == source && raw_u32(next, 24) == buttons }
+        if !more { break }
+    }
+    mouse_at(mut app, p.x, p.y)
+    p
+}
+
+/// Replaces `raw` with the next queued event when `wanted` accepts it.
+priv fn take_if(mut raw: [u64; 16], wanted: [u64] -> bool) -> bool needs { Sdl } {
+    let next: [u64; 16] = [0; 16]
+    if Sdl.peep_events(mut next, 1, PEEK, 0, LAST_EVENT) != 1 || !wanted(next) { return false }
+    Sdl.peep_events(mut raw, 1, TAKE, 0, LAST_EVENT) == 1
+}
+
+priv fn mouse_button(mut app: App) -> Pointer needs { Sdl } {
+    let window = raw_u32(app.raw, 16)
+    let k = unit_scale(Sdl.get_window_from_id(window))
+    let down = raw_u8(app.raw, 25) != 0
+    let button: Button = match raw_u8(app.raw, 24) {
+        1 => .Left
+        2 => .Middle
+        3 => .Right
+        4 => .Back
+        5 => .Forward
+        n => .Other(n)
+    }
+    app.buttons = if down { app.buttons | button.mask() } else { app.buttons & ~button.mask() }
+    let p = Pointer {
+        window
+        phase: if down { .Down } else { .Up }
+        x: raw_f64(app.raw, 28) * k
+        y: raw_f64(app.raw, 32) * k
+        button
+        buttons: app.buttons
+        clicks: raw_u8(app.raw, 26).to_u32()
+        pressure: if down { 0.5 } else { 0.0 }
+        mods: app.mods
+        time_ns: app.raw[1]
+    }
+    mouse_at(mut app, p.x, p.y)
+    p
+}
+
+/// Browsers scroll 100 CSS pixels for each notch of a wheel.
+priv const NOTCH: f64 = 100.0
+/// SDL divides continuous deltas by ten on macOS and Wayland.
+priv const PRECISE: f64 = 10.0
+priv const WHEEL_STREAM_NS: u64 = 500_000_000
+
+/// Whether these deltas come from a continuous device. A stream keeps its first clear answer until it pauses.
+priv fn classify_wheel(mut s: WheelSense, x: f64, y: f64, time_ns: u64) -> bool {
+    // Notched wheels report whole notches, or 120ths of one when high-resolution.
+    let steps: f64 = if std.os.target() is .Linux { 8.0 } else { 1.0 }
+    let notched = is_whole(x * steps) && is_whole(y * steps)
+    let same_stream = s.last_ns != 0 && time_ns - s.last_ns < WHEEL_STREAM_NS
+    s.precise = !notched || same_stream && s.precise
+    s.last_ns = time_ns
+    s.precise
+}
+
+priv fn is_whole(x: f64) -> bool { std.f64.abs(x - std.f64.floor(x + 0.5)) < 1.0e-4 }
+
+priv fn wheel_event(mut app: App) -> Wheel needs { Sdl } {
+    let window = raw_u32(app.raw, 16)
+    let k = unit_scale(Sdl.get_window_from_id(window))
+    let x = raw_f64(app.raw, 24)
+    let y = raw_f64(app.raw, 28)
+    let time_ns = app.raw[1]
+    // Windows reports touchpads in fractions of a notch, and browsers scroll them that way.
+    let precise = !(std.os.target() is .Windows) && classify_wheel(mut app.wheel, x, y, time_ns)
+    let unit = if precise && !app.x11 { PRECISE } else { NOTCH }
+    mouse_at(mut app, raw_f64(app.raw, 36) * k, raw_f64(app.raw, 40) * k)
+    Wheel {
+        window
+        x: app.mouse_x
+        y: app.mouse_y
+        dx: 0.0 + x * unit
+        dy: 0.0 - y * unit
+        precise: precise || std.os.target() is .Windows && !(is_whole(x) && is_whole(y))
+        mods: app.mods
+        time_ns
+    }
+}
+
+priv fn pinch_event(mut app: App, kind: u32) -> Pinch needs { Sdl } {
+    let reported = raw_f64(app.raw, 16)
+    // On macOS SDL does not say which window; the system sends a pinch to the one under the mouse.
+    let named = raw_u32(app.raw, 20)
+    let window = if named != 0 { named } else { Sdl.get_window_id(Sdl.get_mouse_focus()) }
+    let phase: Phase = if kind == 0x710 { .Down } else if kind == 0x711 { .Move } else { .Up }
+    if phase is .Down { app.pinch_total = 1.0 }
+    let scale = if !(phase is .Move) || reported <= 0.0 {
+        1.0
+    } else if app.x11 {
+        // XInput 2 reports the scale since the pinch began.
+        let step = reported / app.pinch_total
+        app.pinch_total = reported
+        step
+    } else {
+        reported
+    }
+    Pinch { window, phase, x: app.mouse_x, y: app.mouse_y, scale }
+}
+
+priv fn finger_event(mut app: App, kind: u32) -> Option<Event> needs { Sdl } {
+    // A touchpad's fingers are absolute positions on the pad, not on the window. They do tell that the scrolling to come is
+    // continuous, even when its first delta happens to be a whole notch.
+    if Sdl.get_touch_device_type(app.raw[2]) != 0 {
+        app.wheel = WheelSense { precise: true, last_ns: app.raw[1] }
+        return .None
+    }
+    let window = raw_u32(app.raw, 52)
+    let handle = Sdl.get_window_from_id(window)
+    if handle == 0 { return .None }
+    let k = unit_scale(handle)
+    let w: i32 = 0
+    let h: i32 = 0
+    if !Sdl.get_window_size(handle, mut w, mut h) { return .None }
+    let id = app.raw[3]
+    let at = app.fingers.find_index { f => f.id == id }
+    let phase: Phase = match kind {
+        0x700 => .Down
+        0x701 => .Up
+        0x702 => .Move
+        _ => .Cancel
+    }
+    let p = if at is .Some(i) { app.fingers[i] } else { Pointer { device: .Touch, id } }
+    p.window = window
+    p.phase = phase
+    p.mods = app.mods
+    p.buttons = if phase is .Down | .Move { 1 } else { 0 }
+    // SDL says 1.0 for every finger. Pointer events define 0.5 as "no pressure sensor", and freehand strokes look for it.
+    p.pressure = if p.buttons == 0 { 0.0 } else { 0.5 }
+    let from_x = p.x
+    let from_y = p.y
+    app.samples.clear()
+    loop {
+        p.x = raw_f64(app.raw, 32) * w.to_f64() * k
+        p.y = raw_f64(app.raw, 36) * h.to_f64() * k
+        p.time_ns = app.raw[1]
+        if !(phase is .Move) { break }
+        app.samples.push(Sample { x: p.x, y: p.y, pressure: p.pressure, time_ns: p.time_ns })
+        if !take_if(mut app.raw, { next => raw_u32(next, 0) == FINGER_MOTION && next[3] == id }) { break }
+    }
+    if at.is_some() {
+        p.dx = p.x - from_x
+        p.dy = p.y - from_y
+    }
+    if phase is .Down { p.clicks = count_tap(mut app, p) }
+    match at {
+        .Some(i) => if phase is .Up | .Cancel { let _ = try app.fingers.remove(i) } else { app.fingers[i] = p }
+        .None => if phase is .Down | .Move { app.fingers.push(p) }
+    }
+    .Some(.Pointer(p))
+}
+
+/// SDL counts clicks for the mouse only.
+priv fn count_tap(mut app: App, p: Pointer) -> u32 {
+    let again = app.tap.device == p.device
+        && app.tap.clicks > 0
+        && p.time_ns - app.tap.time_ns < MULTI_TAP_NS
+        && std.f64.abs(p.x - app.tap.x) < MULTI_TAP_DISTANCE
+        && std.f64.abs(p.y - app.tap.y) < MULTI_TAP_DISTANCE
+    app.tap = p
+    app.tap.clicks = if again { app.tap.clicks + 1 } else { 1 }
+    app.tap.clicks
+}
+
+priv const PEN_DOWN: u32 = 1
+priv const PEN_BARREL: u32 = 2
+/// The eraser end touches. On Windows some pens report it as SDL's second button instead.
+priv const PEN_ERASER: u32 = if std.os.target() is .Windows { 0x4000_0004 } else { 0x4000_0000 }
+
+/// SDL reports tilt and pressure only when they change, even across a lift or a pen that left and came back, so the last state is kept.
+priv const REMEMBERED_PENS: u64 = 8
+
+priv fn pen_event(mut app: App, kind: u32) -> Option<Event> needs { Sdl } {
+    let window = raw_u32(app.raw, 16)
+    let k = unit_scale(Sdl.get_window_from_id(window))
+    let id = raw_u32(app.raw, 20).to_u64()
+    let at = app.pens.find_index { p => p.id == id }
+    let p = if at is .Some(i) { app.pens[i] } else { Pointer { device: .Pen, id } }
+    let from_x = p.x
+    let from_y = p.y
+    let known = at.is_some()
+    p.window = window
+    p.mods = app.mods
+    p.phase = if kind == 0x1302 { .Down } else if kind == 0x1303 { .Up } else { .Move }
+    app.samples.clear()
+    loop {
+        read_pen(mut p, app.raw, k)
+        if raw_u32(app.raw, 0) != PEN_AXIS || app.samples.is_empty() {
+            app.samples.push(Sample { x: p.x, y: p.y, pressure: p.pressure, time_ns: p.time_ns })
+        } else {
+            // The axes that follow a motion describe that same sample.
+            let last = app.samples.len() - 1
+            app.samples[last] = Sample { x: p.x, y: p.y, pressure: p.pressure, time_ns: p.time_ns }
+        }
+        let moving = p.phase is .Move
+        let more = take_if(mut app.raw) { next =>
+            let k = raw_u32(next, 0)
+            (k == PEN_AXIS || moving && k == PEN_MOTION) && raw_u32(next, 20).to_u64() == id
+        }
+        if !more { break }
+    }
+    p.dx = if known { p.x - from_x } else { 0.0 }
+    p.dy = if known { p.y - from_y } else { 0.0 }
+    if p.phase is .Down {
+        p.button = if p.eraser { .Eraser } else if p.barrel { .Right } else { .Left }
+        p.clicks = count_tap(mut app, p)
+    }
+    match at {
+        .Some(i) => app.pens[i] = p
+        .None => {
+            if app.pens.len() == REMEMBERED_PENS { let _ = try app.pens.remove(0) }
+            app.pens.push(p)
+        }
+    }
+    if p.phase is .Up { p.pressure = 0.0 }
+    .Some(.Pointer(p))
+}
+
+priv fn read_pen(mut p: Pointer, raw: [u64], k: f64) {
+    let state = raw_u32(raw, 24)
+    p.x = raw_f64(raw, 28) * k
+    p.y = raw_f64(raw, 32) * k
+    p.time_ns = raw[1]
+    p.eraser = state & PEN_ERASER != 0
+    p.barrel = state & PEN_BARREL != 0
+    p.buttons = if state & PEN_DOWN == 0 { 0 } else if p.eraser { 32 } else if p.barrel { 2 } else { 1 }
+    if raw_u32(raw, 0) != PEN_AXIS { return }
+    let value = raw_f64(raw, 40)
+    match raw_u32(raw, 36) {
+        0 => p.pressure = value
+        1 => p.tilt_x = value
+        2 => p.tilt_y = value
+        4 => p.twist = if value < 0.0 { value + 360.0 } else { value }
+        _ => {}
+    }
+}
+
+priv fn drop_event(mut app: App, kind: u32) -> Option<Event> needs { Sdl } {
+    let window = raw_u32(app.raw, 16)
+    let k = unit_scale(Sdl.get_window_from_id(window))
+    match kind {
+        0x1000 => {
+            let path = read_c_str(app.raw[5])
+            if window == 0 { return .Some(.OpenFile { path }) }
+            app.drop.files.push(path)
+            drop_at(mut app, k)
+            .None
+        }
+        0x1001 => {
+            if !app.drop.text.is_empty() { app.drop.text.push("\n") }
+            app.drop.text.push(read_c_str(app.raw[5]))
+            drop_at(mut app, k)
+            .None
+        }
+        0x1002 => {
+            app.drop = DropState {}
+            .None
+        }
+        0x1004 => {
+            drop_at(mut app, k)
+            .Some(.DragOver { window, x: app.drop.x, y: app.drop.y })
+        }
+        _ => {
+            let done = std.mem.replace(mut app.drop, DropState {})
+            if window == 0 { return .None }
+            if done.files.is_empty() && done.text.is_empty() { return .Some(.DragLeave { window }) }
+            .Some(.Drop(Drop { window, x: done.x, y: done.y, files: move done.files, text: move done.text }))
+        }
+    }
+}
+
+priv fn drop_at(mut app: App, k: f64) {
+    app.drop.x = raw_f64(app.raw, 20) * k
+    app.drop.y = raw_f64(app.raw, 24) * k
+}

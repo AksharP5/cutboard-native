@@ -1,0 +1,141 @@
+/// The pixel buffer everything is drawn into.
+namespace raster
+
+/// Premultiplied RGBA8 in sRGB, rows from the top with no padding.
+pub struct Pixels { pub width: u32 = 0, pub height: u32 = 0, pub data: Vec<u8> = [] }
+
+/// A transparent buffer.
+pub fn Pixels.new(width: u32, height: u32) -> Pixels {
+    Pixels { width, height, data: Vec.filled<u8>(width.to_u64() * height.to_u64() * 4, 0) }
+}
+
+/// Wraps premultiplied RGBA8 bytes. Traps unless `data` holds exactly `width * height` pixels.
+pub fn Pixels.from_premultiplied(width: u32, height: u32, move data: Vec<u8>) -> Pixels {
+    assert data.len() == width.to_u64() * height.to_u64() * 4
+    Pixels { width, height, data }
+}
+
+/// Takes straight RGBA8, what image decoders return.
+pub fn Pixels.from_straight(width: u32, height: u32, move data: Vec<u8>) -> Pixels {
+    let p = Pixels.from_premultiplied(width, height, move data)
+    let at: u64 = 0
+    while at < p.data.len() {
+        let px = std.bytes.load_u32_le(p.data, at)
+        let a = px >> 24
+        if a != 255 {
+            let c = Color { r: px.to_u8(), g: (px >> 8).to_u8(), b: (px >> 16).to_u8(), a: a.to_u8() }
+            std.bytes.store_u32_le(mut p.data.items, at, c.premultiplied())
+        }
+        at += 4
+    }
+    p
+}
+
+pub fn Pixels.rect(p: Pixels) -> IntRect { IntRect { x: 0, y: 0, w: p.width.to_i32(), h: p.height.to_i32() } }
+
+/// Changes the size, keeping the allocation when it is large enough. The contents are unspecified after.
+pub fn Pixels.resize(mut p: Pixels, width: u32, height: u32) {
+    let n = width.to_u64() * height.to_u64() * 4
+    if n < p.data.len() { p.data.truncate(n) }
+    if n > p.data.len() {
+        p.data.clear()
+        p.data.append_move(Vec.filled<u8>(n, 0))
+    }
+    p.width = width
+    p.height = height
+}
+
+/// The premultiplied color at (`x`, `y`), packed as `Color.premultiplied` packs it.
+pub fn Pixels.at(p: Pixels, x: u32, y: u32) -> u32 {
+    std.bytes.load_u32_le(p.data, (y.to_u64() * p.width.to_u64() + x.to_u64()) * 4)
+}
+
+/// Copies `from` of `src` to (`x`, `y`), clipped to both buffers. Nothing is blended.
+pub fn Pixels.blit(mut p: Pixels, src: Pixels, from: IntRect, x: i32, y: i32) {
+    let f = from.intersect(src.rect())
+    let d = IntRect { x: x + f.x - from.x, y: y + f.y - from.y, w: f.w, h: f.h }.intersect(p.rect())
+    if f.is_empty() || d.is_empty() { return }
+    let sx = (d.x - x + from.x).to_u64()
+    let sy = (d.y - y + from.y).to_u64()
+    let n = d.w.to_u64() * 4
+    let stride = p.width.to_u64() * 4
+    for row in 0..d.h.to_u64() {
+        let s = ((sy + row) * src.width.to_u64() + sx) * 4
+        let t = (d.y.to_u64() + row) * stride + d.x.to_u64() * 4
+        let _ = std.slice.copy_bytes(mut p.data.slice_mut(t, t + n), src.data.view_of()[s..s + n])
+    }
+}
+
+/// Moves the whole picture by (`dx`, `dy`), as panning does, and returns the two strips left to redraw
+/// (either may be empty).
+pub fn Pixels.scroll(mut p: Pixels, dx: i32, dy: i32) -> (IntRect, IntRect) {
+    let w = p.width.to_i32()
+    let h = p.height.to_i32()
+    if dx >= w || dy >= h || dx <= -w || dy <= -h { return (p.rect(), IntRect {}) }
+    let stride = w.to_i64() * 4
+    let shift = dy.to_i64() * stride + dx.to_i64() * 4
+    let n = p.data.len()
+    let by = (if shift < 0 { -shift } else { shift }).to_u64()
+    if shift > 0 { move_up(mut p.data.slice_mut(0, n), by) } else if shift < 0 { move_down(mut p.data.slice_mut(0, n), by) }
+    let rows = IntRect { x: 0, y: if dy > 0 { 0 } else { h + dy }, w, h: if dy > 0 { dy } else { -dy } }
+    let columns = IntRect {
+        x: if dx > 0 { 0 } else { w + dx }
+        y: if dy > 0 { dy } else { 0 }
+        w: if dx > 0 { dx } else { -dx }
+        h: h - rows.h
+    }
+    (if rows.is_empty() { IntRect {} } else { rows }, if columns.is_empty() { IntRect {} } else { columns })
+}
+
+/// `xs[i + by] = xs[i]`, last block first so the overlap is read before it is written.
+@overflow(wrap)
+priv fn move_up(mut xs: [u8], by: u64) {
+    let i = xs.len() - by
+    while i >= 32 {
+        i -= 32
+        std.simd.u32x8.store(std.simd.u32x8.load(xs, i), mut xs, i + by)
+    }
+    while i >= 4 {
+        i -= 4
+        std.bytes.store_u32_le_slice(mut xs, i + by, std.bytes.load_u32_le(xs, i))
+    }
+}
+
+/// `xs[i] = xs[i + by]`, first block first.
+@overflow(wrap)
+priv fn move_down(mut xs: [u8], by: u64) {
+    let n = xs.len() - by
+    let i: u64 = 0
+    while i + 32 <= n {
+        std.simd.u32x8.store(std.simd.u32x8.load(xs, i + by), mut xs, i)
+        i += 32
+    }
+    while i + 4 <= n {
+        std.bytes.store_u32_le_slice(mut xs, i, std.bytes.load_u32_le(xs, i + by))
+        i += 4
+    }
+}
+
+/// Straight RGBA8 for PNG and image encoders, rounded as `getImageData` rounds.
+pub fn Pixels.to_straight(p: Pixels) -> Vec<u8> {
+    let out: Vec<u8> = p.data.clone()
+    let at: u64 = 0
+    while at < out.len() {
+        let px = std.bytes.load_u32_le(out, at)
+        let a = px >> 24
+        if a != 255 && a != 0 {
+            let r = unpremultiply(px & 255, a)
+            let g = unpremultiply((px >> 8) & 255, a)
+            let b = unpremultiply((px >> 16) & 255, a)
+            std.bytes.store_u32_le(mut out.items, at, r | (g << 8) | (b << 16) | (a << 24))
+        }
+        at += 4
+    }
+    out
+}
+
+@inline
+priv fn unpremultiply(c: u32, a: u32) -> u32 {
+    let v = (c * 255 + a / 2) / a
+    if v > 255 { 255 } else { v }
+}

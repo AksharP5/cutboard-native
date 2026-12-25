@@ -1,0 +1,577 @@
+/// Reads use case diagrams. Port of Pele's `diagrams/usecase/parser.ts`, which decides from the same three tokens of lookahead as Mermaid's
+/// Chevrotain parser, so it takes the same text and names the same token in its errors. The syntax tree Pele also builds, with the place of
+/// every part, serves its editor only and is left out.
+namespace mermaid
+
+@derive(Copy)
+struct Extent { start: u64, end: u64 }
+
+const USE_ARROWS: str = "DEPENDENCY_ARROW|GENERALIZATION|FORWARD_SOLID|BACKWARD_SOLID|MARKERLESS_SOLID|FORWARD_CIRCLE|BACKWARD_CIRCLE|FORWARD_CROSS|BACKWARD_CROSS"
+const USE_NAMES: str = "IDENTIFIER|PLAIN_STRING|MARKDOWN_STRING"
+const USE_STATEMENTS: str = "ACC_TITLE_LINE|ACC_DESCR_LINE|ACC_DESCR_BLOCK|DIRECTION|ACTOR|SYSTEM_BOUNDARY|NOTE|JSON_DECLARATION_START|CLASS_DEF|CLASS|STYLE"
+const USE_STYLE_PARTS: str = "WORD|PLAIN_STRING|NUMBER|HASH_COLOR|CSS_IDENTIFIER|CSS_ESCAPED_COMMA|DASH|DOT|PERCENT|CSS_PUNCTUATION|COLON|LPAREN|RPAREN|LBRACKET|RBRACKET|LBRACE|RBRACE|AT|MARKERLESS_SOLID"
+const USE_FOLLOWS: str = "STEREOTYPE_START|CLASS_SEPARATOR|IDENTIFIER|DEPENDENCY_ARROW|GENERALIZATION|FORWARD_SOLID|BACKWARD_SOLID|MARKERLESS_SOLID|FORWARD_CIRCLE|BACKWARD_CIRCLE|FORWARD_CROSS|BACKWARD_CROSS|NEWLINE|EOF"
+const USE_METADATA_STARTS: str = "NEWLINE|IDENTIFIER|PLAIN_STRING|RBRACE"
+
+struct UseLabel { text: str, markdown: bool }
+
+/// `yes` holds for a value that is a boolean.
+struct UseProperty { key: str, value: str, yes: Option<bool>, place: Extent }
+
+/// What every mention of an id carries; `generated` says that the id was made from the label.
+struct UseNamed { id: str, label: UseLabel, place: Extent, generated: bool }
+
+/// `shape` is `ellipse` or `rect`, or empty for a mention that gives none. `parent` is the place of a boundary among the drafts.
+struct UseItem {
+    named: UseNamed
+    actor: bool = false
+    shape: str = ""
+    metadata: Vec<UseProperty> = []
+    stereotype: str = ""
+    classes: Vec<str> = []
+    /// Whether this mention says something about the element, and so declares it.
+    explicit: bool = false
+    parent: u64 = NONE
+}
+
+struct UseBoundaryDraft { named: UseNamed, classes: Vec<str> }
+struct UseJsonDraft { id: str, place: Extent, classes: Vec<str>, literal: Extent }
+struct UseEnd { named: UseNamed, declares: bool, classed: bool }
+
+@derive(Copy, Eq)
+enum Relation { Association, Include, Extend, Generalization }
+
+fn Relation.name(r: Relation) -> str {
+    match r {
+        .Association => "association"
+        .Include => "include"
+        .Extend => "extend"
+        .Generalization => "generalization"
+    }
+}
+
+@derive(Copy, Eq)
+enum UseArrow { Solid, Back, Line, Circle, Cross, CircleBack, CrossBack }
+
+struct UseRelationDraft {
+    source: UseEnd
+    target: UseEnd
+    place: Extent
+    id: Option<str> = .None
+    id_place: Extent
+    kind: Relation = .Association
+    arrow: UseArrow = .Solid
+    label: Option<UseLabel> = .None
+    minlen: u64 = 1
+}
+
+struct UseTarget { id: str, place: Extent }
+struct UseMetadataDraft { target: UseTarget, properties: Vec<UseProperty> }
+struct UseNoteDraft { target: UseTarget, label: UseLabel }
+struct UseClassDraft { targets: Vec<UseTarget>, classes: Vec<str> }
+struct UseStyleDraft { target: UseTarget, styles: Vec<str> }
+struct UseClassDef { id: str, styles: Vec<str> }
+
+/// Everything the parser read, in source order, before any of it is resolved.
+struct UseDrafts {
+    elements: Vec<UseItem> = []
+    boundaries: Vec<UseBoundaryDraft> = []
+    jsons: Vec<UseJsonDraft> = []
+    relations: Vec<UseRelationDraft> = []
+    notes: Vec<UseNoteDraft> = []
+    metadata: Vec<UseMetadataDraft> = []
+    classes: Vec<UseClassDraft> = []
+    styles: Vec<UseStyleDraft> = []
+    class_defs: Vec<UseClassDef> = []
+    direction: str = "LR"
+    acc: Accessible
+}
+
+struct UseReader { src: str, marks: Vec<Mark>, p: u64 = 0, parent: u64 = NONE, out: UseDrafts }
+
+/// Whether a name is one of those between bars.
+priv fn is_one_of(names: str, name: str) -> bool { "|$names|".contains("|$name|") }
+
+priv fn is_use_word(name: str) -> bool { is_word_in(USE_WORDS, name) }
+priv fn is_label_text(name: str) -> bool { is_use_word(name) || is_word_in(USE_LABEL_MARKS, name) }
+priv fn is_use_key(name: str) -> bool { name is "IDENTIFIER" | "PLAIN_STRING" }
+
+fn UseReader.name(r: UseReader, ahead: u64 = 0) -> str { r.marks[r.p + ahead].name.clone() }
+fn UseReader.sees(r: UseReader, name: str) -> bool { r.marks[r.p].name == name }
+fn UseReader.text(r: UseReader, k: u64) -> str { r.marks[k].text.clone() }
+fn UseReader.place(r: UseReader, k: u64) -> Extent { Extent { start: r.marks[k].start, end: r.marks[k].start + r.marks[k].text.len() } }
+
+fn UseReader.wrong(r: UseReader, detail: str) -> Fault {
+    let at = r.place(r.p)
+    plain_fault("Error parsing usecase diagram: $detail at ${place_text(at.start, at.end)}")
+}
+
+fn UseReader.mismatch(r: UseReader, name: str) -> Fault { r.wrong("Expecting token of type --> $name <-- but found --> '${r.marks[r.p].text}' <--") }
+
+/// Moves past a token of one type, and answers which one it was.
+fn UseReader.take(mut r: UseReader, name: str) -> u64 fails { Fault } {
+    if !r.sees(name) { fail r.mismatch(name) }
+    r.p += 1
+    r.p - 1
+}
+
+/// Chevrotain lists every sequence of tokens it would have taken.
+fn UseReader.no_alternative(r: UseReader, expected: str) -> Fault {
+    let list: Vec<str> = []
+    for sequence in split(expected, "|") { list.push("  ${list.len() + 1}. [$sequence]") }
+    r.wrong("Expecting: one of these possible Token sequences:\n${join(list, "\n")}\nbut found: '${r.marks[r.p].text}'")
+}
+
+priv fn statement_sequences() -> str {
+    let metadata: Vec<str> = []
+    let entities: Vec<str> = []
+    for name in split(USE_NAMES, "|") {
+        for next in split(USE_METADATA_STARTS, "|") { metadata.push("$name, METADATA_START, $next") }
+        if name == "IDENTIFIER" { for next in ["LPAREN", "LBRACKET"] { entities.push("$name, $next") } }
+        for next in split(USE_FOLLOWS, "|") { entities.push("$name, $next") }
+    }
+    let again = join(metadata, "|")
+    "$USE_STATEMENTS|$again|${join(entities, "|")}|$again"
+}
+
+fn UseReader.line_end(mut r: UseReader) fails { Fault } {
+    if r.sees("NEWLINE") {
+        r.p += 1
+    } else if !r.sees("EOF") {
+        fail r.no_alternative("NEWLINE|EOF")
+    }
+}
+
+/// Where the text of a name or string token is, without its quotes.
+fn UseReader.content(r: UseReader, k: u64) -> Extent {
+    let trim: u64 = match r.marks[k].name {
+        "MARKDOWN_STRING" => 2
+        "PLAIN_STRING" => 1
+        _ => 0
+    }
+    let at = r.place(k)
+    Extent { start: at.start + trim, end: at.end - trim }
+}
+
+fn UseReader.slice(r: UseReader, at: Extent) -> str { r.src[at.start..at.end].clone() }
+
+fn UseReader.token_label(r: UseReader, k: u64) -> UseLabel { UseLabel { text: r.slice(r.content(k)), markdown: r.marks[k].name == "MARKDOWN_STRING" } }
+
+/// An unquoted label runs to the next delimiter and is taken from the source as written.
+fn UseReader.label(mut r: UseReader) -> UseLabel fails { Fault } {
+    if r.name() is "PLAIN_STRING" | "MARKDOWN_STRING" {
+        r.p += 1
+        return r.token_label(r.p - 1)
+    }
+    if !is_label_text(r.name()) { fail r.no_alternative("PLAIN_STRING|MARKDOWN_STRING|LABEL_TEXT") }
+    let first = r.p
+    while is_label_text(r.name()) { r.p += 1 }
+    UseLabel { text: r.slice(Extent { start: r.place(first).start, end: r.place(r.p - 1).end }), markdown: false }
+}
+
+fn UseReader.property(mut r: UseReader) -> UseProperty fails { Fault } {
+    let key = r.p
+    if !is_use_key(r.name()) { fail r.no_alternative("IDENTIFIER|PLAIN_STRING") }
+    r.p += 1
+    r.take("COLON")?
+    let value = r.p
+    let kind = r.name()
+    if !is_use_key(kind) && !(kind is "TRUE" | "FALSE") { fail r.no_alternative("IDENTIFIER|PLAIN_STRING|TRUE|FALSE") }
+    r.p += 1
+    let place = r.content(key)
+    UseProperty { key: r.slice(place), value: r.slice(r.content(value)), yes: if is_use_key(kind) { .None } else { .Some(kind == "TRUE") }, place }
+}
+
+/// Whether another property follows. A comma or line breaks before the closing brace do not count, but Chevrotain looks only three tokens ahead,
+/// so a comma and two line breaks, or three line breaks, are taken for a separator and the brace after them is then an error.
+fn UseReader.separator_ahead(r: UseReader) -> bool {
+    let a = r.name()
+    if !(a is "COMMA" | "NEWLINE") { return false }
+    let b = r.name(1)
+    if is_use_key(b) { return true }
+    if a == "NEWLINE" && b == "COMMA" { return true }
+    if b != "NEWLINE" { return false }
+    let c = r.name(2)
+    c == "NEWLINE" || is_use_key(c) || a == "NEWLINE" && c == "COMMA"
+}
+
+fn UseReader.skip_lines(mut r: UseReader) { while r.sees("NEWLINE") { r.p += 1 } }
+
+fn UseReader.metadata(mut r: UseReader) -> Vec<UseProperty> fails { Fault } {
+    r.take("METADATA_START")?
+    let out: Vec<UseProperty> = []
+    r.skip_lines()
+    if is_use_key(r.name()) {
+        out.push(r.property()?)
+        while r.separator_ahead() {
+            r.skip_lines()
+            if r.sees("COMMA") { r.p += 1 }
+            r.skip_lines()
+            out.push(r.property()?)
+        }
+        if r.sees("COMMA") { r.p += 1 }
+        r.skip_lines()
+    }
+    r.take("RBRACE")?
+    out
+}
+
+/// `:::` and class names after it.
+fn UseReader.class_suffix(mut r: UseReader) -> Vec<str> fails { Fault } {
+    let out: Vec<str> = []
+    if !r.sees("CLASS_SEPARATOR") { return out }
+    loop {
+        r.p += 1
+        let k = r.take("IDENTIFIER")?
+        out.push(r.text(k))
+        if !r.sees("COMMA") { break }
+    }
+    out
+}
+
+/// An id with an optional label in parentheses or brackets, or a string that stands for both.
+fn UseReader.named(mut r: UseReader, brackets: bool) -> UseItem fails { Fault } {
+    let k = r.p
+    if !is_one_of(USE_NAMES, r.name()) { fail r.no_alternative(USE_NAMES) }
+    r.p += 1
+    let label = r.token_label(k)
+    if r.marks[k].name != "IDENTIFIER" {
+        let id = rx("\\W").replace_all(label.text, "_")
+        return UseItem { named: UseNamed { id, label, place: r.content(k), generated: true } }
+    }
+    let shape = if r.sees("LPAREN") { "ellipse" } else if brackets && r.sees("LBRACKET") { "rect" } else { "" }
+    if !shape.is_empty() {
+        r.p += 1
+        label = r.label()?
+        r.take(if shape == "ellipse" { "RPAREN" } else { "RBRACKET" })?
+    }
+    UseItem { named: UseNamed { id: r.text(k), label, place: r.place(k), generated: false }, shape }
+}
+
+fn UseReader.element(mut r: UseReader, actor: bool) -> UseItem fails { Fault } {
+    let item = r.named(!actor)?
+    item.actor = actor
+    item.parent = r.parent
+    if actor { item.shape = "" }
+    let described = r.sees("METADATA_START")
+    if described { item.metadata = r.metadata()? }
+    if r.sees("STEREOTYPE_START") {
+        r.p += 1
+        let text = r.take("STEREOTYPE_TEXT")?
+        r.take("STEREOTYPE_END")?
+        item.stereotype = trim(r.text(text))
+    }
+    item.classes = r.class_suffix()?
+    item.explicit = !item.shape.is_empty() || described || !item.stereotype.is_empty()
+    item
+}
+
+/// Whether a label and then one of the operators that can close it come next.
+fn UseReader.labeled_right(r: UseReader, any_end: bool) -> bool {
+    let k = r.p
+    while is_label_text(r.marks[k].name) || r.marks[k].name is "PLAIN_STRING" | "MARKDOWN_STRING" { k += 1 }
+    if k == r.p { return false }
+    let close = r.marks[k].name.clone()
+    close == "MARKERLESS_SOLID" || any_end && close is "FORWARD_SOLID" | "FORWARD_CIRCLE" | "FORWARD_CROSS"
+}
+
+/// Each dash beyond the second asks for one more rank between the two ends.
+fn UseReader.minimum_length(r: UseReader, k: u64) -> u64 {
+    let dashes = r.marks[k].text.len() - (if r.marks[k].name == "MARKERLESS_SOLID" { 0 } else { 1 })
+    if dashes > 2 { dashes - 1 } else { 1 }
+}
+
+/// What a relationship starts as, before its target is read.
+priv fn relation_from(source: UseItem, declares: bool, start: u64) -> UseRelationDraft {
+    let none = Extent { start, end: start }
+    let end = use_end(source, declares)
+    UseRelationDraft { source: end.clone(), target: end, place: none, id_place: none }
+}
+
+priv fn use_end(item: UseItem, declares: bool) -> UseEnd { UseEnd { named: item.named.clone(), declares, classed: !item.classes.is_empty() } }
+
+/// The operator of a relationship, with its label where the operator holds one.
+fn UseReader.operator(mut r: UseReader, mut out: UseRelationDraft) fails { Fault } {
+    let k = r.p
+    let kind = r.name()
+    if !is_one_of(USE_ARROWS, kind) { fail r.no_alternative(USE_ARROWS) }
+    r.p += 1
+    let short = r.marks[k].text.len()
+    match kind {
+        "DEPENDENCY_ARROW" => {
+            r.take("COLON")?
+            if !(r.name() is "INCLUDE" | "EXTEND") { fail r.no_alternative("INCLUDE|EXTEND") }
+            out.kind = if r.sees("INCLUDE") { Relation.Include } else { Relation.Extend }
+            r.p += 1
+        }
+        "GENERALIZATION" => out.kind = Relation.Generalization
+        "FORWARD_SOLID" => out.minlen = r.minimum_length(k)
+        "BACKWARD_SOLID" => {
+            out.arrow = UseArrow.Back
+            // Only the shortest operator can open a label: `A <-- label -- B`.
+            if short == 3 && r.labeled_right(false) {
+                out.label = .Some(r.label()?)
+                k = r.take("MARKERLESS_SOLID")?
+            }
+            out.minlen = r.minimum_length(k)
+        }
+        "MARKERLESS_SOLID" => {
+            out.arrow = UseArrow.Line
+            if short == 2 && r.labeled_right(true) {
+                out.label = .Some(r.label()?)
+                k = r.p
+                match r.name() {
+                    "FORWARD_SOLID" => out.arrow = UseArrow.Solid
+                    "FORWARD_CIRCLE" => out.arrow = UseArrow.Circle
+                    "FORWARD_CROSS" => out.arrow = UseArrow.Cross
+                    "MARKERLESS_SOLID" => {}
+                    _ => fail r.no_alternative("FORWARD_SOLID|MARKERLESS_SOLID|FORWARD_CIRCLE|FORWARD_CROSS")
+                }
+                r.p += 1
+            }
+            if out.arrow is .Solid | .Line { out.minlen = r.minimum_length(k) }
+        }
+        "FORWARD_CIRCLE" => out.arrow = UseArrow.Circle
+        "FORWARD_CROSS" => out.arrow = UseArrow.Cross
+        _ => {
+            out.arrow = if kind == "BACKWARD_CIRCLE" { UseArrow.CircleBack } else { UseArrow.CrossBack }
+            if r.labeled_right(false) {
+                out.label = .Some(r.label()?)
+                let _ = r.take("MARKERLESS_SOLID")?
+            }
+        }
+    }
+}
+
+/// The rest of a relationship after its source, with its target's declaration.
+fn UseReader.relation(mut r: UseReader, source: UseItem, declares: bool) -> (UseRelationDraft, UseItem) fails { Fault } {
+    let start = r.place(r.p).start
+    let out = relation_from(source, declares, start)
+    if r.sees("IDENTIFIER") && r.name(1) == "AT" {
+        out.id = .Some(r.text(r.p))
+        out.id_place = r.place(r.p)
+        r.p += 2
+    }
+    r.operator(mut out)?
+    let target = r.element(false)?
+    out.target = use_end(target, target.explicit)
+    out.place = Extent { start, end: r.place(r.p - 1).end }
+    (out, target)
+}
+
+fn UseReader.starts_relation(r: UseReader) -> bool { r.sees("IDENTIFIER") || is_one_of(USE_ARROWS, r.name()) }
+
+fn UseReader.keep(mut r: UseReader, move relation: UseRelationDraft, move target: UseItem) {
+    if target.explicit { r.out.elements.push(target) }
+    r.out.relations.push(relation)
+}
+
+/// `actor A, B` declares several actors; at the top level `actor A --> B` declares one and relates it.
+fn UseReader.actors(mut r: UseReader, top: bool) fails { Fault } {
+    r.p += 1
+    let items: Vec<UseItem> = [r.element(true)?]
+    while r.sees("COMMA") {
+        r.p += 1
+        items.push(r.element(true)?)
+    }
+    if top && items.len() == 1 && r.starts_relation() {
+        let (relation, target) = r.relation(items[0], true)?
+        r.line_end()?
+        r.out.elements.push(items[0].clone())
+        r.keep(relation, target)
+        return
+    }
+    r.line_end()?
+    for item in items { r.out.elements.push(item.clone()) }
+}
+
+fn UseReader.entity(mut r: UseReader, top: bool) fails { Fault } {
+    let source = r.element(false)?
+    if top && r.starts_relation() {
+        let (relation, target) = r.relation(source, source.explicit)?
+        r.line_end()?
+        if source.explicit { r.out.elements.push(source) }
+        r.keep(relation, target)
+        return
+    }
+    r.line_end()?
+    if source.shape.is_empty() { source.shape = "ellipse" }
+    r.out.elements.push(source)
+}
+
+fn UseReader.boundary(mut r: UseReader) fails { Fault } {
+    r.p += 1
+    let item = r.named(true)?
+    let described = r.sees("METADATA_START")
+    let properties = if described { r.metadata()? } else { [] }
+    let classes = r.class_suffix()?
+    r.line_end()?
+    r.parent = r.out.boundaries.len()
+    r.out.boundaries.push(UseBoundaryDraft { named: item.named.clone(), classes })
+    while r.name() is "NEWLINE" | "COMMENT" | "ACTOR" | "IDENTIFIER" | "PLAIN_STRING" | "MARKDOWN_STRING" { r.line(false)? }
+    r.parent = NONE
+    r.take("END")?
+    r.line_end()?
+    if described { r.out.metadata.push(UseMetadataDraft { target: UseTarget { id: item.named.id.clone(), place: item.named.place }, properties }) }
+}
+
+fn UseReader.style(mut r: UseReader) -> str fails { Fault } {
+    let first = r.p
+    if r.sees("MARKERLESS_SOLID") {
+        r.p += 1
+        if !is_use_word(r.name()) { fail r.mismatch("WORD") }
+    } else if !is_use_word(r.name()) && !r.sees("CSS_IDENTIFIER") {
+        fail r.no_alternative("WORD|CSS_IDENTIFIER|MARKERLESS_SOLID")
+    }
+    r.p += 1
+    r.take("COLON")?
+    let value = r.p
+    while is_use_word(r.name()) || is_one_of(USE_STYLE_PARTS, r.name()) { r.p += 1 }
+    if r.p == value {
+        fail r.wrong("Expecting: expecting at least one iteration which starts with one of these possible Token sequences::\n  <[${USE_STYLE_PARTS.replace("|", "] ,[")}]>\nbut found: '${r.text(r.p)}'")
+    }
+    // The value is taken from the source, so the spaces inside `1px solid red` survive.
+    r.slice(Extent { start: r.place(first).start, end: r.place(r.p - 1).end }).replace("\\,", ",")
+}
+
+fn UseReader.styles(mut r: UseReader) -> Vec<str> fails { Fault } {
+    let out: Vec<str> = [r.style()?]
+    while r.sees("COMMA") {
+        r.p += 1
+        out.push(r.style()?)
+    }
+    out
+}
+
+fn UseReader.identifiers(mut r: UseReader) -> Vec<UseTarget> fails { Fault } {
+    let out: Vec<UseTarget> = []
+    loop {
+        let k = r.take("IDENTIFIER")?
+        out.push(UseTarget { id: r.text(k), place: r.place(k) })
+        if !r.sees("COMMA") { break }
+        r.p += 1
+    }
+    out
+}
+
+priv fn target_ids(targets: [UseTarget]) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in targets { out.push(t.id.clone()) }
+    out
+}
+
+fn UseReader.json(mut r: UseReader) fails { Fault } {
+    let start = r.place(r.p).start
+    r.p += 1
+    let literal = r.take("JSON_OBJECT_LITERAL")?
+    let classes = r.class_suffix()?
+    let from = skip_blanks(r.src, start + 4)
+    let place = Extent { start: from, end: skip_word(r.src, from) }
+    r.out.jsons.push(UseJsonDraft { id: r.slice(place), place, classes, literal: r.place(literal) })
+}
+
+/// A statement that starts with a name.
+fn UseReader.name_statement(mut r: UseReader) -> bool fails { Fault } {
+    let k = r.p
+    let kind = r.name()
+    let next = r.name(1)
+    if next == "METADATA_START" {
+        if !is_one_of(USE_METADATA_STARTS, r.name(2)) { fail r.no_alternative(statement_sequences()) }
+        r.p += 1
+        let place = r.content(k)
+        let id = r.slice(place)
+        if kind != "IDENTIFIER" { id = rx("\\W").replace_all(id, "_") }
+        let properties = r.metadata()?
+        r.out.metadata.push(UseMetadataDraft { target: UseTarget { id, place }, properties })
+        return true
+    }
+    let follows = is_one_of(USE_FOLLOWS, next) || kind == "IDENTIFIER" && next is "LPAREN" | "LBRACKET"
+    // Mermaid turns away the PlantUML statements people are most likely to try.
+    if !follows || kind == "IDENTIFIER" && std.text.lower(r.text(k)) is "allowmixing" | "newpage" | "package" | "rectangle" | "skinparam" {
+        fail r.no_alternative(statement_sequences())
+    }
+    r.entity(true)?
+    false
+}
+
+/// A statement of the top level; those that aren't given their line's end here have read it themselves.
+fn UseReader.statement(mut r: UseReader) fails { Fault } {
+    let text = r.text(r.p)
+    match r.name() {
+        "ACC_TITLE_LINE" => {
+            r.p += 1
+            r.out.acc.title = trim(text[index_or_end(text, ":", 0) + 1..])
+        }
+        "ACC_DESCR_LINE" => {
+            r.p += 1
+            set_accessible_descr(mut r.out.acc, trim(text[index_or_end(text, ":", 0) + 1..]))
+        }
+        "ACC_DESCR_BLOCK" => {
+            r.p += 1
+            set_accessible_descr(mut r.out.acc, trim(text[index_or_end(text, "{", 0) + 1..text.len() - 1]))
+        }
+        "DIRECTION" => {
+            r.p += 1
+            if !(r.name() is "TD" | "TB" | "BT" | "LR" | "RL") { fail r.no_alternative("TD|TB|BT|LR|RL") }
+            r.out.direction = r.name()
+            r.p += 1
+        }
+        "ACTOR" => return r.actors(true)?
+        "SYSTEM_BOUNDARY" => return r.boundary()?
+        "NOTE" => {
+            r.p += 1
+            r.take("FOR")?
+            let k = r.take("IDENTIFIER")?
+            let label = r.label()?
+            r.out.notes.push(UseNoteDraft { target: UseTarget { id: r.text(k), place: r.place(k) }, label })
+        }
+        "JSON_DECLARATION_START" => r.json()?
+        "CLASS_DEF" => {
+            r.p += 1
+            let ids = r.identifiers()?
+            let styles = r.styles()?
+            for target in ids { r.out.class_defs.push(UseClassDef { id: target.id.clone(), styles: styles.clone() }) }
+        }
+        "CLASS" => {
+            r.p += 1
+            let targets = r.identifiers()?
+            let classes = r.identifiers()?
+            r.out.classes.push(UseClassDraft { targets, classes: target_ids(classes) })
+        }
+        "STYLE" => {
+            r.p += 1
+            let k = r.take("IDENTIFIER")?
+            let styles = r.styles()?
+            r.out.styles.push(UseStyleDraft { target: UseTarget { id: r.text(k), place: r.place(k) }, styles })
+        }
+        _ => if !r.name_statement()? { return }
+    }
+    r.line_end()?
+}
+
+fn UseReader.line(mut r: UseReader, top: bool) fails { Fault } {
+    if r.sees("NEWLINE") {
+        r.p += 1
+    } else if r.sees("COMMENT") {
+        r.p += 1
+        r.line_end()?
+    } else if top {
+        r.statement()?
+    } else if r.sees("ACTOR") {
+        r.actors(false)?
+    } else {
+        r.entity(false)?
+    }
+}
+
+priv fn parse_usecase(text: str, title: str) -> UsecaseDb fails { Fault } {
+    let r = UseReader { src: text[..].clone(), marks: read_usecase_marks(text)?, out: UseDrafts { acc: Accessible {} } }
+    r.take("USECASE")?
+    r.line_end()?
+    while r.name() is "NEWLINE" | "COMMENT" || is_one_of(USE_STATEMENTS, r.name()) || is_one_of(USE_NAMES, r.name()) { r.line(true)? }
+    if !r.sees("EOF") { fail r.wrong("Redundant input, expecting EOF but found: ${r.text(r.p)}") }
+    // The whole text has to be well formed before the JSON in it is looked at, as in Mermaid.
+    let tables: Vec<Vec<JsonRow>> = []
+    for json in r.out.jsons { tables.push(json_rows(r.slice(json.literal), json.literal.start)?) }
+    resolve_usecase(r.out, tables, title)?
+}

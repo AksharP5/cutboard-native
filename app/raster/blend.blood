@@ -1,0 +1,202 @@
+/// Putting color onto pixels: 8 at a time, integers only, the same on every machine.
+namespace raster
+
+priv const RB: u32 = 0x00ff00ff
+priv const HALF: u32 = 0x00800080
+
+/// Pixels are blended as 16-bit lanes, two channels in each half of a pixel: `v & 255` holds red and blue, `v >> 8`
+/// green and alpha.
+@inline(always)
+@overflow(wrap)
+priv fn over255(t: simd<u16, 16>) -> simd<u16, 16> {
+    let t = t + std.simd.u16x16.splat(128)
+    (t + (t >> 8)) >> 8
+}
+
+/// `src` over `dst` with the coverage 0..255 of each pixel in both its lanes.
+@inline(always)
+@overflow(wrap)
+priv fn over8(dst: simd<u16, 16>, src: simd<u16, 16>, src_alpha: simd<u16, 16>, a: simd<u16, 16>) -> simd<u16, 16> {
+    let m = std.simd.u16x16.splat(255)
+    let inv = m - over255(src_alpha * a)
+    let rb = over255((src & m) * a + (dst & m) * inv)
+    let ga = over255((src >> 8) * a + (dst >> 8) * inv)
+    rb | (ga << 8)
+}
+
+/// `over8` for one opaque color, a plain mix.
+@inline(always)
+@overflow(wrap)
+priv fn mix8(dst: simd<u16, 16>, src: simd<u16, 16>, a: simd<u16, 16>) -> simd<u16, 16> {
+    let m = std.simd.u16x16.splat(255)
+    let inv = m - a
+    let rb = over255((src & m) * a + (dst & m) * inv)
+    let ga = over255((src >> 8) * a + (dst >> 8) * inv)
+    rb | (ga << 8)
+}
+
+/// The alpha of each pixel in both its lanes.
+@inline(always)
+@overflow(wrap)
+priv fn alphas(px: simd<u16, 16>) -> simd<u16, 16> {
+    let v = px.to_array()
+    std.simd.u16x16.from_array([
+        v[1], v[1], v[3], v[3], v[5], v[5], v[7], v[7], v[9], v[9], v[11], v[11], v[13], v[13], v[15], v[15],
+    ]) >> 8
+}
+
+/// One pixel in every pair of lanes.
+@inline(always)
+@overflow(wrap)
+priv fn eight(px: u32) -> simd<u16, 16> {
+    let lo = px.to_u16()
+    let hi = (px >> 16).to_u16()
+    std.simd.u16x16.from_array([lo, hi, lo, hi, lo, hi, lo, hi, lo, hi, lo, hi, lo, hi, lo, hi])
+}
+
+/// Values below 65536, each in both lanes of its pixel.
+@inline(always)
+@overflow(wrap)
+priv fn both(a: simd<u32, 8>) -> simd<u16, 16> {
+    let v = a.to_array()
+    std.simd.u16x16.from_array([
+        v[0].to_u16(), v[0].to_u16(), v[1].to_u16(), v[1].to_u16(), v[2].to_u16(), v[2].to_u16(), v[3].to_u16(), v[3].to_u16(),
+        v[4].to_u16(), v[4].to_u16(), v[5].to_u16(), v[5].to_u16(), v[6].to_u16(), v[6].to_u16(), v[7].to_u16(), v[7].to_u16(),
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn halves1(t: u32) -> u32 {
+    let t = t + HALF
+    ((t + ((t >> 8) & RB)) >> 8) & RB
+}
+
+/// All four channels of `px` times `a / 255`.
+@inline(always)
+@overflow(wrap)
+priv fn scale1(px: u32, a: u32) -> u32 { halves1((px & RB) * a) | (halves1(((px >> 8) & RB) * a) << 8) }
+
+@inline(always)
+@overflow(wrap)
+priv fn over1(dst: u32, src: u32, a: u32) -> u32 {
+    let inv = 255 - div255((src >> 24) * a)
+    halves1((src & RB) * a + (dst & RB) * inv) | (halves1(((src >> 8) & RB) * a + ((dst >> 8) & RB) * inv) << 8)
+}
+
+/// Rows of the picture a band draws into: `x0` pixels in, the viewport starts.
+@derive(Copy)
+priv struct Rows { stride: u64, x0: u64 }
+
+/// One color over a run of pixels with the same coverage. `at` is a byte offset.
+@overflow(wrap)
+priv fn fill_run(mut dst: [u8], at: u64, count: u64, src: u32, a: u32) {
+    let color = if a == 255 { src } else { scale1(src, a) }
+    let i = at
+    let end = at + count * 4
+    if color >> 24 == 255 {
+        let v = std.simd.u32x8.splat(color)
+        while i + 32 <= end {
+            std.simd.u32x8.store(v, mut dst, i)
+            i += 32
+        }
+        while i < end {
+            std.bytes.store_u32_le_slice(mut dst, i, color)
+            i += 4
+        }
+        return
+    }
+    let inv = 255 - (color >> 24)
+    let m = std.simd.u16x16.splat(255)
+    let v = eight(color)
+    let k = std.simd.u16x16.splat(inv.to_u16())
+    while i + 32 <= end {
+        let d = std.simd.u16x16.load(dst, i)
+        std.simd.u16x16.store((over255((d & m) * k) | (over255((d >> 8) * k) << 8)) + v, mut dst, i)
+        i += 32
+    }
+    while i < end {
+        std.bytes.store_u32_le_slice(mut dst, i, scale1(std.bytes.load_u32_le(dst, i), inv) + color)
+        i += 4
+    }
+}
+
+/// The 8 bytes at `at`, each in both lanes of its pixel.
+@inline(always)
+@overflow(wrap)
+priv fn widen8(xs: [u8], at: u64) -> simd<u16, 16> {
+    let v = xs[at..at + 8]
+    std.simd.u16x16.from_array([
+        v[0].to_u16(), v[0].to_u16(), v[1].to_u16(), v[1].to_u16(), v[2].to_u16(), v[2].to_u16(), v[3].to_u16(), v[3].to_u16(),
+        v[4].to_u16(), v[4].to_u16(), v[5].to_u16(), v[5].to_u16(), v[6].to_u16(), v[6].to_u16(), v[7].to_u16(), v[7].to_u16(),
+    ])
+}
+
+/// One color through per-pixel coverage bytes.
+@overflow(wrap)
+priv fn fill_covered(mut dst: [u8], at: u64, count: u64, src: u32, cover: [u8], from: u64) {
+    let i: u64 = 0
+    let v = eight(src)
+    let va = alphas(v)
+    while i + 8 <= count {
+        let word = std.bytes.load_u64_le(cover, from + i)
+        if word == 0xffff_ffff_ffff_ffff && src >> 24 == 255 {
+            std.simd.u16x16.store(v, mut dst, at + i * 4)
+        } else if word != 0 {
+            let d = std.simd.u16x16.load(dst, at + i * 4)
+            std.simd.u16x16.store(over8(d, v, va, widen8(cover, from + i)), mut dst, at + i * 4)
+        }
+        i += 8
+    }
+    while i < count {
+        let a = cover[from + i].to_u32()
+        if a != 0 {
+            let o = at + i * 4
+            std.bytes.store_u32_le_slice(mut dst, o, over1(std.bytes.load_u32_le(dst, o), src, a))
+        }
+        i += 1
+    }
+}
+
+/// A row of premultiplied colors through per-pixel coverage.
+@overflow(wrap)
+priv fn blend_covered(mut dst: [u8], at: u64, count: u64, src: [u8], src_at: u64, cover: [u8], from: u64, blend: Blend) {
+    let i: u64 = 0
+    if blend is .SrcOver {
+        while i + 8 <= count {
+            let d = std.simd.u16x16.load(dst, at + i * 4)
+            let s = std.simd.u16x16.load(src, src_at + i * 4)
+            std.simd.u16x16.store(over8(d, s, alphas(s), widen8(cover, from + i)), mut dst, at + i * 4)
+            i += 8
+        }
+    }
+    while i < count {
+        let a = cover[from + i].to_u32()
+        let s = std.bytes.load_u32_le(src, src_at + i * 4)
+        if a != 0 && s != 0 {
+            let o = at + i * 4
+            let d = std.bytes.load_u32_le(dst, o)
+            let px = match blend {
+                .SrcOver => over1(d, s, a)
+                .DestinationOut => scale1(d, 255 - div255((s >> 24) * a))
+                .Multiply => multiply1(d, scale1(s, a))
+            }
+            std.bytes.store_u32_le_slice(mut dst, o, px)
+        }
+        i += 1
+    }
+}
+
+/// `s * d + s * (1 - da) + d * (1 - sa)` on premultiplied channels.
+@overflow(wrap)
+priv fn multiply1(d: u32, s: u32) -> u32 {
+    let sa = s >> 24
+    let da = d >> 24
+    let px: u32 = 0
+    for shift in [0u32, 8, 16] {
+        let sc = (s >> shift) & 255
+        let dc = (d >> shift) & 255
+        px |= div255(sc * dc + sc * (255 - da) + dc * (255 - sa)) << shift
+    }
+    px | ((sa + da - div255(sa * da)) << 24)
+}

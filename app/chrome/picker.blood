@@ -1,0 +1,510 @@
+/// The colour picker of the styles panel and the menu: a strip of colours at hand, the current colour, and the popup
+/// with the palette. Port of `components/ColorPicker` and `components/TopPicksDnD`; `picker_keys.blood` has its keys.
+namespace chrome
+
+/// `activeColorPickerSectionAtom`: what Tab and the arrow keys go through.
+@derive(Copy, Eq, Show) enum PickerSection { None, Custom, Base, Shades, Hex }
+
+/// Which list of `color_top_picks` a strip shows.
+@derive(Copy, Eq, Show) enum PickSlot { ElementStroke, ElementBackground, BucketFill, StickyNoteStroke, StickyNoteBackground }
+
+pub struct PickerState {
+    /// The picker that is open, to notice when another one opens.
+    priv shown: Option<model.Popup> = .None
+    priv section: PickerSection = .None
+    priv shade: u64 = 0
+    /// The colours of the drawing that the palette does not have, most used first, as they were when it opened.
+    priv customs: Vec<str> = []
+    priv hex: str = ""
+    priv hex_of: str = ""
+    priv error: str = ""
+    /// The chosen colour has yet to get the focus.
+    priv must_focus: bool = false
+    priv strip_menu: Option<geo.Point> = .None
+    priv strip_menu_of: Option<model.Popup> = .None
+}
+
+/// A colour picker as the control it is for has it.
+struct Picker {
+    popup: model.Popup
+    label: str
+    /// `.None` when the selection has several colours.
+    color: Option<str>
+    picks: Vec<str>
+    slot: Option<PickSlot> = .None
+    has_palette: bool = true
+    offers_transparent: bool = true
+}
+
+/// The picker of the canvas.
+fn Parts.canvas_picker(p: Parts, e: editor.Editor) -> Picker {
+    let color = e.state.view_background_color.clone()
+    Picker { popup: .CanvasBackground, label: p.t("labels.canvasBackground"), color: .Some(color), picks: [c.clone() for c in model.DEFAULT_CANVAS_BACKGROUND_PICKS], has_palette: false }
+}
+
+/// The picker for the strokes or, for any other popup, the backgrounds, as the selection and the tool make it.
+fn Parts.picker_for(p: Parts, mut e: editor.Editor, popup: model.Popup, values: editor.StyleValues) -> Picker {
+    match popup {
+        .ElementStroke => {
+            let is_note = e.color_target(.Stroke) is .Sticky
+            let offer = e.color_picks(.Stroke)
+            Picker {
+                popup, label: p.t(if is_note { "labels.textColor" } else { "labels.stroke" }), color: values.stroke_color.clone(), picks: offer.picks.clone()
+                slot: .Some(if is_note { .StickyNoteStroke } else { .ElementStroke }), offers_transparent: offer.offers_transparent
+            }
+        }
+        _ => {
+            let is_bucket = e.state.active_tool.ty is .BucketFill
+            let offer = if is_bucket { e.bucket_fill_picks() } else { e.color_picks(.Background) }
+            let slot: PickSlot = if is_bucket { .BucketFill } else if e.color_target(.Background) is .Sticky { .StickyNoteBackground } else { .ElementBackground }
+            let color: Option<str> = if is_bucket { .Some(bucket_color(e)) } else { values.background_color.clone() }
+            Picker { popup: .ElementBackground, label: p.t("labels.background"), color: move color, picks: offer.picks.clone(), slot: .Some(slot), offers_transparent: offer.offers_transparent }
+        }
+    }
+}
+
+/// `getBucketFillBackgroundColor`: a fill without a color would not show, so green stands in.
+priv fn bucket_color(e: editor.Editor) -> str {
+    let color = e.state.current_item_background_color
+    if model.is_transparent(color) { model.COLOR_GREEN[model.DEFAULT_ELEMENT_BACKGROUND_COLOR_INDEX].clone() } else { color.clone() }
+}
+
+/// The picker whose popup is open.
+fn Parts.open_picker(p: Parts, mut e: editor.Editor) -> Option<Picker> {
+    let popup = e.state.open_popup?
+    if popup is .CanvasBackground { return .Some(p.canvas_picker(e)) }
+    if !(popup is .ElementStroke | .ElementBackground) { return .None }
+    let values = e.style_values()
+    .Some(p.picker_for(mut e, popup, values))
+}
+
+/// Gives the picked color to what the picker is for.
+fn Parts.take_color(mut p: Parts, mut e: editor.Editor, popup: model.Popup, color: str) {
+    let change = editor.ColorChange { color: .Some(color.clone()) }
+    let is_bucket = popup is .ElementBackground && e.state.active_tool.ty is .BucketFill
+    let _ = p.run(mut e, match popup {
+        .ElementStroke => .ChangeStrokeColor(move change)
+        .CanvasBackground => .ChangeViewBackgroundColor(move change)
+        _ => if is_bucket { .ChangeBucketFillBackgroundColor { color: color.clone() } } else { .ChangeBackgroundColor(move change) }
+    })
+}
+
+const PICKER_HOTKEYS: [str; 15] = ["q", "w", "e", "r", "t", "a", "s", "d", "f", "g", "z", "x", "c", "v", "b"]
+
+fn color_of(color: str) -> raster.Color {
+    let c = model.parse_color(color).rounded()
+    if !c.is_valid() || c.a == 0.0 { return CLEAR }
+    raster.Color { r: c.r.to_u8(), g: c.g.to_u8(), b: c.b.to_u8(), a: geo.js.round(c.a * 255.0).to_u8() }
+}
+
+/// The colour as a number, by which the strip knows it. Different spellings of a colour have the same.
+priv fn value_of(color: str) -> u64 {
+    let c = color_of(color)
+    c.r.to_u64() << 24 | c.g.to_u64() << 16 | c.b.to_u64() << 8 | c.a.to_u64()
+}
+
+/// `getColorNameAndShadeFromColor`: where the palette has the colour.
+fn place_in_palette(palette: [model.PaletteColor], color: str) -> Option<(u64, u64)> {
+    for i in 0..palette.len() {
+        if palette[i].shades.find_index({ s => s == color }) is .Some(shade) { return .Some((i, shade)) }
+    }
+    .None
+}
+
+fn place_of(palette: [model.PaletteColor], color: Option<str>) -> Option<(u64, u64)> { place_in_palette(palette, color ?? return .None) }
+
+/// The shade a palette colour shows at, for colours that have shades.
+fn shade_at(color: model.PaletteColor, shade: u64) -> str { color.shades[if color.shades.len() > 1 { shade } else { 0 }].clone() }
+
+/// `getMostUsedCustomColors`.
+priv fn custom_colors(e: editor.Editor, popup: model.Popup, palette: [model.PaletteColor]) -> Vec<str> {
+    let used: Vec<(str, u64)> = []
+    let known: Map<str, u64> = Map.new()
+    for x in e.scene.elements {
+        if x.is_deleted { continue }
+        let color = if popup is .ElementStroke { x.stroke_color } else { x.background_color }
+        if (try known.get(color)).ok() is .Some(i) {
+            used[i].1 += 1
+            continue
+        }
+        if model.is_transparent(color) || place_in_palette(palette, color).is_some() { continue }
+        known.insert(color.clone(), used.len())
+        used.push((color.clone(), 1))
+    }
+    used.sort_by { a, b => b.1.cmp(a.1) }
+    used.truncate(model.MAX_CUSTOM_COLORS_USED_IN_CANVAS)
+    [c.0.clone() for c in used]
+}
+
+/// Shows the strip, unless the panel is a narrow one, and the current colour. Returns a colour that was picked.
+fn describe_picker(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, k: Picker) -> Option<str> {
+    let picked: Option<str> = .None
+    let is_open = e.state.open_popup == .Some(k.popup)
+    let is_narrow = !(p.device.styles_panel is .Full)
+    let strip: u64 = 0
+    let trigger: u64 = 0
+    let is_toggled = false
+    if is_narrow {
+        is_toggled = narrow_swatch(mut p, mut ui, k, is_open)
+        trigger = ui.last()
+    } else {
+        ui.row(key: "picker ${k.label}", w: .Fill, h: .Px(34.0)) { ui =>
+            strip = top_picks(mut p, mut e, mut ui, k, mut picked)
+            ui.row(grow: 1.0, justify: .Center) { ui => ui.separator(length: .Px(16.0), is_upright: true) }
+            is_toggled = ui.swatch(k.label, color_of(k.color ?? ""), key: "current", size: .Trigger, opens: .Some(is_open), is_mixed: k.color is .None)
+            trigger = ui.last()
+            if k.slot.is_some() { if k.color is .Some(color) { ui.drag_onto(strip, value_of(color)) } }
+            if !is_open { ui.tooltip(p.t(if k.popup is .ElementStroke { "labels.showStroke" } else { "labels.showBackground" }), delay: TITLE_DELAY) }
+        }
+    }
+    if is_toggled {
+        e.state.open_popup = if is_open { .None } else { .Some(k.popup) }
+        is_open = !is_open
+    } else if picked.is_some() && !is_open {
+        // Another picker that is open makes way for the one used.
+        if e.state.open_popup is .Some(.ElementStroke | .ElementBackground | .CanvasBackground) {
+            e.state.open_popup = .Some(k.popup)
+            is_open = true
+        }
+    }
+    if is_open {
+        p.picker.open(mut e, k)
+        let device = p.device
+        properties_popover(device, mut ui, trigger, k.label) { ui => picker_popup(mut p, mut e, mut ui, k, strip, mut picked) }
+    } else if p.picker.shown == .Some(k.popup) {
+        p.picker.shown = .None
+    }
+    if picked is .Some(color) { p.picker.hex = color.clone() }
+    picked
+}
+
+/// Forgets the last picker when another opens.
+priv fn PickerState.open(mut s: PickerState, mut e: editor.Editor, k: Picker) {
+    if s.shown == .Some(k.popup) { return }
+    let palette = model.element_color_palette()
+    let place = place_of(palette, k.color)
+    s.shown = .Some(k.popup)
+    s.customs = if k.has_palette { custom_colors(e, k.popup, palette) } else { [] }
+    s.shade = if k.popup is .ElementBackground { model.DEFAULT_ELEMENT_BACKGROUND_COLOR_INDEX } else { model.DEFAULT_ELEMENT_STROKE_COLOR_INDEX }
+    s.section = .Base
+    if place is .Some((i, shade)) {
+        if palette[i].shades.len() > 1 { s.section = .Shades }
+    } else if k.color is .Some(color) {
+        s.section = if s.customs.contains(color) { .Custom } else { .None }
+    }
+    s.hex_of = ""
+    s.error = ""
+    s.must_focus = k.has_palette
+}
+
+/// `TopPicks`. Returns the id of the strip.
+priv fn top_picks(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, k: Picker, mut picked: Option<str>) -> u64 {
+    let values = [value_of(c) for c in k.picks]
+    let is_custom = p.pinned(e, k.slot)
+    let reply = ui.strip("${k.label} top picks", values, widget.StripStyle { gap: gap_of_picks(mut ui, k.picks.len()), is_locked: k.slot is .None }) { ui, i =>
+        let color = k.picks[i]
+        if ui.swatch(color, color_of(color), is_on: k.color == .Some(color.clone())) { picked = .Some(color.clone()) }
+        ui.tooltip(color, delay: TITLE_DELAY)
+        if k.slot.is_some() {
+            if ui.context(ui.last()) is .Some(at) {
+                p.picker.strip_menu = .Some(at)
+                p.picker.strip_menu_of = .Some(k.popup)
+            }
+        }
+    }
+    let id = ui.last()
+    let slot = k.slot ?? return id
+    if reply.moved is .Some((from, to)) {
+        let picks = k.picks.clone()
+        move_item(mut picks, from, to)
+        p.pin_colors(mut e, slot, .Some(move picks))
+    }
+    if reply.placed is .Some((at, value)) {
+        let picks = k.picks.clone()
+        picks[at] = p.color_of_value(k, value)
+        p.pin_colors(mut e, slot, .Some(move picks))
+    }
+    if p.picker.strip_menu_of == .Some(k.popup) {
+        let name = p.t("colorPicker.resetTopPicks")
+        let at = p.picker.strip_menu
+        let stays = ui.context_menu(at, name) { ui => if ui.menu_item(name, disabled: !is_custom) { p.pin_colors(mut e, slot, .None) } }
+        if !stays {
+            p.picker.strip_menu = .None
+            p.picker.strip_menu_of = .None
+        }
+    }
+    id
+}
+
+/// The picks share the width that the rest of the row leaves them, which the last layout tells.
+priv fn gap_of_picks(mut ui: widget.Ui, count: u64) -> f64 {
+    let id = ui.id("measure")
+    ui.block(key: "measure", pin: .Some(widget.Pin { l: 0.0, r: 0.0, t: 0.0 }), h: .Px(0.0))
+    let usual = 5.0
+    if count < 2 { return usual }
+    let .Some(row) = ui.rect(id) else {
+        ui.invalidate()
+        return usual
+    }
+    (row.x2 - row.x1 - 41.0 - 22.0 * count.to_f64()) / (count - 1).to_f64()
+}
+
+/// The spelling of a colour that was dragged, which was on show somewhere.
+priv fn Parts.color_of_value(p: Parts, k: Picker, value: u64) -> str {
+    if k.color is .Some(color) { if value_of(color) == value { return color.clone() } }
+    for color in p.picker.customs { if value_of(color) == value { return color.clone() } }
+    for entry in model.element_color_palette() { for shade in entry.shades { if value_of(shade) == value { return shade.clone() } } }
+    model.rgb_to_hex((value >> 24 & 255).to_f64(), (value >> 16 & 255).to_f64(), (value >> 8 & 255).to_f64(), (value & 255).to_f64() / 255.0)
+}
+
+/// Whether the person chose the colours of the strip.
+priv fn Parts.pinned(p: Parts, e: editor.Editor, slot: Option<PickSlot>) -> bool {
+    let pins = e.state.color_top_picks
+    match slot ?? return false {
+        .ElementStroke => pins.element_stroke.is_some()
+        .ElementBackground => pins.element_background.is_some()
+        .BucketFill => pins.bucket_fill.is_some()
+        .StickyNoteStroke => pins.sticky_note_stroke.is_some()
+        .StickyNoteBackground => pins.sticky_note_background.is_some()
+    }
+}
+
+/// Puts an item in another place, the rest closing up.
+fn move_item<T: std.Clone>(mut list: Vec<T>, from: u64, to: u64) {
+    let item = list[from].clone()
+    let _ = try list.remove(from)
+    let _ = try list.insert(to, move item)
+}
+
+/// Keeps these colours in the strip, or its usual ones.
+priv fn Parts.pin_colors(mut p: Parts, mut e: editor.Editor, slot: PickSlot, move picks: Option<Vec<str>>) {
+    match slot {
+        .ElementStroke => { e.state.color_top_picks.element_stroke = move picks }
+        .ElementBackground => { e.state.color_top_picks.element_background = move picks }
+        .BucketFill => { e.state.color_top_picks.bucket_fill = move picks }
+        .StickyNoteStroke => { e.state.color_top_picks.sticky_note_stroke = move picks }
+        .StickyNoteBackground => { e.state.color_top_picks.sticky_note_background = move picks }
+    }
+    p.commit(mut e)
+}
+
+/// The current colour in the narrow panels, as large as the buttons there. That of the stroke has an icon.
+priv fn narrow_swatch(mut p: Parts, mut ui: widget.Ui, k: Picker, is_open: bool) -> bool {
+    let t = ui.theme
+    let color = k.color ?? ""
+    let side = 32.0
+    let shown = if t.is_dark && !model.is_transparent(color) && k.color.is_some() { model.apply_dark_mode_filter(color) } else { color.clone() }
+    let is_pale = k.color is .None || !model.is_color_dark(color, 240.0)
+    let outline = if t.is_dark { t.gray_80 } else { t.gray_20 }
+    let base = widget.Look { ring: if is_pale { outline } else { CLEAR }, ring_width: if is_pale { 1.0 } else { 0.0 } }
+    let look = widget.Style { base, press: .Some(widget.Look { ring: t.primary, ring_width: 1.0 }), focus: .Some(widget.Look { ring: t.focus_highlight, ring_width: 3.0 }), radii: raster.Radii.all(5.0) }
+    let b = widget.Box { key: "current ${k.label}", name: k.label.clone(), w: .Px(side), h: .Px(side), justify: .Center, style: .Some(look) }
+    let is_clicked = ui.control(b, widget.Control { opens: .Some(is_open) }) { ui =>
+        color_block(mut ui, color_of(shown), if p.device.is_phone() { 1.0 } else { 0.0 })
+        if p.device.is_phone() {
+            let edge = widget.Style { base: widget.Look { border: t.default_border }, border_width: 1.0, radii: raster.Radii.all(5.0) }
+            ui.block(pin: .Some(widget.Pin { l: 0.0, t: 0.0, r: 0.0, b: 0.0 }), style: .Some(edge))
+        }
+        if k.color is .None { ui.icon(widget.Icon.Slash, size: 20.0, ink: t.gray_60) } else if k.popup is .ElementStroke {
+            let ink = if model.is_color_dark(shown, 240.0) { raster.Color.WHITE } else { raster.Color.rgb(17, 17, 17) }
+            ui.icon(widget.Icon.Stroke, size: side, ink: ink)
+        }
+    }
+    if !is_open { ui.tooltip(p.t(if k.popup is .ElementStroke { "labels.showStroke" } else { "labels.showBackground" }), delay: TITLE_DELAY) }
+    is_clicked
+}
+
+/// A square of a colour, or the checkerboard upstream shows for none. That starts inside the edge phones draw.
+priv fn color_block(mut ui: widget.Ui, color: raster.Color, edge: f64) {
+    if color.a > 0 {
+        ui.block(pin: .Some(widget.Pin { l: 0.0, t: 0.0, r: 0.0, b: 0.0 }), style: .Some(widget.Style.fill(color, 5.0)))
+        return
+    }
+    ui.stack(pin: .Some(widget.Pin { l: edge, t: edge, r: edge, b: edge })) { ui => ui.checkers((5.0 - edge).to_f32()) }
+}
+
+priv fn heading(mut ui: widget.Ui, words: str) { ui.row(pad: widget.Pad.xy(8.0, 0.0)) { ui => ui.text(words, size: 12.0) } }
+
+/// `ColorPickerPopupContent`.
+priv fn picker_popup(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, k: Picker, strip: u64, mut picked: Option<str>) {
+    ui.column(w: .Px(184.0), gap: 12.0) { ui =>
+        if k.has_palette {
+            let is_narrow = !(p.device.styles_panel is .Full)
+            if is_narrow { ui.row(pad: widget.Pad.xy(8.0, 0.0)) { ui => ui.text(p.t(if k.popup is .ElementStroke { "labels.stroke" } else { "labels.background" })) } }
+            let palette = model.element_color_palette()
+            let place = place_of(palette, k.color)
+            if place is .Some((i, shade)) { if palette[i].shades.len() > 1 { p.picker.shade = shade } }
+            let list = Swatches { color: k.color.clone(), strip: if k.slot.is_some() && !is_narrow { strip } else { 0 }, has_keys: !p.device.is_phone() }
+            if !p.picker.customs.is_empty() {
+                let title = p.t("colorPicker.mostUsedCustomColors")
+                ui.column(w: .Fill) { ui =>
+                    heading(mut ui, title)
+                    let customs = p.picker.customs.clone()
+                    grid(mut ui, title) { ui => for i in 0..customs.len() {
+                        let is_on = k.color == .Some(customs[i].clone())
+                        if list.swatch(mut p, mut ui, Offer { color: customs[i].clone(), name: "$title ${i + 1}", title: customs[i].clone(), key: "${i + 1}", is_on, section: .Custom }) { picked = .Some(customs[i].clone()) }
+                    } }
+                }
+            }
+            ui.column(w: .Fill) { ui =>
+                heading(mut ui, p.t("colorPicker.colors"))
+                grid(mut ui, p.t("colorPicker.colors")) { ui => for i in 0..palette.len() {
+                    let color = shade_at(palette[i], p.picker.shade)
+                    if !k.offers_transparent && model.is_transparent(color) {
+                        ui.block(w: .Px(30.0), h: .Px(30.0))
+                        continue
+                    }
+                    let name = p.t("colors.${palette[i].name}")
+                    let is_on = if place is .Some((at, _)) { at == i } else { false }
+                    let hex = if color.starts_with("#") { " $color" } else { "" }
+                    let key = PICKER_HOTKEYS[i]
+                    if list.swatch(mut p, mut ui, Offer { color: color.clone(), name: "$name — $key", title: "$name$hex — $key", key: "$key", is_on, section: .Base }) { picked = .Some(color.clone()) }
+                } }
+            }
+            ui.column(w: .Fill) { ui =>
+                heading(mut ui, p.t("colorPicker.shades"))
+                let shaded: Option<(u64, u64)> = place
+                if place is .Some((i, _)) { if palette[i].shades.len() < 2 { shaded = .None } }
+                if shaded is .Some((i, shade)) {
+                    grid(mut ui, p.t("colorPicker.shades")) { ui => for n in 0..palette[i].shades.len() {
+                        let color = palette[i].shades[n]
+                        if list.swatch(mut p, mut ui, Offer { color: color.clone(), name: "Shade ${n + 1}", title: "${palette[i].name} - ${n + 1}", key: "⇧${n + 1}", is_on: n == shade, section: .Shades }) { picked = .Some(color.clone()) }
+                    } }
+                } else {
+                    ui.row(w: .Fill, h: .Px(46.0), justify: .Center) { ui => ui.text(p.t("colorPicker.noShades"), size: 12.0, wrap: true, align: .Center) }
+                }
+            }
+        }
+        ui.column(w: .Fill) { ui =>
+            heading(mut ui, p.t("colorPicker.hexCode"))
+            hex_input(mut p, mut e, mut ui, k, mut picked)
+        }
+        if k.slot is .Some(slot) { if p.device.styles_panel is .Full { top_picks_tip(mut p, mut e, mut ui, k, slot) } }
+        // Nothing of the popup is chosen: its keys work all the same.
+        if p.picker.must_focus && p.picker.section is .None {
+            ui.set_focus(0, false)
+            p.picker.must_focus = false
+        }
+    }
+}
+
+/// The rows of five of the popup.
+priv fn grid(mut ui: widget.Ui, name: str, body: (mut widget.Ui) -> ()) {
+    ui.row(widget.Box { w: .Fill, pad: widget.Pad.all(8.0), gap: 4.0, wrap: true, role: .RadioGroup, name: name.clone() }, body)
+}
+
+/// One of the colours in the popup.
+priv struct Offer { color: str, name: str, title: str, key: str, is_on: bool, section: PickerSection }
+
+priv struct Swatches { color: Option<str>, strip: u64, has_keys: bool }
+
+priv fn Swatches.swatch(s: Swatches, mut p: Parts, mut ui: widget.Ui, o: Offer) -> bool {
+    // Upstream frames every colour of the drawing's own, however dark.
+    let outline = if ui.theme.is_dark { ui.theme.gray_80 } else { ui.theme.gray_20 }
+    let frame: Option<widget.Style> = if o.section is .Custom { .Some(widget.Style { base: widget.Look { ring: outline, ring_width: 1.0 }, radii: raster.Radii.all(6.0) }) } else { .None }
+    let is_clicked = false
+    ui.stack(style: frame) { ui =>
+        is_clicked = ui.swatch(o.name, color_of(o.color), size: .Large, is_on: o.is_on, hotkey: if s.has_keys { o.key.clone() } else { "" }, roves: true)
+        ui.tooltip(o.title, delay: TITLE_DELAY)
+        if s.strip != 0 { ui.drag_onto(s.strip, value_of(o.color)) }
+        if o.is_on && p.picker.section == o.section { focus_when_there(mut ui, mut p.picker.must_focus, ui.last(), p.clicked_with is .None) }
+    }
+    if is_clicked { p.picker.section = o.section }
+    is_clicked
+}
+
+/// `ColorInput`.
+priv fn hex_input(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, k: Picker, mut picked: Option<str>) {
+    let t = ui.theme
+    let current = k.color ?? ""
+    if p.picker.hex_of != current || p.picker.hex_of.is_empty() && !current.is_empty() {
+        p.picker.hex_of = current.clone()
+        p.picker.hex = current.clone()
+    }
+    let has_error = !p.picker.error.is_empty()
+    let edge = if has_error { t.danger } else { t.default_border }
+    let is_inside = ui.is_focused_inside(ui.id("hex"))
+    let ring = if !is_inside { CLEAR } else if has_error { t.danger } else { t.primary_darkest }
+    let look = widget.Style { base: widget.Look { border: edge, ring, ring_width: 1.0 }, border_width: 1.0, radii: raster.Radii.all(8.0) }
+    ui.column(w: .Fill, gap: 4.0) { ui =>
+        ui.row(key: "hex", pad: widget.Pad.xy(0.0, 0.0), w: .Fill) { ui => ui.row(w: .Fill, pad: widget.Pad.all(8.0)) { ui =>
+            ui.row(w: .Fill, h: .Px(34.0), pad: widget.Pad { l: 12.0, r: if p.device.is_phone() { 28.0 } else { 8.0 } }, style: .Some(look)) { ui =>
+                ui.row(pad: widget.Pad { l: 4.0, r: 12.0 }) { ui => ui.text("#", size: 16.0) }
+                let text = without_hash(p.picker.hex)
+                let reply = ui.field(k.label, mut text, key: "hex field", w: .Fill, h: .Px(32.0), size: 14.0, spacing: 0.4, ink: t.text_primary, placeholder: p.t("colorPicker.color"), placeholder_ink: t.gray_50)
+                if reply.changed { p.type_hex(text, mut picked) }
+                if reply.entered { p.picker.section = .Hex }
+                if reply.left {
+                    p.picker.hex_of = ""
+                    p.picker.error = ""
+                }
+                if p.picker.section is .Hex { focus_when_there(mut ui, mut p.picker.must_focus, reply.id, false) }
+                if !p.device.is_phone() {
+                    ui.row(pad: widget.Pad { l: 8.0, r: 6.0 }) { ui => ui.separator(length: .Px(20.0), is_upright: true) }
+                    eye_dropper_button(mut p, mut e, mut ui, k)
+                }
+            }
+        } }
+        if has_error { ui.row(w: .Fill, pad: widget.Pad { l: 8.0, r: 8.0, b: 4.0 }) { ui => ui.text(p.picker.error, size: 12.0, line: 15.6, ink: t.danger, wrap: true, role: .Alert) } }
+    }
+}
+
+/// `changeColor`: every keystroke that makes a colour is taken at once.
+priv fn Parts.type_hex(mut p: Parts, typed: str, mut picked: Option<str>) {
+    let value = std.text.lower(typed).trim()
+    p.picker.hex = value.clone()
+    if value.is_empty() {
+        p.picker.error = ""
+        return
+    }
+    if model.normalize_input_color(value) is .Some(color) {
+        p.picker.error = ""
+        picked = .Some(color)
+        return
+    }
+    let digits = without_hash(value)
+    let is_hex = !digits.is_empty() && std.text.skip_bytes(digits, 0, { b => b >= '0' && b <= '9' || b >= 'a' && b <= 'f' }) == digits.len()
+    p.picker.error = p.t(if is_hex { "colorPicker.invalidHexLength" } else { "colorPicker.invalidColor" })
+}
+
+priv fn without_hash(color: str) -> str { if color.starts_with("#") { "${color[1..]}" } else { color.clone() } }
+
+priv fn eye_dropper_button(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, k: Picker) {
+    let t = ui.theme
+    let is_on = p.eye.is_some()
+    let base = if is_on { widget.Look { ink: t.primary, fill: t.primary_light } } else { widget.Look { ink: t.icon_fill } }
+    let look = widget.Style { base, hover: .Some(if is_on { base } else { widget.Look { fill: t.button_hover_bg, ..base } }), radii: raster.Radii.all(8.0) }
+    let name = p.t("labels.eyeDropper")
+    let title = "$name — I or Alt "
+    if ui.control(widget.Box { name: title.clone(), w: .Px(28.0), h: .Px(28.0), justify: .Center, style: .Some(look) }, widget.Control { checked: .Some(is_on), focus: false }, { ui => ui.icon(widget.Icon.EyeDropper, size: 20.0) }) {
+        p.toggle_eye_dropper(mut e, k.popup)
+    }
+    ui.tooltip(title, delay: TITLE_DELAY)
+}
+
+/// `TopPicksTip`, with a way back to the usual colours once they are changed.
+priv fn top_picks_tip(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, k: Picker, slot: PickSlot) {
+    if tip(mut p, mut ui, p.t("colorPicker.topPicksTip"), p.t("colorPicker.resetTopPicks"), p.pinned(e, .Some(slot))) { p.pin_colors(mut e, slot, .None) }
+}
+
+/// A small hint that may end in a link which takes the changes back. Returns whether that was clicked.
+fn tip(mut p: Parts, mut ui: widget.Ui, words: str, title: str, can_reset: bool, icon: Option<widget.Icon> = .None) -> bool {
+    let t = ui.theme
+    let is_reset = false
+    ui.row(w: .Fill, pad: widget.Pad.xy(8.0, 0.0), wrap: can_reset, line_gap: 0.0) { ui =>
+        if icon is .Some(i) { ui.row(h: .Px(15.4), pad: widget.Pad { r: 4.0 }) { ui => ui.icon(i, size: 13.2, ink: t.gray_60) } }
+        if !can_reset {
+            ui.text(words, size: 11.0, line: 15.4, ink: t.gray_60, wrap: true)
+            return
+        }
+        // Word by word, so that the link follows the last one on its line.
+        for word in words.split(" ") { ui.text("$word ", size: 11.0, line: 15.4, ink: t.gray_60) }
+        ui.text("· ", size: 11.0, line: 15.4, ink: t.gray_60)
+        let base = widget.Look { ink: t.primary }
+        let look = widget.Style { base, focus: .Some(widget.Look { ring: t.focus_highlight, ring_width: 2.0, ..base }), radii: raster.Radii.all(2.0) }
+        let name = p.t("buttons.reset")
+        is_reset = ui.control(widget.Box { name: name.clone(), style: .Some(look) }, widget.Control {}, { ui => ui.text(name, size: 11.0, line: 15.4, is_hidden: true) })
+        ui.tooltip(title, delay: TITLE_DELAY)
+    }
+    is_reset
+}

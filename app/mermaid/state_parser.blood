@@ -1,0 +1,203 @@
+/// Reads a state diagram's statements. Port of Pele's `diagrams/state/parser.ts`.
+namespace mermaid
+
+const STATE_STATEMENT: str = "'NL', 'ID', 'HIDE_EMPTY', 'scale', 'COMPOSIT_STATE', 'STATE_DESCR', 'FORK', 'JOIN', 'CHOICE', 'CONCURRENT', 'note', 'acc_title', 'acc_descr', 'acc_descr_multiline_value', 'CLICK', 'classDef', 'style', 'class', 'direction_tb', 'direction_bt', 'direction_rl', 'direction_lr', 'EDGE_STATE'"
+
+/// `doc` is the document being read, and `outer` those around it.
+struct StateParser { c: Cursor<StateToken>, error: str, db: StateDb, doc: u64 = 0, outer: Vec<u64> = [] }
+
+fn StateParser.wrong(p: StateParser, expected: str) -> Fault {
+    if p.c.kind() is .Error && !p.error.is_empty() { return plain_fault(p.error) }
+    p.c.wrong(expected)
+}
+
+fn StateParser.expect(mut p: StateParser, kind: StateToken) -> str fails { Fault } {
+    if p.c.kind() != kind { fail p.wrong("'${grammar_name("$kind")}'") }
+    p.c.take()
+}
+
+fn StateParser.add(mut p: StateParser, move stmt: StateStmt) { p.db.docs[p.doc].push(stmt) }
+
+/// A statement without effect. The grammar drops one whose text is the one it uses for a blank line.
+fn StateParser.add_text(mut p: StateParser, text: str) { if text != "nl" { p.add(.Text) } }
+
+fn StateParser.add_state(mut p: StateParser, move item: StateItem) { p.add(.State(p.db.add_item(move item))) }
+
+fn StateParser.open(mut p: StateParser, id: str, description: str) {
+    p.c.i += 1
+    p.db.docs.push([])
+    let inner = p.db.docs.len() - 1
+    p.add_state(StateItem { id: id.clone(), kind: "default", description: if description.is_empty() { [] } else { [description.clone()] }, doc: inner })
+    p.outer.push(p.doc)
+    p.doc = inner
+}
+
+fn StateParser.id_statement(mut p: StateParser) -> StateItem fails { Fault } {
+    if !(p.c.kind() is .Id | .EdgeState) { fail p.wrong("'ID', 'EDGE_STATE'") }
+    let item = StateItem { id: trim(p.c.take()), kind: "default" }
+    if p.c.eat(.StyleSeparator) { item.classes.push(trim(p.expect(.Id)?)) }
+    item
+}
+
+/// A description after a colon.
+fn StateParser.after_colon(mut p: StateParser) -> str {
+    let text = p.c.take()
+    if text.starts_with(":") { trim(text[1..]) } else { trim(text) }
+}
+
+fn StateParser.state_or_relation(mut p: StateParser) fails { Fault } {
+    let first = p.id_statement()?
+    if p.c.kind() is .Descr {
+        let text = p.after_colon()
+        if !text.is_empty() { first.description.push(text) }
+        p.add_state(first)
+        return
+    }
+    if !p.c.eat(.Connector) {
+        p.add_state(first)
+        return
+    }
+    let second = p.id_statement()?
+    let title = if p.c.kind() is .Descr { p.after_colon() } else { "" }
+    let a = p.db.add_item(first)
+    let b = p.db.add_item(second)
+    p.add(.Relation(a, b, title))
+}
+
+fn StateParser.described_state(mut p: StateParser) fails { Fault } {
+    let description = p.c.take()
+    p.expect(.As)?
+    let id = p.expect(.Id)?
+    if p.c.kind() is .StructStart {
+        p.open(id, description)
+        return
+    }
+    let item = StateItem { id: id.clone(), kind: "default" }
+    let text = trim(description)
+    if id.contains(":") {
+        let parts = split(id, ":")
+        item.id = parts[0].clone()
+        item.description = [text, parts[1].clone()]
+        item.parted = true
+    } else if !text.is_empty() {
+        item.description.push(text)
+    }
+    p.add_state(item)
+}
+
+fn StateParser.note(mut p: StateParser) fails { Fault } {
+    let word = p.c.take()
+    let left = p.c.kind() is .LeftOf
+    if left || p.c.kind() is .RightOf {
+        p.c.i += 1
+        let id = trim(p.expect(.Id)?)
+        p.add_state(StateItem { id, note: .Some(StateNote { left, text: trim(p.expect(.NoteText)?) }) })
+        return
+    }
+    if !p.c.eat(.NoteText) { fail p.wrong("'NOTE_TEXT', 'left_of', 'right_of'") }
+    p.expect(.As)?
+    p.expect(.Id)?
+    p.add_text(word)
+}
+
+fn StateParser.click(mut p: StateParser) fails { Fault } {
+    p.c.i += 1
+    let id = p.id_statement()?.id
+    let url = ""
+    let tooltip = ""
+    if p.c.eat(.Href) {
+        url = p.expect(.String)?
+    } else {
+        if !(p.c.kind() is .String) { fail p.wrong("'STRING', 'HREF'") }
+        url = p.c.take()
+        tooltip = p.expect(.String)?
+    }
+    p.expect(.Nl)?
+    p.add(.Click(id, url, tooltip))
+}
+
+/// Two texts after a keyword.
+fn StateParser.pair(mut p: StateParser, ids: StateToken, value: StateToken) -> (str, str) fails { Fault } {
+    p.c.i += 1
+    let first = trim(p.expect(ids)?)
+    (first, trim(p.expect(value)?))
+}
+
+fn StateParser.statement(mut p: StateParser) fails { Fault } {
+    let t = p.c.kind()
+    match t {
+        .Nl => p.c.i += 1
+        .Id | .EdgeState => p.state_or_relation()?
+        .HideEmpty => p.add_text(p.c.take())
+        .ScaleKw => {
+            let word = p.c.take()
+            p.expect(.Width)?
+            p.add_text(word)
+        }
+        .CompositState => {
+            let id = p.c.take()
+            if p.c.kind() is .StructStart { p.open(id, "") } else { p.add_text(id) }
+        }
+        .StateDescr => p.described_state()?
+        .Fork => p.add_state(StateItem { id: p.c.take(), kind: "fork" })
+        .Join => p.add_state(StateItem { id: p.c.take(), kind: "join" })
+        .Choice => p.add_state(StateItem { id: p.c.take(), kind: "choice" })
+        .Concurrent => {
+            p.c.i += 1
+            p.add_state(StateItem { id: p.db.divider_id(), kind: "divider" })
+        }
+        .NoteKw => p.note()?
+        .DirectionTb | .DirectionBt | .DirectionRl | .DirectionLr => {
+            p.c.i += 1
+            p.add(.Dir(match t {
+                .DirectionTb => "TB"
+                .DirectionBt => "BT"
+                .DirectionRl => "RL"
+                _ => "LR"
+            }))
+        }
+        .AccTitle => {
+            p.c.i += 1
+            p.db.acc.title = trim(p.expect(.AccTitleValue)?)
+            p.add_text(p.db.acc.title)
+        }
+        .AccDescr | .AccDescrMultilineValue => {
+            if t is .AccDescr { p.c.i += 1 }
+            let value = trim(if t is .AccDescr { p.expect(.AccDescrValue)? } else { p.c.take() })
+            set_accessible_descr(mut p.db.acc, value)
+            p.add_text(value)
+        }
+        .Click => p.click()?
+        .ClassDefKw => {
+            let (id, styles) = p.pair(.ClassdefId, .ClassdefStyleopts)?
+            p.add(.ClassDef(id, styles))
+        }
+        .StyleKw => {
+            let (ids, styles) = p.pair(.StyleIds, .StyledefStyleopts)?
+            p.add(.Style(ids, styles))
+        }
+        .ClassKw => {
+            let (ids, name) = p.pair(.ClassentityIds, .Styleclass)?
+            p.add(.ApplyClass(ids, name))
+        }
+        .StructStop => {
+            if p.outer.is_empty() { fail p.wrong("'$$end', $STATE_STATEMENT") }
+            p.c.i += 1
+            p.doc = p.outer[p.outer.len() - 1]
+            p.outer.truncate(p.outer.len() - 1)
+        }
+        _ => fail p.wrong(if p.outer.is_empty() { "'$$end', $STATE_STATEMENT" } else { "'STRUCT_STOP', $STATE_STATEMENT" })
+    }
+}
+
+fn parse_state(source: str, title: str) -> StateDb fails { Fault } {
+    let l = tokenize_state(source)
+    let p = StateParser { c: Cursor { t: l.s.out, invalid: .Error }, error: l.error, db: StateDb { title: title.clone() } }
+    while p.c.eat(.Nl) {}
+    if !p.c.eat(.Sd) { fail p.wrong("'NL', 'SD'") }
+    while !(p.c.kind() is .End) || !p.outer.is_empty() { p.statement()? }
+    p.db.translate()
+    p.db.extract()
+    p.db.graph = build_state_graph(p.db)?
+    p.db
+}

@@ -1,0 +1,189 @@
+/// The asset catalogue: images with where they came from, shared by all drawings. Each is a picture and a JSON record
+/// named after its id.
+namespace service
+
+fn Places.assets(p: Places) -> str { join(p.data, "assets") }
+
+priv fn is_asset_id(name: str) -> bool {
+    if name.len() != 32 { return false }
+    let bytes: [u8] = name
+    bytes.all({ b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') })
+}
+
+/// The record of an asset with the `path` of its picture.
+priv fn read_asset(places: Places, id: str) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    let missing = failure("NOT_FOUND", "Unknown asset: $id. asset_list names them.")
+    if !is_asset_id(id) { fail missing }
+    let text = std.sys.Fs.read_text(join(places.assets(), "$id.json")) catch { _ => fail missing }
+    let record = Fields.of(std.json.Value.parse(text) catch { _ => fail failure("INVALID_FILE", "The record of asset $id is damaged.") })
+    let out = (move record).finish()
+    let ending = if text_of_field(out, "mimeType") == data.MIME_SVG { "svg" } else { "png" }
+    let whole = Fields.of(out)
+    whole.set_text("path", join(places.assets(), "$id.$ending"))
+    (move whole).finish()
+}
+
+/// The records of the catalogue, newest first.
+priv fn records_of(places: Places) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = (try std.sys.Fs.list(places.assets())).ok() ?? []
+    let assets: Vec<std.json.Value> = []
+    for entry in entries {
+        if !entry.name.ends_with(".json") || !is_asset_id(entry.name[..entry.name.len() - 5]) { continue }
+        // One that was damaged by something else doesn't hide the others.
+        if (try read_asset(places, entry.name[..entry.name.len() - 5].clone())) is .Ok(asset) { assets.push(asset.clone()) }
+    }
+    assets.sort_by({ a, b => std.Ord.cmp(text_of_field(b, "createdAt"), text_of_field(a, "createdAt")) })
+    assets
+}
+
+/// `asset_list`
+priv fn list_assets(places: Places, mut w: std.json.Writer) needs { std.sys.Fs } {
+    let seen = ""
+    w.key("assets")
+    w.begin_array()
+    for asset in records_of(places) {
+        let text = asset.encode()
+        seen.push(text)
+        w.raw(text) catch { _ => w.null() }
+    }
+    w.end_array()
+    w.field_str("catalogRevision", content_hash(seen))
+}
+
+/// What `asset_import` was asked for: a file of this computer, or an address and where it is from.
+priv fn check_origin(p: std.json.Value) fails { Failure } {
+    if has_field(p, "path") == has_field(p, "assetUrl") { fail invalid("Provide exactly one assetUrl or local path.") }
+    if has_field(p, "path") { return }
+    for name in ["entity", "sourcePageUrl", "rationale"] {
+        if !has_field(p, name) { fail invalid("Remote assets require their canonical entity, sourcePageUrl, and identity rationale.") }
+    }
+}
+
+/// The path and the content of a file for the catalogue.
+priv fn read_asset_file(p: std.json.Value) -> (str, Vec<u8>) needs { std.sys.Fs } fails { Failure } {
+    let path = whole_path(text_of_field(p, "path")) catch { why => fail failure("UNREADABLE", "$why") }
+    if (try std.sys.Fs.stat(path)) is .Ok(found) {
+        if found.kind is .File && found.len > assets.LARGEST_ASSET { fail failure("FILE_TOO_BIG", "Local asset must be an image file of at most 20 MiB.") }
+    }
+    let bytes = read_whole(path)?
+    (path, bytes)
+}
+
+/// Checks a picture, keeps it with where it is from, and returns its id. `path` or `url` is where it was read. The same
+/// picture from the same place is one asset: it keeps its age and what is known about its licence.
+priv fn keep_asset(places: Places, p: std.json.Value, bytes: [u8], path: Option<str>, url: Option<str>, now: f64, mut fonts: typeface.Fonts) -> str
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Failure }
+{
+    find_picture_fonts(mut fonts, places, if assets.is_svg(bytes) { data.MIME_SVG } else { "" }, bytes)
+    let asset = assets.normalize(bytes, assets.Kind.of(text_of_field(p, "kind")), text_if(p, "svgColor"), mut fonts) catch { why => fail failure(why.code, why.message) }
+    let title = text_of_field(p, "title")
+    let entity = text_if(p, "entity") ?? title
+    let page: std.json.Value = if text_if(p, "sourcePageUrl") is .Some(from) { .Str(from) } else { .Null }
+    let source: std.json.Value = if url is .Some(from) { .Str(from.clone()) } else { .Null }
+    let named = asset.bytes.clone()
+    named.append_move(std.bytes.of_str("[${std.json.Value.Str(entity.clone()).encode()},${page.encode()},${source.encode()}]"))
+    let digest = std.crypto.sha256(named)
+    let id = std.enc.hex_str(digest[0..16])
+
+    let record = Fields {}
+    record.set_text("id", id)
+    record.set_text("title", title)
+    record.set_text("entity", entity)
+    record.set("sourcePageUrl", move page)
+    record.set_text("sourceKind", text_of_field(p, "sourceKind"))
+    record.set_text("rationale", text_if(p, "rationale") ?? "Local image supplied by the user or their agent.")
+    for name in ["license", "licenseUrl"] { if text_if(p, name) is .Some(value) { record.set_text(name, value) } }
+    record.set_text("kind", text_of_field(p, "kind"))
+    record.set_text("query", text_of_field(p, "query"))
+    record.set("sourceUrl", move source)
+    if path is .Some(file) { record.set_text("sourcePath", file) }
+    record.set_text("mimeType", asset.mime)
+    record.set_number("width", asset.width)
+    record.set_number("height", asset.height)
+    record.set_flag("hasAlpha", asset.has_alpha)
+    record.set_text("createdAt", iso_time(now))
+    record.set_text("previewDataURL", png_url(asset.preview))
+
+    let lock = take_lock(places.runtime, "assets", true)?
+    let kept = try store_asset(places.assets(), id, asset, p, move record)
+    if move lock is .Some(held) { held.release() }
+    if kept is .Err(why) { fail failure("WRITE_FAILED", "Could not keep the asset: $why") }
+    id
+}
+
+/// Writes only what is different, so that keeping an asset again changes nothing. A picture that was damaged is replaced.
+priv fn store_asset(folder: str, id: str, asset: assets.Asset, p: std.json.Value, move record: Fields) needs { std.sys.Fs } fails { std.sys.IoError } {
+    make_private_folder(folder)?
+    let beside = join(folder, "$id.json")
+    let stored = (try std.sys.Fs.read_text(beside)).ok() ?? ""
+    let known = (try std.json.Value.parse(stored)).ok() ?? std.json.Value.Null
+    if known is .Object { .. } {
+        let differs = ["license", "licenseUrl"].any({ name => has_field(p, name) && has_field(known, name) && text_if(p, name) != text_if(known, name) })
+        if !differs { for name in ["license", "licenseUrl"] { if !record.has(name) { if text_if(known, name) is .Some(value) { record.set_text(name, value) } } } }
+        if text_if(known, "createdAt") is .Some(made) { record.set_text("createdAt", made) }
+    }
+    let picture = join(folder, if asset.mime == data.MIME_SVG { "$id.svg" } else { "$id.png" })
+    let is_whole = if (try std.sys.Fs.read(picture)) is .Ok(there) { there == asset.bytes } else { false }
+    if !is_whole { write_own(picture, asset.bytes)? }
+    let text = (move record).finish().encode()
+    if text != stored { write_own(beside, std.bytes.of_str(text))? }
+}
+
+/// Writes a file that only this person can read, whole or not at all.
+priv fn write_own(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let made = std.sys.AtomicFile.create(path, 0o600)?
+    let written = try made.write_all(bytes)
+    if written is .Err(_) { made.abort() } else { made.commit()? }
+    written?
+}
+
+priv const PNG_URL: str = "data:image/png;base64,"
+priv fn png_url(png: [u8]) -> str { "$PNG_URL${std.enc.base64_str(png, .Standard)}" }
+
+/// The picture of an asset with this record, as a drawing takes it.
+priv fn read_asset_picture(asset: std.json.Value, mut fonts: typeface.Fonts) -> ReadPicture needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let path = text_of_field(asset, "path")
+    let bytes = read_whole(path)?
+    read_picture(mut fonts, path, text_of_field(asset, "mimeType"), bytes)?
+}
+
+/// An asset that was read before the drawing needs it.
+pub struct ReadyAsset { pub id: str, priv picture: ReadPicture }
+
+/// `asset_place`: the picture with its origin in `customData`, so that a drawing says where its images are from.
+priv fn place_asset(mut s: Session, mut e: editor.Editor, id: str, p: std.json.Value, now: f64, mut w: std.json.Writer) needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let asset = read_asset(s.places, id)?
+    let ready = std.mem.take(mut s.ready_asset)
+    let picture = if move ready is .Some(r) && r.id == id { r.picture } else { read_asset_picture(asset, mut e.fonts)? }
+    let origin = Fields.of(asset)
+    for name in ["path", "sourcePath", "previewDataURL"] { origin.drop(name) }
+    let custom = Fields {}
+    custom.set("asset", (move origin).finish())
+    let file_id = picture.file_id.clone()
+    let placed = insert_picture(mut s, mut e, move picture, placement_of(p), .Some((move custom).finish()), now)
+    select_new(mut e, [placed.clone()])
+    write_ids(mut w, "ids", [placed])
+    w.field_str("fileId", file_id)
+    w.key("asset")
+    w.raw(asset.encode()) catch { _ => w.null() }
+}
+
+/// `2026-12-24T18:57:07.000Z`
+priv fn iso_time(now: f64) -> str {
+    let ms = now.to_i64()
+    let days = ms / 86_400_000
+    let rest = ms % 86_400_000
+    // The civil date of a day count, by eras of 400 years that begin in March.
+    let z = days + 719_468
+    let era = z / 146_097
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    let day = doy - (153 * mp + 2) / 5 + 1
+    "${year}-${two(month)}-${two(day)}T${two(rest / 3_600_000)}:${two(rest / 60_000 % 60)}:${two(rest / 1000 % 60)}.${if rest % 1000 < 100 { "0" } else { "" }}${two(rest % 1000)}Z"
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }

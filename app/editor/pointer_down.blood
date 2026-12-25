@@ -1,0 +1,183 @@
+/// A press on the canvas. Port of `handleCanvasPointerDown` and `initialPointerDownState` in `components/App.tsx`.
+namespace editor
+
+/// `maybeCleanupAfterMissingPointerUp`: the release of the last gesture never came, so it is made up for with this
+/// event, or with the one that started it.
+priv fn recover_lost_release(mut e: Editor, event: Option<view Pointer>) {
+    pan_end(mut e, .None)
+    if e.ellipse_arc.is_dragging { ellipse_arc_release(mut e, .None) }
+    if std.mem.take(mut e.press) is .Some(p) {
+        if event is .Some(now) { release_press(mut e, mut p, now, false) } else {
+            let down = p.down.clone()
+            release_press(mut e, mut p, down, false)
+        }
+    }
+    leave_eraser_button(mut e)
+}
+
+priv fn pointer_down(mut e: Editor, event: Pointer) {
+    if !event.mods.ctrl { e.state.is_binding_enabled = e.state.binding_preference is .Enabled }
+    let selected = [e.scene.elements[i].id.clone() for i in e.selection()]
+    // Before a lost release is made up for, which may select what it finishes.
+    let was_selected = e.state.selected_element_ids.clone()
+    let at = e.state.to_scene(event.x, event.y)
+    e.pointers.coords = .Some(at)
+    recover_lost_release(mut e, .Some(event))
+
+    leave_match(mut e)
+    e.ui.shape_switch = false
+    e.state.context_menu = .None
+    e.state.snap_lines.clear()
+    e.state.open_popup = .None
+    touch_pointer_down(mut e, event)
+
+    if event.device is .Touch && e.state.new_element.is_some() { if discard_spike(mut e) { return } }
+    long_press_start(mut e, event)
+    if !e.state.pen_detected && event.device is .Pen {
+        e.state.pen_mode = true
+        e.state.pen_detected = true
+    }
+    if e.pan.is_active() { return }
+    e.pointers.down = .Some(event.clone())
+    e.pointers.down_at = event.at ?? e.now
+    if pan_start(mut e, event) { return }
+
+    e.state.last_pointer_down_with = event.device
+    e.state.cursor_button = .Down
+    if event.button is .Eraser && !e.state.is_eraser_active() {
+        let tool = e.state.active_tool
+        e.state.active_tool = model.update_active_tool(tool, .Eraser, model.ToolOptions { last_active_tool: .Some(.Some(tool.ty)) })
+        pointer_down(mut e, event)
+        e.pointers.erases_with_button = true
+        return
+    }
+    if !(event.button is .Left | .Eraser) || e.touch.pointers.len() > 1 { return }
+
+    let selection = [i for id in selected if e.find(.Some(id.clone())) is .Some(i)]
+    let p = start_press(mut e, event, at, selection)
+    e.state.selected_elements_are_being_dragged = false
+    if text_auto_resize_handle_pointer_down(mut e, selection, at) { return }
+    if ellipse_arc_pointer_down(mut e, selection, at, event) { return }
+    if press_with_tool(mut e, mut p, event, was_selected) { e.press = .Some(move p) }
+}
+
+/// A second finger while the pen tool draws means the first was the start of a pinch: a short stroke is dropped, a
+/// longer one is kept as it is.
+priv fn discard_spike(mut e: Editor) -> bool {
+    let .Some(i) = e.find(e.state.new_element) else { return false }
+    if !(e.scene.elements[i].ty is .Freedraw) { return false }
+    let id = e.scene.elements[i].id.clone()
+    if e.scene.elements[i].points.len() < SPIKE_POINTS { remove_unseen(mut e, id) }
+    e.state.new_element = .None
+    e.state.editing_text_element = .None
+    e.state.suggested_binding = .None
+    e.state.selected_element_ids.remove(id)
+    e.store.schedule(if e.is_linking() { .Eventually } else { .Never })
+    true
+}
+
+priv const SPIKE_POINTS: u64 = 10
+
+/// Takes an element out as if it had never been there: undo does not know about it.
+priv fn remove_unseen(mut e: Editor, id: str) {
+    if e.find(.Some(id.clone())) is .Some(i) {
+        let _ = e.scene.mutate(i, model.ElementUpdate { is_deleted: .Some(true) })
+        e.store.schedule_edit(.Never, e.scene, [i], e.state, 0)
+    }
+    let elements = std.mem.take(mut e.scene.elements)
+    elements.retain { x => x.id != id }
+    e.scene.replace_all_elements(move elements)
+}
+
+/// `initialPointerDownState`.
+priv fn start_press(mut e: Editor, event: Pointer, at: geo.Point, selected: [u64]) -> Press {
+    let is_elbow_first = selected.len() > 0 && e.scene.elements[selected[0]].is_elbow_arrow()
+    let bounds = e.common_bounds(selected)
+    let p = Press {
+        origin: at
+        origin_in_grid: if is_elbow_first { at } else { e.grid_point(at, event.mods) }
+        with_command: event.mods.command()
+        last_coords: at
+        down: event.clone()
+        at: e.now
+        is_live: !e.state.view_mode_enabled || e.is_active_tool_pointer_capturing()
+    }
+    p.drag.origin = at
+    p.resize.bounds = bounds
+    p.resize.center = geo.pt((bounds.x1 + bounds.x2) / 2.0, (bounds.y1 + bounds.y2) / 2.0)
+    p.hit.edited_text = e.duplicate.handed_over_text.clone()
+    p.hit.common_bounding_box = e.is_hitting_common_bounding_box(at, selected)
+    p
+}
+
+/// What the press does with the active tool. `false` when it is over already, without a release to wait for.
+priv fn press_with_tool(mut e: Editor, mut p: Press, event: Pointer, was_selected: Set<str>) -> bool {
+    let tool = e.state.active_tool.ty
+    // Creating an element looks at what is under the pointer with the old selection still in place.
+    // A line drawn click by click stays selected if this click finishes it.
+    let is_placing = tool is .Arrow | .Line && e.state.multi_element.is_some()
+    if !model.is_selection_like_tool(tool) && element_type_of(tool).is_none() && !is_placing { e.clear_selection() }
+    if selection_pointer_down(mut e, mut p, event, was_selected) { return false }
+    let is_kept_from_touch = e.state.pen_mode && event.device is .Touch && !(tool is .Selection | .Lasso | .Text | .Image)
+    if is_kept_from_touch {
+        if !model.is_selection_like_tool(tool) { e.clear_selection() }
+        return false
+    }
+    match tool {
+        .Lasso => press_with_lasso(mut e, mut p, event, was_selected)
+        .Text => text_tool_pointer_down(mut e, mut p, event)
+        .Arrow | .Line => linear_tool_pointer_down(mut e, mut p, event)
+        .Freedraw => freedraw_pointer_down(mut e, mut p, event)
+        .Frame => create_frame(mut e, p, .Frame)
+        .MagicFrame => create_frame(mut e, p, .MagicFrame)
+        .Laser => e.trails.laser.start_path(p.last_coords.x, p.last_coords.y, e.now)
+        .Autoshape => draw_shape_pointer_down(mut e, mut p)
+        .BucketFill => bucket_fill_pointer_down(mut e, p.origin)
+        .Eraser => eraser_start(mut e, p.last_coords)
+        .Hand | .Image => {}
+        .Selection => create_generic(mut e, p, .Selection)
+        .Rectangle | .Diamond | .Ellipse | .StickyNote | .Embeddable => {
+            if element_type_of(tool) is .Some(ty) { create_generic(mut e, p, ty) }
+        }
+    }
+    if element_type_of(tool).is_some() { e.clear_selection() }
+    true
+}
+
+/// The element a tool draws by dragging out a box.
+pub fn element_type_of(tool: model.ToolType) -> Option<model.ElementType> {
+    match tool {
+        .Rectangle => .Some(.Rectangle)
+        .Diamond => .Some(.Diamond)
+        .Ellipse => .Some(.Ellipse)
+        .StickyNote => .Some(.StickyNote)
+        .Embeddable => .Some(.Embeddable)
+        .Frame => .Some(.Frame)
+        .MagicFrame => .Some(.MagicFrame)
+        _ => .None
+    }
+}
+
+priv fn press_with_lasso(mut e: Editor, mut p: Press, event: Pointer, was_selected: Set<str>) {
+    let hit = e.find(p.hit.element)
+    let is_on_selected = if p.hit.element is .Some(id) { was_selected.contains(id) } else { false }
+    let is_forced = event.mods.alt && event.mods.command() && p.resize.handle.is_none()
+    if is_forced || (!p.hit.common_bounding_box && p.resize.handle.is_none() && !is_on_selected) {
+        if !e.trails.lasso.has_current() { lasso_start(mut e, p.origin, event.mods.shift) }
+        // With a mouse, what the lasso selects is dragged with the next press.
+        p.drag.is_blocked = e.ui.form_factor is .Desktop
+    }
+    if !(e.ui.form_factor is .Desktop) && hit is .Some(i) && !is_on_selected {
+        e.add_to_selection([i])
+        p.hit.was_added_to_selection = true
+    }
+}
+
+/// Lets go of the eraser that the end of a pen or a side button switched to.
+priv fn leave_eraser_button(mut e: Editor) {
+    if !e.pointers.erases_with_button { return }
+    e.pointers.erases_with_button = false
+    if !e.state.is_eraser_active() { return }
+    let tool = e.state.active_tool
+    e.state.active_tool = model.update_active_tool(tool, tool.last_active_tool ?? .Selection, model.ToolOptions { last_active_tool: .Some(.None) })
+}

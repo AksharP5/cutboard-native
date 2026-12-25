@@ -1,0 +1,190 @@
+/// What floats beside elements on the canvas: the lock of a locked one that was clicked, the switch between shapes, and
+/// the name of a frame while it is changed. Port of `components/UnlockPopup.tsx`, the panel of
+/// `components/ConvertElementTypePopup.tsx`, and `renderFrameNames` of `components/App.tsx`.
+namespace chrome
+
+/// Where something at `x` of the window goes, whichever way the interface reads.
+fn at_left(ui: widget.Ui, x: f64) -> widget.Pin { if ui.is_rtl { widget.Pin { r: x } } else { widget.Pin { l: x } } }
+
+fn describe_element_popups(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    frame_name(mut p, mut e, mut ui)
+    unlock_popup(mut p, mut e, mut ui)
+    shape_switch(mut p, mut e, mut ui)
+    canvas_buttons(mut p, mut e, mut ui)
+}
+
+priv fn unlock_popup(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let .Some(id) = e.state.active_locked_id else { return }
+    let locked = e.scene.get_elements_from_id(id)
+    if locked.is_empty() { return }
+    let b = shape.get_common_bounds(e.scene, locked)
+    let at = e.state.to_viewport(b.x1, b.y1)
+    let t = ui.theme
+    let base = widget.Look { fill: t.island_bg, ink: t.gray_60 }
+    let look = widget.Style { base, hover: .Some(widget.Look { ink: t.primary, ..base }), focus: .Some(t.focus_ring(base)), radii: raster.Radii.all(8.0), shadow: .Island }
+    let name = p.t("labels.elementLock.unlock")
+    let place = widget.Pin { b: ui.screen().h + 12.0 - at.y, ..at_left(ui, at.x) }
+    let is_clicked = ui.control(widget.Box { key: "unlock", name: name.clone(), pin: .Some(place), pad: widget.Pad.all(12.8), style: .Some(look), cursor: .Pointer }, widget.Control {}) { ui =>
+        ui.icon(widget.Icon.LockedIconFilled, size: 20.0)
+    }
+    ui.tooltip(name, delay: TITLE_DELAY)
+    if !is_clicked { return }
+    e.state.selected_group_ids = shape.select_groups_from_given_elements(e.scene, locked, e.state.editing_group_id)
+    e.state.selected_element_ids.clear()
+    for i in locked { e.state.selected_element_ids.insert(e.scene.elements[i].id.clone()) }
+    e.state.active_locked_id = .None
+    let _ = p.run_named(mut e, .ToggleElementLock)
+}
+
+/// How upstream names a target, which is also what its buttons are called.
+priv fn target_look(target: editor.ShapeTarget) -> (str, widget.Icon) {
+    match target {
+        .Rectangle => ("rectangle", widget.Icon.Rectangle)
+        .Diamond => ("diamond", widget.Icon.Diamond)
+        .Ellipse => ("ellipse", widget.Icon.Ellipse)
+        .Line => ("line", widget.Icon.Line)
+        .SharpArrow => ("sharpArrow", widget.Icon.SharpArrow)
+        .CurvedArrow => ("curvedArrow", widget.Icon.RoundArrow)
+        .ElbowArrow => ("elbowArrow", widget.Icon.ElbowArrow)
+    }
+}
+
+priv fn shape_switch(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    if !e.ui.shape_switch { return }
+    let .Some(at) = e.shape_switch_anchor() else { return }
+    let targets = e.shape_targets()
+    let current = e.shape_target()
+    let look = widget.Style { base: widget.Look { fill: ui.theme.island_bg }, radii: raster.Radii.all(8.0), shadow: .Island }
+    let place = widget.Pin { t: at.y + 18.0 * e.state.zoom, ..at_left(ui, at.x - 8.0) }
+    let picked: Option<editor.ShapeTarget> = .None
+    let usual = ui.metrics.large_button
+    ui.metrics.large_button = 32.0
+    ui.row(key: "shape switch", role: .RadioGroup, name: p.t("labels.shapeSwitch"), pin: .Some(place), pad: widget.Pad.all(8.0), gap: 3.2, style: .Some(look), is_solid: true) { ui =>
+        for target in targets {
+            let (name, icon) = target_look(target)
+            let is_on = current == .Some(target)
+            if ui.button(name, skin: .Tool, icon: .Some(icon), is_on: .Some(is_on), role: .Radio, roves: true) && !is_on { picked = .Some(target) }
+            ui.tooltip(name, delay: TITLE_DELAY)
+        }
+    }
+    ui.metrics.large_button = usual
+    let .Some(target) = picked else { return }
+    let _ = editor.convert_selection(mut e, target)
+    p.commit(mut e)
+}
+
+/// What the buttons beside an element do.
+priv enum CanvasButtons {
+    /// `labels.convertToCode`, on an AI frame.
+    Make
+    /// On a page that an AI is writing. Upstream can't stop one.
+    Stop
+    /// On a page that is done, with its source.
+    Page(str)
+}
+
+priv fn canvas_buttons_of(e: editor.Editor, x: model.Element) -> Option<CanvasButtons> {
+    if x.ty is .MagicFrame { return .Some(.Make) }
+    if !(x.ty is .Iframe) { return .None }
+    if generated_page(x) is .Some(html) { return .Some(.Page(html)) }
+    if e.embeds.pending.contains(x.id) { .Some(.Stop) } else { .None }
+}
+
+/// `ElementCanvasButtons`
+priv fn canvas_buttons(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let s = e.state
+    if s.context_menu.is_some() || s.new_element.is_some() || s.resizing_element.is_some() || s.is_rotating || s.open_menu.is_some() || s.view_mode_enabled { return }
+    let selected = e.selection()
+    if selected.len() != 1 { return }
+    let x = e.scene.elements[selected[0]]
+    let id = x.id.clone()
+    let .Some(buttons) = canvas_buttons_of(e, x) else { return }
+    let c = shape.get_element_absolute_coords(x, e.scene)
+    let at = e.state.to_viewport(c.x1 + x.width, c.y1)
+    let look = widget.Style { base: widget.Look { fill: ui.theme.island_bg }, radii: raster.Radii.all(8.0), shadow: .Knob }
+    let place = widget.Pin { t: at.y, ..at_left(ui, at.x + 10.0) }
+    let (name, icon) = match buttons {
+        .Make => (p.t("labels.convertToCode"), widget.Icon.Magic)
+        .Stop => (p.t("buttons.cancel"), widget.Icon.Close)
+        .Page(_) => (p.t("labels.copySource"), widget.Icon.Copy)
+    }
+    let is_clicked = false
+    let fills_window = false
+    ui.column(key: "canvas buttons", pin: .Some(place), pad: widget.Pad.all(5.0), gap: 6.0, style: .Some(look), is_solid: true) { ui =>
+        is_clicked = ui.button(name, skin: .Tool, icon: .Some(icon))
+        ui.tooltip(name, delay: TITLE_DELAY)
+        if buttons is .Page(_) {
+            fills_window = ui.button(ENTER_FULLSCREEN, skin: .Tool, icon: .Some(widget.Icon.Fullscreen))
+            ui.tooltip(ENTER_FULLSCREEN, delay: TITLE_DELAY)
+        }
+    }
+    if fills_window {
+        p.request(.ShowPageFullScreen { element_id: id.clone() })
+        e.state.active_embeddable = .Some(model.ActiveEmbeddable { element_id: move id, state: .Active })
+        p.commit(mut e)
+        return
+    }
+    if !is_clicked { return }
+    match move buttons {
+        .Make => p.request(.MakePage { frame_id: move id })
+        .Stop => p.request(.StopPage { element_id: move id })
+        .Page(html) => {
+            p.request(.WriteClipboard { id: e.next_id(), content: editor.ClipboardContent { text: html } })
+            e.state.toast = .Some(model.Toast { message: "app.sourceCopied", duration: .Some(1500.0) })
+            p.commit(mut e)
+        }
+    }
+}
+
+/// Upstream has no translation of it.
+priv const ENTER_FULLSCREEN: str = "Enter fullscreen"
+
+/// `customData.generationData.html` of a page that is done.
+priv fn generated_page(x: model.Element) -> Option<str> {
+    let .Some(custom) = x.custom_data else { return .None }
+    let .Some(made) = custom.get_view("generationData") else { return .None }
+    let .Some(status) = made.get_view("status") else { return .None }
+    if status.as_str() != .Some("done") { return .None }
+    let .Some(html) = made.get_view("html") else { return .None }
+    html.as_str()
+}
+
+/// The space around the name while it is edited.
+priv const NAME_PADDING: f64 = 6.0
+
+/// The field in the place of the name. The canvas draws the other names.
+priv fn frame_name(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let .Some(i) = e.find(e.state.editing_frame) else { return }
+    let x = e.scene.elements[i]
+    let at = e.state.to_viewport(x.x, x.y)
+    let is_dark = ui.theme.is_dark
+    let title = shape.get_frame_like_title(x)
+    let paper = color_of(if is_dark { model.apply_dark_mode_filter(e.state.view_background_color) } else { e.state.view_background_color.clone() })
+    let ink = color_of(if is_dark { model.FRAME_NAME_COLOR_DARK_THEME } else { model.FRAME_NAME_COLOR_LIGHT_THEME })
+    let look = widget.Style { base: widget.Look { fill: paper, ring: ui.theme.primary, ring_width: -1.0 }, radii: raster.Radii.all(4.0) }
+    let most = ui.screen().w - at.x - NAME_PADDING
+    let characters: f64 = 1.0
+    for _ in title.chars() { characters += 1.0 }
+    let place = widget.Pin { b: ui.screen().h + model.FRAME_NAME_OFFSET_Y - at.y - NAME_PADDING, ..at_left(ui, at.x - NAME_PADDING) }
+    let name = p.t("toolBar.frame")
+    let typed = title.clone()
+    let w = geo.js.min(field_width(characters), most)
+    let r = ui.field(name, mut typed, key: "frame name", w: .Px(w), size: model.FRAME_NAME_FONT_SIZE, ink: ink, pad: widget.Pad.all(NAME_PADDING), style: .Some(look), autofocus: true, select_all: true, pin: .Some(place))
+    if p.naming_frame != e.state.editing_frame {
+        p.naming_frame = e.state.editing_frame.clone()
+        ui.set_focus(r.id, false)
+    }
+    if r.changed {
+        p.requests.append_move(e.handle(.FrameName(.Typed { text: typed }), p.now))
+    }
+    if r.submitted || r.left { p.finish_naming(mut e, mut ui) }
+}
+
+fn Parts.finish_naming(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    p.naming_frame = .None
+    p.requests.append_move(e.handle(.FrameName(.Done), p.now))
+    if ui.has_focus() { ui.set_focus(0, false) }
+}
+
+/// How wide Chromium makes a field for so many characters of 14px Assistant: measured from 1 to 40 of them.
+priv fn field_width(characters: f64) -> f64 { (characters * 6.42 + 15.5).ceil() + 2.0 * NAME_PADDING }

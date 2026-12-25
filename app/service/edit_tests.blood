@@ -1,0 +1,188 @@
+/// Editing by commands: what a client sees change, and that every call is one step or nothing.
+namespace service
+
+test "a batch is one undo step, and nothing when a part of it fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let made = r.ask("batch", "{\"commands\":[{\"method\":\"create_elements\",\"params\":{\"elements\":[${box_at("a")},${box_at("b", 300.0)}]}},{\"method\":\"connect\",\"params\":{\"fromId\":\"a\",\"toId\":\"b\",\"label\":\"goes to\"}}]}")?
+            assert at(made, "results.0.ids") == "[\"a\",\"b\"]"
+            let arrow = at(made, "results.1.arrowId")
+            assert r.field(arrow, "startBinding.elementId") == "a"
+            assert r.field(arrow, "endBinding.elementId") == "b"
+            assert r.live().split(" ").len() == 4
+
+            let before = r.s.file.text(r.e)
+            let failed = try r.attempt("batch", "{\"commands\":[{\"method\":\"delete_elements\",\"params\":{\"ids\":[\"a\"]}},{\"method\":\"update_elements\",\"params\":{\"updates\":[{\"id\":\"missing\",\"fields\":{\"x\":1}}]}}]}", 1)
+            assert failed.is_err()
+            if failed is .Err(why) { assert why.message == "commands[1] (update_elements): Unknown element: missing" }
+            assert r.s.file.text(r.e) == before
+            assert r.refused("batch", "{\"commands\":[{\"method\":\"undo\"}]}") == "INVALID_PARAMS"
+
+            assert at(r.ask("undo")?, "changed") == "true"
+            assert r.live() == ""
+            assert at(r.ask("undo")?, "changed") == "false"
+            assert at(r.ask("redo")?, "changed") == "true"
+            assert r.live().split(" ").len() == 4
+        })?
+    }
+}
+
+test "arrows and labels follow the shape they are on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let _ = r.ask("create_elements", "{\"elements\":[${box_at("a")},${box_at("b", 300.0)}]}")?
+            let arrow = at(r.ask("connect", "{\"fromId\":\"a\",\"toId\":\"b\"}")?, "arrowId")
+            let label = at(r.ask("add_text", "{\"text\":\"inside\",\"containerId\":\"b\"}")?, "ids.0")
+            let before = r.number(label, "x")
+            let _ = r.ask("update_elements", "{\"updates\":[{\"id\":\"b\",\"fields\":{\"x\":500}}]}")?
+            assert r.number(label, "x") == before + 200.0
+            let end = r.number(arrow, "x") + r.number(arrow, "points.1.0")
+            assert end > 490.0 && end <= 500.0
+            assert r.refused("update_elements", "{\"updates\":[{\"id\":\"b\",\"fields\":{\"version\":3}}]}") == "INVALID_PARAMS"
+            assert r.refused("add_text", "{\"text\":\"again\",\"containerId\":\"b\"}") == "INVALID_PARAMS"
+        })?
+    }
+}
+
+test "wrong parameters are named" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            for (method, params, message) in [
+                ("create_elements", "{}", "create_elements: elements is missing.")
+                ("create_elements", "{\"elements\":[{\"type\":\"rectangle\",\"opacity\":300}]}", "elements[0].opacity must be at most 100.")
+                ("create_elements", "{\"elements\":[{\"x\":1}]}", "elements[0].type is missing; each element needs a type.")
+                ("align", "{\"axis\":\"z\",\"position\":\"start\"}", "align: axis must be x or y, not \"z\".")
+                ("delete_elements", "{\"ids\":[\"nobody\"]}", "Unknown element: nobody")
+                ("get_scene", "{\"idz\":[]}", "get_scene: idz is not a field here; there are ids, includeDeleted, type, expectedRevision.")
+                ("paint_it", "{}", "Unknown command: paint_it. Run \"cutboard commands\" to list them.")
+            ] {
+                let done = try r.attempt(method, params, 1)
+                assert done.is_err()
+                if done is .Err(why) { assert why.message == message }
+            }
+        })?
+    }
+}
+
+test "an expected revision refuses edits made from an old look" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let seen = at(r.ask("get_state")?, "revision")
+            let made = r.ask("create_elements", "{\"elements\":[${box_at("a")}],\"expectedRevision\":$seen}")?
+            assert at(made, "revision") != seen
+            assert r.refused("create_elements", "{\"elements\":[${box_at("b")}],\"expectedRevision\":$seen}") == "REVISION_CONFLICT"
+            assert r.live() == "a"
+            let now = at(made, "revision")
+            assert at(r.ask("get_state", "{\"sinceRevision\":$now}")?, "unchanged") == "true"
+            assert r.refused("create_elements", "{\"elements\":[${box_at("a")}]}") == "DUPLICATE_ID"
+        })?
+    }
+}
+
+test "copies keep their bindings and groups among themselves" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let _ = r.ask("create_elements", "{\"elements\":[${box_at("a")},${box_at("b", 300.0)}]}")?
+            let _ = r.ask("connect", "{\"fromId\":\"a\",\"toId\":\"b\"}")?
+            let _ = r.ask("group", "{\"ids\":[\"a\",\"b\"]}")?
+            let group = r.field("a", "groupIds.0")
+            let all = r.quoted()
+            let copy = r.ask("duplicate", "{\"ids\":[$all],\"dx\":0,\"dy\":200}")?
+            let a = at(copy, "ids.0")
+            let arrow = at(copy, "ids.2")
+            assert r.field(a, "groupIds.0") != group && r.field(a, "groupIds.0") == r.field(at(copy, "ids.1"), "groupIds.0")
+            assert r.field(arrow, "startBinding.elementId") == a
+            assert r.field(a, "y") == "200"
+
+            let cut = r.ask("cut", "{\"ids\":[$all]}")?
+            assert r.live().split(" ").len() == 3
+            let text = std.json.Value.Str(at(cut, "text")).encode()
+            let pasted = r.ask("paste", "{\"text\":$text,\"x\":1000,\"y\":1000}")?
+            let first = at(pasted, "ids.0")
+            assert r.live().split(" ").len() == 6
+            assert at(r.ask("get_stats", "{\"ids\":[\"$first\"]}")?, "selected") == "1"
+            let _ = r.ask("undo")?
+            assert r.live().split(" ").len() == 3
+            let _ = r.ask("undo")?
+            assert r.live().split(" ").len() == 6
+        })?
+    }
+}
+
+test "lining up, spacing, order, locks and style" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let _ = r.ask("create_elements", "{\"elements\":[${box_at("a")},{\"id\":\"b\",\"type\":\"ellipse\",\"x\":150,\"y\":40,\"width\":50,\"height\":50},{\"id\":\"c\",\"type\":\"diamond\",\"x\":600,\"y\":90,\"width\":100,\"height\":100}]}")?
+            let _ = r.ask("align", "{\"axis\":\"y\",\"position\":\"start\"}")?
+            assert r.field("b", "y") == "0" && r.field("c", "y") == "0"
+            let _ = r.ask("distribute", "{\"axis\":\"x\"}")?
+            assert r.field("b", "x") == "325"
+            let _ = r.ask("reorder", "{\"ids\":[\"a\"],\"position\":\"front\"}")?
+            assert r.live() == "b c a"
+            let _ = r.ask("lock", "{\"ids\":[\"b\"]}")?
+            assert r.field("b", "locked") == "true"
+            let styled = r.ask("set_style", "{\"ids\":[\"c\"],\"style\":{\"backgroundColor\":\"#ffc9c9\",\"strokeWidth\":4}}")?
+            assert at(styled, "ids") == "[\"c\"]"
+            assert r.field("c", "backgroundColor") == "#ffc9c9" && r.field("a", "backgroundColor") == "transparent"
+            let _ = r.ask("set_position", "{\"ids\":[\"a\"],\"property\":\"x\",\"value\":-40}")?
+            assert r.field("a", "x") == "-40"
+            let _ = r.ask("set_dimension", "{\"ids\":[\"a\"],\"property\":\"width\",\"value\":200}")?
+            assert r.field("a", "width") == "200"
+            assert at(r.ask("bucket_fill", "{\"x\":2000,\"y\":2000}")?, "reason") == "no_owner"
+            for _ in 0..7 { let _ = r.ask("undo")? }
+            assert r.live() == "a b c" && r.field("a", "x") == "0" && r.field("b", "y") == "40"
+        })?
+    }
+}
+
+test "points of a line are in the drawing's coordinates" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let _ = r.ask("create_elements", "{\"elements\":[{\"id\":\"l\",\"type\":\"line\",\"x\":10,\"y\":10,\"points\":[[0,0],[50,0]]}]}")?
+            let added = r.ask("add_points", "{\"id\":\"l\",\"points\":[[60,110]]}")?
+            assert at(added, "points") == "[[0,0],[50,0],[50,100]]"
+            assert r.field("l", "height") == "100"
+            let _ = r.ask("delete_points", "{\"id\":\"l\",\"indices\":[0]}")?
+            assert r.field("l", "x") == "60" && r.field("l", "points") == "[[0,0],[0,100]]"
+            let _ = r.ask("delete_points", "{\"id\":\"l\",\"indices\":[0]}")?
+            assert r.live() == ""
+            let _ = r.ask("undo")?
+            let _ = r.ask("undo")?
+            assert r.field("l", "points") == "[[0,0],[50,0],[50,100]]"
+        })?
+    }
+}
+
+test "fields of other programs stay on an element" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let _ = r.ask("create_elements", "{\"elements\":[{\"id\":\"a\",\"type\":\"rectangle\",\"x\":0,\"y\":0,\"width\":10,\"height\":10,\"vendorField\":{\"keep\":[1,2]}}]}")?
+            assert r.field("a", "vendorField") == "{\"keep\":[1,2]}"
+            let _ = r.ask("update_elements", "{\"updates\":[{\"id\":\"a\",\"fields\":{\"customData\":{\"mine\":true}}}]}")?
+            assert r.field("a", "customData.mine") == "true" && r.field("a", "vendorField.keep") == "[1,2]"
+        })?
+    }
+}
+
+test "the first text of a script is as wide as in Chromium" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            r.s.finder = typeface.FontFinder.new(["app/typeface/fixtures/color/NotoColorEmoji.ttf", "app/typeface/fixtures/fonts"], .None)
+            let source = std.sys.Fs.read_text("app/typeface/fixtures/system_widths.json")?
+            let rows = std.json.Cursor.new(source)
+            let wrong = ""
+            let index: u64 = 0
+            while rows.next_elem()? is .Some(row) {
+                index += 1
+                let text = row.field("text")?.as_str()?
+                if index % 9 != 1 || model.js_trim(text) != text { continue }
+                let made = r.ask("add_text", "{\"text\":${std.json.Value.Str(text.clone()).encode()},\"x\":0,\"y\":0,\"style\":{\"fontFamily\":${row.field("family")?.as_f64()?.to_u64()},\"fontSize\":${row.field("size")?.as_f64()?.to_u64()}}}")?
+                let width = r.number(at(made, "ids.0"), "width")
+                let wanted = row.field("width")?.as_f64()?
+                if (width - wanted).abs() > 0.002 { wrong.push("\n$text: $width, not $wanted") }
+            }
+            if wrong != "" { std.test.fail_msg(wrong) }
+            assert index == 540
+        })?
+    }
+}

@@ -1,0 +1,268 @@
+/// The tracks and levels that edges run across the gaps between ranks on. Port of `assignTracks` in Pele's `layout/layered.ts`.
+namespace mermaid
+
+/// Two plain curves that would pass too near each other turn at levels of their own: nearer than `LEVEL_CLEAR` where one of them runs
+/// far across, since it stays near the other for a long way, and otherwise nearer than `LEVEL_TOUCH`. `LEVEL_LEAD` is the room a
+/// plain curve is taken to keep straight at each end of its gap.
+const LEVEL_LEAD: f64 = 12.0
+const LEVEL_CLEAR: f64 = 8.0
+const LEVEL_TOUCH: f64 = 4.0
+/// Where the curves of a gap mostly cross, each is one plain S instead, and the gap is made this many times as tall as its widest
+/// curve runs across.
+const CROSSED_SLOPE: f64 = 0.5
+/// Past this many edges across one gap, tracks are given out in a plain order.
+const MAX_WEIGHED: u64 = 400
+const SAMPLES: u64 = 16
+
+/// Where each piece leaves, arrives, begins and ends across the flow.
+struct Ways { from: Vec<f64>, to: Vec<f64>, lo: Vec<f64>, hi: Vec<f64> }
+
+fn Ways.within(w: Ways, x: f64, k: u64) -> u64 { if x >= w.lo[k] - IN_LINE && x <= w.hi[k] + IN_LINE { 1 } else { 0 } }
+fn Ways.mates(w: Ways, a: u64, b: u64) -> bool { (w.from[a] - w.from[b]).abs() < IN_LINE || (w.to[a] - w.to[b]).abs() < IN_LINE }
+fn Ways.overlap(w: Ways, a: u64, b: u64) -> bool { w.lo[a] < w.hi[b] - IN_LINE && w.lo[b] < w.hi[a] - IN_LINE }
+/// Whether a and b need tracks of their own.
+fn Ways.clash(w: Ways, a: u64, b: u64) -> bool { w.overlap(a, b) && !w.mates(a, b) }
+/// Whether one of a and b could cross the other, depending on which is above.
+fn Ways.meet(w: Ways, a: u64, b: u64) -> bool { w.overlap(a, b) || w.crossings(a, b) + w.crossings(b, a) > 0 }
+/// How often a and b cross with a on the higher track: a's way down through b, and b's way down to itself through a.
+fn Ways.crossings(w: Ways, a: u64, b: u64) -> u64 { w.within(w.to[a], b) + w.within(w.from[b], a) }
+fn Ways.rises(w: Ways, k: u64) -> bool { w.from[k] < w.to[k] }
+
+/// Pairs of list indices, smaller first. Pairs that are left out cannot meet or clash.
+fn Ways.near_pairs(w: Ways, list: [u64]) -> Vec<(u64, u64)> {
+    let by_lo: Vec<u64> = []
+    for i in 0..list.len() { by_lo.push(i) }
+    by_lo.sort_by { a, b => compare(w.lo[list[a]], w.lo[list[b]]) }
+    let pairs: Vec<(u64, u64)> = []
+    for x in 0..by_lo.len() {
+        let i = by_lo[x]
+        let reach = w.hi[list[i]] + 4.0 * IN_LINE
+        for y in x + 1..by_lo.len() {
+            let j = by_lo[y]
+            if w.lo[list[j]] > reach { break }
+            pairs.push(if i < j { (i, j) } else { (j, i) })
+        }
+    }
+    pairs
+}
+
+/// The group a piece belongs to.
+priv fn find_group(mut group: Vec<u64>, i: u64) -> u64 {
+    let at = i
+    while group[at] != at {
+        group[at] = group[group[at]]
+        at = group[at]
+    }
+    at
+}
+
+/// Which pieces should be above each, and an order that follows as many of these as it can: a piece is placed once all that should be
+/// above it are, and when none is free, the one with the fewest still waiting.
+struct Stacking { above: Vec<Vec<u64>>, sequence: Vec<u64> }
+
+priv fn stack_pieces(ways: Ways, list: [u64], pairs: [(u64, u64)], mut group: Vec<u64>) -> Stacking {
+    let count = list.len()
+    let waiting: Vec<u64> = std.Vec.filled(count, 0)
+    let above: Vec<Vec<u64>> = std.Vec.filled(count, [])
+    let after: Vec<Vec<u64>> = std.Vec.filled(count, [])
+    for (i, j) in pairs {
+        let a = list[i]
+        let b = list[j]
+        if !ways.meet(a, b) { continue }
+        let root = find_group(mut group, j)
+        group[find_group(mut group, i)] = root
+        let ab = ways.crossings(a, b)
+        let ba = ways.crossings(b, a)
+        if ab == ba { continue }
+        let first = if ab < ba { i } else { j }
+        let second = if ab < ba { j } else { i }
+        above[second].push(first)
+        after[first].push(second)
+        waiting[second] += 1
+    }
+    let placed: Vec<bool> = std.Vec.filled(count, false)
+    let sequence: Vec<u64> = []
+    for _ in 0..count {
+        let pick = NONE
+        for i in 0..count {
+            if placed[i] { continue }
+            if pick == NONE || waiting[i] < waiting[pick] { pick = i }
+            if waiting[i] == 0 { break }
+        }
+        placed[pick] = true
+        sequence.push(pick)
+        for j in after[pick] { waiting[j] -= 1 }
+    }
+    Stacking { above, sequence }
+}
+
+/// Gives the pieces of one gap in `list` their tracks, and each the number of tracks that the pieces it has to do with take between
+/// them, counting its own from the first of those if `curved`. Returns the number of tracks.
+priv fn lay_tracks(mut p: Pieces, ways: Ways, mut list: Vec<u64>, curved: bool) -> i64 {
+    // A plain order to start from, and to keep where nothing says otherwise: the pieces that reach furthest go first, so that those of
+    // one fan nest.
+    list.sort_by { a, b =>
+        let wide_a = ways.hi[a] - ways.lo[a]
+        let wide_b = ways.hi[b] - ways.lo[b]
+        if wide_a != wide_b { compare(wide_b, wide_a) } else if ways.lo[a] != ways.lo[b] { compare(ways.lo[a], ways.lo[b]) } else { a.cmp(b) }
+    }
+    let count = list.len()
+    let group: Vec<u64> = []
+    for i in 0..count { group.push(i) }
+    let weighed = count <= MAX_WEIGHED
+    // Avoid storing quadratically many pairs in dense gaps.
+    let pairs = if weighed { ways.near_pairs(list) } else { [] }
+    let clashes: Vec<Vec<u64>> = std.Vec.filled(if weighed { count } else { 0 }, [])
+    for (i, j) in pairs {
+        if !ways.clash(list[i], list[j]) { continue }
+        clashes[i].push(j)
+        clashes[j].push(i)
+    }
+    let stacking = if weighed { stack_pieces(ways, list, pairs, mut group) } else { Stacking { above: [], sequence: group.clone() } }
+    let on_track: Vec<Vec<u64>> = []
+    let rows: i64 = 0
+    for at in stacking.sequence {
+        let k = list[at]
+        let t: i64 = 0
+        if weighed {
+            for i in stacking.above[at] { if p.track[list[i]] >= t { t = p.track[list[i]] + 1 } }
+            let taken: Set<i64> = Set.new()
+            for i in clashes[at] { taken.insert(p.track[list[i]]) }
+            while taken.contains(t) { t += 1 }
+        } else {
+            while t.to_u64() < on_track.len() && on_track[t.to_u64()].any({ other => ways.clash(k, other) }) { t += 1 }
+            if t.to_u64() == on_track.len() { on_track.push([]) }
+            on_track[t.to_u64()].push(k)
+        }
+        p.track[k] = t
+        if t >= rows { rows = t + 1 }
+    }
+    let first: Vec<i64> = std.Vec.filled(count, rows)
+    let last: Vec<i64> = std.Vec.filled(count, -1)
+    for i in 0..count {
+        let root = find_group(mut group, i)
+        let t = p.track[list[i]]
+        if t < first[root] { first[root] = t }
+        if t > last[root] { last[root] = t }
+    }
+    for i in 0..count {
+        let root = find_group(mut group, i)
+        p.levels[list[i]] = last[root] - first[root] + 1
+        if curved { p.track[list[i]] -= first[root] }
+    }
+    rows
+}
+
+/// Points along a piece's plain curve across a gap `h` high, as x, y pairs.
+priv fn sample_curve(ways: Ways, k: u64, h: f64) -> Vec<f64> {
+    let across = ways.to[k] - ways.from[k]
+    let c = ease(across, h)
+    let out: Vec<f64> = []
+    for i in 0..SAMPLES + 1 {
+        let t = i.to_f64() / SAMPLES.to_f64()
+        let u = 1.0 - t
+        out.push(ways.from[k] + across * t * t * (3.0 - 2.0 * t))
+        out.push(h * (3.0 * c * t * u * u + 3.0 * (1.0 - c) * t * t * u + t * t * t))
+    }
+    out
+}
+
+/// Whether some point comes nearer than `limit` to a line.
+priv fn comes_near(points: [f64], line: [f64], limit: f64) -> bool {
+    for i in 0..SAMPLES + 1 {
+        let px = points[2 * i]
+        let py = points[2 * i + 1]
+        for j in 0..SAMPLES {
+            let dx = line[2 * j + 2] - line[2 * j]
+            let dy = line[2 * j + 3] - line[2 * j + 1]
+            let len = dx * dx + dy * dy
+            let t = geo.js.max(0.0, geo.js.min(1.0, ((px - line[2 * j]) * dx + (py - line[2 * j + 1]) * dy) / (if len == 0.0 { 1.0 } else { len })))
+            let ex = px - line[2 * j] - t * dx
+            let ey = py - line[2 * j + 1] - t * dy
+            if ex * ex + ey * ey < limit * limit * (1.0 + 1e-9) && geo.js.hypot(ex, ey) < limit { return true }
+        }
+    }
+    false
+}
+
+priv fn curves_near(ways: Ways, a: u64, b: u64, height: f64, limit: f64) -> bool {
+    let h = geo.js.max(height / 2.0, height - 2.0 * LEVEL_LEAD)
+    let one = sample_curve(ways, a, h)
+    let two = sample_curve(ways, b, h)
+    comes_near(one, two, limit) || comes_near(two, one, limit)
+}
+
+/// Gives the pieces of one gap that would run along or too near another a level to turn onto. Returns the number of levels.
+priv fn lay_levels(mut p: Pieces, ways: Ways, all: [u64], room: f64, mut tall: f64) -> i64 {
+    if all.len() > MAX_WEIGHED { return 0 }
+    // First those that run far across and have another such piece to be told apart from, then any two that would pass too near each
+    // other as plain curves.
+    let far: Vec<u64> = []
+    for k in all { if p.wide[k] { far.push(k) } }
+    let _ = lay_tracks(mut p, ways, mut far, true)
+    let level: Set<u64> = Set.new()
+    for k in far { if p.levels[k] > 1 { level.insert(k) } }
+    let pairs = ways.near_pairs(all)
+    for (i, j) in pairs {
+        let a = all[i]
+        let b = all[j]
+        if level.contains(a) && level.contains(b) || !ways.clash(a, b) || ways.rises(a) != ways.rises(b) { continue }
+        if curves_near(ways, a, b, room, if p.wide[a] || p.wide[b] { LEVEL_CLEAR } else { LEVEL_TOUCH }) {
+            level.insert(a)
+            level.insert(b)
+        }
+    }
+    for k in far {
+        p.track[k] = -1
+        p.levels[k] = 0
+    }
+    if level.len() == 0 { return 0 }
+    let crossing: u64 = 0
+    let alongside: u64 = 0
+    let beside: Set<u64> = Set.new()
+    for (i, j) in pairs {
+        let a = all[i]
+        let b = all[j]
+        if level.contains(a) && level.contains(b) {
+            if !ways.overlap(a, b) { continue }
+            if ways.rises(a) != ways.rises(b) { crossing += 1 } else if !ways.mates(a, b) { alongside += 1 }
+        } else if (level.contains(a) || level.contains(b)) && ways.meet(a, b) {
+            beside.insert(a)
+            beside.insert(b)
+        }
+    }
+    if crossing > alongside {
+        for k in all { if (ways.hi[k] - ways.lo[k]) * CROSSED_SLOPE > tall { tall = (ways.hi[k] - ways.lo[k]) * CROSSED_SLOPE } }
+        return 0
+    }
+    // With them go the short pieces that could cross one of them, so that each has its place among the levels and crosses none.
+    let members: Vec<u64> = []
+    for k in all { if level.contains(k) || !p.wide[k] && beside.contains(k) { members.push(k) } }
+    let _ = lay_tracks(mut p, ways, mut members, true)
+    let most: i64 = 0
+    for k in members { if p.levels[k] > most { most = p.levels[k] } }
+    most
+}
+
+/// Gives every piece that does not run straight down a track across its gap, and counts the tracks of each gap. Two pieces in one gap
+/// share a track only where they cannot be mistaken for each other: where they do not overlap, or where they leave from or arrive at
+/// the same point, as the branches of a tree do. Which of two goes above the other is whichever makes them cross less. With `curved`,
+/// the tracks are levels for curves to turn onto, and only the pieces that would run along or too near another get one. `room` is the
+/// height of the gap under each rank, and `tall` receives the height that a gap whose curves mostly cross each other should have
+/// instead of levels.
+fn assign_tracks(mut p: Pieces, mut track_count: Vec<i64>, curved: bool, room: [f64], mut tall: Vec<f64>) {
+    let by_rank: Vec<Vec<u64>> = std.Vec.filled(room.len(), [])
+    let ways = Ways { from: p.from.clone(), to: p.to.clone(), lo: [], hi: [] }
+    for k in 0..p.from.len() {
+        p.track.push(-1)
+        p.levels.push(0)
+        ways.lo.push(geo.js.min(p.from[k], p.to[k]))
+        ways.hi.push(geo.js.max(p.from[k], p.to[k]))
+        if !((p.from[k] - p.to[k]).abs() < IN_LINE) { by_rank[p.rank[k]].push(k) }
+    }
+    for r in 0..by_rank.len() {
+        if by_rank[r].len() == 0 { continue }
+        let list = by_rank[r].clone()
+        track_count[r] = if curved { lay_levels(mut p, ways, list, room[r], mut tall[r]) } else { lay_tracks(mut p, ways, mut list, false) }
+    }
+}

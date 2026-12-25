@@ -1,0 +1,393 @@
+/// The editor's state. Port of `AppState` (`excalidraw/types.ts`), `ElementsState` (`element/src/types.ts`) and
+/// `excalidraw/appState.ts`. Elements are named by id; the live one is in the `Scene`. Collaboration, custom tools
+/// and the browser file handle are left out. `app_state_json.blood` saves it, `restore_app_state.blood` loads it.
+namespace model
+
+@derive(Copy, Eq, Hash, Show, std.Json) @std.Json(rename_all: "lowercase")
+pub enum ToolType {
+    Selection
+    Lasso
+    Rectangle
+    Diamond
+    Ellipse
+    Arrow
+    Line
+    Freedraw
+    Text
+    Image
+    Eraser
+    Hand
+    Frame
+    MagicFrame
+    StickyNote
+    Embeddable
+    Laser
+    Autoshape
+    BucketFill
+}
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "lowercase") pub enum Theme { Light, Dark }
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "lowercase") pub enum StrokeRoundness { Round, Sharp }
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "lowercase") pub enum BoxSelectionMode { Contain, Overlap }
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "lowercase") pub enum BindingPreference { Enabled, Disabled }
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "lowercase") pub enum InputDevice { Auto, Mouse, Trackpad }
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "lowercase") pub enum ExportFileType { Png, Svg }
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "lowercase") pub enum CursorButton { Up, Down }
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "lowercase") pub enum PointerType { Mouse, Pen, Touch }
+@derive(Copy, Eq, Show) pub enum ActiveEmbeddableState { Hover, Active }
+@derive(Copy, Eq, Show) pub enum HyperlinkPopup { Hidden, Info, Editor }
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "lowercase") pub enum Menu { Canvas }
+
+@derive(Copy, Eq, Show)
+pub enum Popup {
+    CanvasBackground
+    ElementBackground
+    ElementStroke
+    FontFamily
+    CompactTextProperties
+    CompactStrokeStyles
+    CompactOtherProperties
+    CompactArrowProperties
+}
+
+/// The tabs of the default sidebar, the only one there is.
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "lowercase") pub enum SidebarTab { Library, Search, Assets, Pages }
+@derive(Copy, Eq, Show) pub struct OpenSidebar { pub tab: Option<SidebarTab> = .None }
+
+@derive(Copy, Eq, Show) pub enum TtdTab { TextToDiagram, Mermaid }
+
+@derive(Eq, Show)
+pub enum Dialog {
+    ImageExport { confirm_clipboard_size: bool }
+    Help
+    JsonExport
+    Ttd { tab: TtdTab }
+    CommandPalette
+    Settings
+    ElementLinkSelector { source_element_id: str }
+    /// `raw_text` is the pasted table; `data` parses it again for each chart.
+    Charts { raw_text: str }
+}
+
+/// `lastActiveTool` keeps only the tool's type.
+@derive(Copy, Eq, Show)
+pub struct ActiveTool {
+    pub ty: ToolType = .Selection
+    /// The tool to go back to from the eraser or the hand.
+    pub last_active_tool: Option<ToolType> = .None
+    pub locked: bool = false
+    /// Switched on for a moment from the selection tool.
+    pub from_selection: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct PreferredSelectionTool { pub lasso: bool = false, pub initialized: bool = false }
+
+@derive(Copy, Eq, Show)
+pub enum ContextMenuKind {
+    Canvas
+    Element
+    /// Of the text being edited, where upstream has the browser's own menu.
+    Text
+}
+@derive(Copy, Eq, Show) pub struct ContextMenu { pub kind: ContextMenuKind, pub top: f64, pub left: f64 }
+
+@derive(Eq, Show) pub struct ActiveEmbeddable { pub element_id: str, pub state: ActiveEmbeddableState }
+
+@derive(Eq, Show)
+pub struct SuggestedBinding {
+    pub element_id: str
+    pub mid_point: Option<geo.Point> = .None
+    /// The endpoint binds inside the element where it is, so there are no midpoints to snap to.
+    pub inside: bool = false
+}
+
+@derive(Copy, Eq, Show) pub enum ArrowAnchor { Start, End, Label }
+
+/// What a click with the text tool at the hovered position would act on.
+@derive(Eq, Show)
+pub enum TextToolHover {
+    Text { element_id: str }
+    Container { element_id: str }
+    Arrow { element_id: str, anchor: ArrowAnchor }
+}
+
+@derive(Copy, Eq, Show)
+pub struct FrameRendering {
+    pub enabled: bool = true
+    pub clip: bool = true
+    pub name: bool = true
+    pub outline: bool = true
+}
+
+/// Distances in viewport pixels from each edge.
+@derive(Copy, Eq, Show)
+pub struct Offsets { pub top: f64 = 0.0, pub right: f64 = 0.0, pub bottom: f64 = 0.0, pub left: f64 = 0.0 }
+
+/// The box in the scene that panning and zooming are held to.
+@derive(Eq, Show)
+pub struct ScrollConstraints {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+    pub lock_scroll: bool = false
+    pub lock_zoom: bool = false
+    pub zoom: f64 = 1.0
+    /// How far the viewport may be dragged past the box before it springs back, in screen pixels.
+    pub overscroll: f64 = 0.0
+    pub offsets: Offsets = Offsets {}
+}
+
+/// `command` is what the editor runs when `label` is clicked.
+@derive(Eq, Show) pub struct ToastAction { pub label: str, pub command: str }
+
+/// `duration` in milliseconds; `.None` is the default, an infinity keeps it open.
+@derive(Eq, Show)
+pub struct Toast {
+    pub message: str
+    pub closable: bool = false
+    pub duration: Option<f64> = .None
+    pub action: Option<ToastAction> = .None
+}
+
+/// `panels` is a bitmap of `STATS_PANEL_*`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Stats { pub open: bool = false, pub panels: u32 = 3 }
+
+@derive(Copy, Eq, Show) pub enum SnapLineKind { Points, Gap, Pointer }
+@derive(Copy, Eq, Show) pub enum Direction { Horizontal, Vertical }
+
+/// `direction` has no meaning for `Points`.
+@derive(Eq, Show)
+pub struct SnapLine { pub kind: SnapLineKind, pub direction: Direction = .Horizontal, pub points: Vec<geo.Point> }
+
+@derive(Copy, Eq, Show)
+pub struct MatchedLine {
+    pub offset_x: f64
+    pub offset_y: f64
+    pub width: f64
+    pub height: f64
+    pub show_on_canvas: bool
+}
+
+@derive(Eq, Show)
+pub struct SearchMatch { pub id: str, pub focus: bool = false, pub matched_lines: Vec<MatchedLine> = [] }
+
+@derive(Eq, Show)
+pub struct SearchMatches { pub focused_id: Option<str> = .None, pub matches: Vec<SearchMatch> = [] }
+
+/// Colours pinned in the pickers; `.None` means the defaults.
+@derive(Eq, Show)
+pub struct ColorTopPicks {
+    pub element_stroke: Option<Vec<str>> = .None
+    pub element_background: Option<Vec<str>> = .None
+    pub bucket_fill: Option<Vec<str>> = .None
+    pub sticky_note_stroke: Option<Vec<str>> = .None
+    pub sticky_note_background: Option<Vec<str>> = .None
+}
+
+/// Field defaults are `getDefaultAppState()`. Id sets keep insertion order; a group that upstream stores as `false`
+/// in `selectedGroupIds` is absent.
+pub struct AppState {
+    pub theme: Theme = .Light
+    pub show_welcome_screen: bool = false
+    pub is_loading: bool = false
+    pub error_message: Option<str> = .None
+
+    // the viewport
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub offset_left: f64 = 0.0
+    pub offset_top: f64 = 0.0
+    pub scroll_x: f64 = 0.0
+    pub scroll_y: f64 = 0.0
+    /// 1 is 100%. Set it through `get_normalized_zoom`.
+    pub zoom: f64 = 1.0
+    pub should_cache_ignore_zoom: bool = false
+    pub scrolled_outside: bool = false
+    pub scroll_constraints: Option<ScrollConstraints> = .None
+    pub view_background_color: str = "#ffffff"
+    pub grid_size: f64 = DEFAULT_GRID_SIZE
+    pub grid_step: f64 = DEFAULT_GRID_STEP
+    pub grid_mode_enabled: bool = false
+    pub objects_snap_mode_enabled: bool = false
+    pub zen_mode_enabled: bool = false
+    pub view_mode_enabled: bool = false
+    pub minimap_enabled: bool = false
+
+    // tools and gestures
+    pub active_tool: ActiveTool = ActiveTool {}
+    pub preferred_selection_tool: PreferredSelectionTool = PreferredSelectionTool {}
+    pub pen_mode: bool = false
+    pub pen_detected: bool = false
+    pub cursor_button: CursorButton = .Up
+    pub last_pointer_down_with: PointerType = .Mouse
+    /// The element being drawn, set on pointer down.
+    pub new_element: Option<str> = .None
+    /// The line being drawn click by click.
+    pub multi_element: Option<str> = .None
+    /// The selection box. It is not in the scene.
+    pub selection_element: Option<Element> = .None
+    pub resizing_element: Option<str> = .None
+    pub is_resizing: bool = false
+    pub is_rotating: bool = false
+    pub is_cropping: bool = false
+    pub cropping_element_id: Option<str> = .None
+    pub selected_elements_are_being_dragged: bool = false
+    pub editing_text_element: Option<str> = .None
+    pub text_tool_hover: Option<TextToolHover> = .None
+    pub active_embeddable: Option<ActiveEmbeddable> = .None
+    pub snap_lines: Vec<SnapLine> = []
+    pub origin_snap_offset: Option<geo.Point> = .Some(geo.Point { x: 0.0, y: 0.0 })
+
+    // selection and groups
+    pub selected_element_ids: Set<str> = Set.new()
+    pub previous_selected_element_ids: Set<str> = Set.new()
+    pub hovered_element_ids: Set<str> = Set.new()
+    pub selected_group_ids: Set<str> = Set.new()
+    pub editing_group_id: Option<str> = .None
+    pub selected_linear_element: Option<LinearElementEditor> = .None
+    /// The locked element or group whose unlock popup is open.
+    pub active_locked_id: Option<str> = .None
+    /// Temporary group ids that keep elements locked together unlockable together.
+    pub locked_multi_selections: Set<str> = Set.new()
+
+    // frames and highlights
+    pub frame_rendering: FrameRendering = FrameRendering {}
+    pub frame_to_highlight: Option<str> = .None
+    /// The frame whose name is being edited.
+    pub editing_frame: Option<str> = .None
+    pub elements_to_highlight: Option<Vec<str>> = .None
+    pub search_matches: Option<SearchMatches> = .None
+
+    // binding
+    pub is_binding_enabled: bool = true
+    pub binding_preference: BindingPreference = .Enabled
+    pub is_midpoint_snapping_enabled: bool = true
+    pub suggested_binding: Option<SuggestedBinding> = .None
+    pub bind_mode: BindMode = .Orbit
+
+    // the style of new elements
+    pub current_item_stroke_color: str = "#1e1e1e"
+    pub current_item_background_color: str = "transparent"
+    pub current_item_fill_style: FillStyle = .Solid
+    pub current_item_stroke_width_key: StrokeWidthKey = .Medium
+    pub current_item_stroke_style: StrokeStyle = .Solid
+    pub current_item_stroke_variability: StrokeVariability = .Constant
+    pub current_item_roughness: f64 = ROUGHNESS_ARTIST
+    pub current_item_opacity: f64 = 100.0
+    pub current_item_roundness: StrokeRoundness = .Round
+    pub current_item_start_arrowhead: Option<Arrowhead> = .None
+    pub current_item_end_arrowhead: Option<Arrowhead> = .Some(.Arrow)
+    pub current_item_arrow_type: ArrowType = .Round
+    pub current_item_font_family: FontFamily = .BuiltIn(5)
+    pub current_item_font_size: f64 = DEFAULT_FONT_SIZE
+    pub current_item_text_align: TextAlign = .Left
+    pub current_hovered_font_family: Option<FontFamily> = .None
+    pub current_item_stickynote_stroke_color: str = "#1e1e1e"
+    pub current_item_stickynote_background_color: str = DEFAULT_STICKY_NOTE_BG
+    pub color_top_picks: ColorTopPicks = ColorTopPicks {}
+    pub font_top_picks: Option<Vec<FontFamily>> = .None
+
+    // preferences
+    pub box_selection_mode: BoxSelectionMode = .Contain
+    pub show_hints: bool = true
+    pub split_on_paste: bool = false
+    pub input_device: InputDevice = .Auto
+    pub default_sidebar_docked_preference: bool = false
+
+    // export
+    pub export_background: bool = true
+    pub export_embed_scene: bool = false
+    pub export_file_type: ExportFileType = .Png
+    pub export_with_dark_mode: bool = false
+    /// Start from `get_default_export_scale(device_pixel_ratio)`.
+    pub export_scale: f64 = 1.0
+
+    // what is open
+    pub name: Option<str> = .None
+    pub context_menu: Option<ContextMenu> = .None
+    pub open_menu: Option<Menu> = .None
+    pub open_popup: Option<Popup> = .None
+    pub open_sidebar: Option<OpenSidebar> = .None
+    pub open_dialog: Option<Dialog> = .None
+    pub show_hyperlink_popup: HyperlinkPopup = .Hidden
+    pub toast: Option<Toast> = .None
+    pub stats: Stats = Stats {}
+}
+
+/// `viewportCoordsToSceneCoords`.
+pub fn AppState.to_scene(s: AppState, client_x: f64, client_y: f64) -> geo.Point {
+    geo.Point { x: (client_x - s.offset_left) / s.zoom - s.scroll_x, y: (client_y - s.offset_top) / s.zoom - s.scroll_y }
+}
+
+/// `sceneCoordsToViewportCoords`.
+pub fn AppState.to_viewport(s: AppState, scene_x: f64, scene_y: f64) -> geo.Point {
+    geo.Point { x: (scene_x + s.scroll_x) * s.zoom + s.offset_left, y: (scene_y + s.scroll_y) * s.zoom + s.offset_top }
+}
+
+/// `isEraserActive`.
+pub fn AppState.is_eraser_active(s: AppState) -> bool { s.active_tool.ty is .Eraser }
+/// `isHandToolActive`.
+pub fn AppState.is_hand_tool_active(s: AppState) -> bool { s.active_tool.ty is .Hand }
+
+/// `isSelectionLikeTool`.
+pub fn is_selection_like_tool(ty: ToolType) -> bool { ty is .Selection | .Lasso }
+
+/// What `updateActiveTool` changes besides the type. Leaving out `last_active_tool` keeps the current one.
+@derive(Copy)
+pub struct ToolOptions {
+    pub locked: Option<bool> = .None
+    pub from_selection: bool = false
+    pub last_active_tool: Option<Option<ToolType>> = .None
+}
+
+/// `updateActiveTool`.
+pub fn update_active_tool(current: ActiveTool, ty: ToolType, options: ToolOptions = ToolOptions {}) -> ActiveTool {
+    ActiveTool {
+        ty,
+        last_active_tool: options.last_active_tool ?? current.last_active_tool,
+        locked: options.locked ?? current.locked,
+        from_selection: options.from_selection,
+    }
+}
+
+/// `resolveInputDevice`: the wheel mappings to use. Upstream does not detect the device yet either.
+pub fn resolve_input_device(device: InputDevice) -> InputDevice { if device is .Auto { .Trackpad } else { device } }
+
+/// `getDeviceExportScale`: the pixel ratio to two decimals when it is a supported export scale.
+pub fn get_device_export_scale(device_pixel_ratio: f64) -> Option<f64> {
+    if device_pixel_ratio == 0.0 || !std.f64.is_finite(device_pixel_ratio) { return .None }
+    let ratio = geo.js.round(device_pixel_ratio * 100.0) / 100.0
+    if ratio < 1.0 || ratio > 3.0 { .None } else { .Some(ratio) }
+}
+
+/// `getDefaultExportScale`.
+pub fn get_default_export_scale(device_pixel_ratio: f64) -> f64 { get_device_export_scale(device_pixel_ratio) ?? 1.0 }
+
+/// `getExportScales`: the choices in order, with the device's scale and the current one among the defaults.
+pub fn get_export_scales(device: Option<f64>, current: Option<f64> = .None) -> Vec<f64> {
+    let scales: Vec<f64> = EXPORT_SCALES.to_vec()
+    if device is .Some(scale) { add_scale(mut scales, scale) }
+    if current is .Some(scale) {
+        if std.f64.is_finite(scale) && scale > 0.0 { add_scale(mut scales, scale) }
+    }
+    scales
+}
+
+priv fn add_scale(mut scales: Vec<f64>, scale: f64) {
+    if scales.contains(scale) { return }
+    scales.push(scale)
+    scales.sort_by { a, b => a.cmp(b) }
+}
+
+/// `getNormalizedZoom`.
+pub fn get_normalized_zoom(zoom: f64) -> f64 { geo.clamp(geo.round(zoom, 6.0), MIN_ZOOM, MAX_ZOOM) }
+/// `getNormalizedGridSize`.
+pub fn get_normalized_grid_size(size: f64) -> f64 { geo.clamp(geo.js.round(size), 1.0, 100.0) }
+/// `getNormalizedGridStep`.
+pub fn get_normalized_grid_step(step: f64) -> f64 { geo.clamp(geo.js.round(step), 1.0, 100.0) }
+
+pub const DEFAULT_MAX_IMAGE_WIDTH_OR_HEIGHT: f64 = 1440.0
+pub const DEFAULT_MAX_IMAGE_FILE_SIZE_BYTES: u64 = 4 * 1024 * 1024

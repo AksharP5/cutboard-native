@@ -1,0 +1,73 @@
+/// Where fonts are installed on the computer.
+namespace typeface
+
+/// The directories where the system keeps fonts for everyone and for the user.
+pub fn font_directories() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    match std.os.target() {
+        .Windows => {
+            let windows = std.sys.Env.var("WINDIR") ?? "C:\\Windows"
+            let local = std.sys.Env.var("LOCALAPPDATA") ?? "C:"
+            ["$windows\\Fonts", "$local\\Microsoft\\Windows\\Fonts"]
+        }
+        .MacOs => {
+            let out: Vec<str> = ["/System/Library/Fonts", "/Library/Fonts", "$home/Library/Fonts"]
+            // Newer systems download some of their own fonts, PingFang among them.
+            let .Ok(entries) = try std.sys.Fs.list("/System/Library/AssetsV2") else { return out }
+            for entry in entries {
+                if entry.name.starts_with("com_apple_MobileAsset_Font") { out.push("/System/Library/AssetsV2/${entry.name}") }
+            }
+            out
+        }
+        _ => {
+            let out: Vec<str> = ["${std.sys.Env.var("XDG_DATA_HOME") ?? "$home/.local/share"}/fonts", "$home/.fonts"]
+            let shared = std.sys.Env.var("XDG_DATA_DIRS") ?? ""
+            for data in std.text.split("$shared:/usr/share:/usr/local/share:/run/current-system/sw/share/X11", ":") {
+                let dir = "${if data.ends_with("/") { data[0..data.len() - 1] } else { data }}/fonts"
+                if data.starts_with("/") && !out.any({ x => x == dir }) { out.push(dir) }
+            }
+            out
+        }
+    }
+}
+
+/// Every font file in `places`, which are directories or files.
+priv fn font_files(places: Vec<str>) -> Vec<FontFile> needs { std.sys.Fs } {
+    let out: Vec<FontFile> = []
+    for place in places {
+        if is_font_name(place) {
+            out.push(FontFile { name: font_name(place), path: place.clone() })
+            continue
+        }
+        // A directory that isn't there has no fonts.
+        let .Ok(entries) = try std.fs_ops.walk_dir(place) else { continue }
+        for entry in entries {
+            if !entry.is_dir && is_font_name(entry.path) { out.push(FontFile { name: font_name(entry.path), path: entry.path.clone() }) }
+        }
+    }
+    out
+}
+
+priv fn is_font_name(path: str) -> bool {
+    let name = std.text.ascii_lower_str(path)
+    name.ends_with(".ttf") || name.ends_with(".otf") || name.ends_with(".ttc") || name.ends_with(".otc")
+}
+
+/// A font file and its name with the parts that differ between distributions taken off.
+priv struct FontFile { path: str, name: str }
+
+/// `NotoSansThai-Regular.ttf` and `NotoSansThai[wdth,wght].ttf` are both `notosansthai`.
+priv fn font_name(path: str) -> str {
+    let bytes: [u8] = path
+    let start = bytes.len()
+    while start > 0 && bytes[start - 1] != '/' && bytes[start - 1] != '\\' { start -= 1 }
+    let name = std.bytes.Bytes.new()
+    for i in start..bytes.len() - 4 {
+        let b = bytes[i]
+        if b == '[' { break }
+        if b == ' ' || b == '-' || b == '_' { continue }
+        name.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    let whole = name.to_str() ?? ""
+    if whole.ends_with("regular") { whole[0..whole.len() - 7].clone() } else { whole }
+}

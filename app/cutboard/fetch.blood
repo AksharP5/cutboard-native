@@ -1,0 +1,38 @@
+/// What the person asks for from the web: the pictures of a pasted page, as `ImageURLToFile` in `data/blob.ts` gets them,
+/// and libraries.
+namespace cutboard
+
+priv const LARGEST_DOWNLOAD: u64 = 64 * 1024 * 1024
+priv const PATIENCE: http.ClientTimeout = http.ClientTimeout { total_ms: 20_000 }
+
+/// One for each address, and nothing for those that can't be had. Addresses inside the home network are left alone.
+pub fn fetch_images(urls: [str]) -> Vec<Option<editor.File>> needs { http.Client } { [fetch_image(url) for url in urls] }
+
+priv fn fetch_image(url: str) -> Option<editor.File> needs { http.Client } {
+    let response = fetch(url)?
+    let mime = response.headers.get("content-type") ?? ""
+    if (try mime.find(";")) is .Ok(end) { mime = mime[..end].trim().clone() }
+    if !data.is_supported_image_file_type(mime) { return .None }
+    .Some(editor.File { mime_type: move mime, bytes: move response.body })
+}
+
+/// A library file and the token of the link that asked for it. No text when it can't be had.
+pub struct FoundLibrary { pub text: Option<str>, pub token: Option<str> }
+
+/// Only from the places that upstream trusts.
+fn fetch_library(link: data.LibraryLink) -> Option<str> needs { http.Client } {
+    let url = (try data.get_library_url(link)).ok()?
+    let response = fetch(url)?
+    (try std.text.from_utf8(response.body)).ok()
+}
+
+priv fn fetch(url: str) -> Option<http.ClientResponse> needs { http.Client } {
+    let got = try {
+        let request = http.ClientRequest.get(url).with_timeout(PATIENCE).with_max_response_bytes(LARGEST_DOWNLOAD)
+        http.execute_with_redirects(request, http.RedirectConfig {})?.filter_status_ok()?
+    }
+    match move got {
+        .Ok(response) => .Some(move response)
+        .Err(_) => .None
+    }
+}

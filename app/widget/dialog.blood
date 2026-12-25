@@ -1,0 +1,197 @@
+/// What opens over the rest, or stands at its side: popovers, dialogs, toasts, and the sidebar.
+namespace widget
+
+pub struct PopoverStyle {
+    pub name: str = ""
+    pub side: Side = .Right
+    pub align: Align = .Start
+    /// Between the control and the popover, of which the arrow takes 10.
+    pub gap: f64 = 30.0
+    pub shift: f64 = -16.0
+    pub arrow: bool = true
+    pub pad: f64 = 12.0
+    pub max_h: f64 = std.f64.INFINITY
+}
+
+/// A panel that hangs on a control: `PropertiesPopover`. It scrolls when the window is too low for it.
+/// Returns whether it is still open.
+pub fn Ui.popover(mut ui: Ui, open: bool, anchor: u64, p: PopoverStyle, body: (mut Ui) -> ()) -> bool {
+    let f = Float { anchor, side: p.side, align: p.align, gap: p.gap, shift: p.shift, margin: 0.0, z: 3, arrow: p.arrow }
+    let b = Box { key: "popover", role: .Dialog, name: p.name.clone(), style: .Some(ui.theme.island()), max_h: p.max_h }
+    ui.float(open, f, b) { ui => ui.scroll(Box { key: "inside", pad: Pad.all(p.pad), shrink: true }, false, body) }
+}
+
+/// Upstream's `Dialog` sizes: 550, 800 and 1024 pixels at most.
+@derive(Copy, Eq)
+pub enum DialogSize { Small, Regular, Wide, Width(f64), Fullscreen }
+
+pub struct DialogStyle {
+    pub size: DialogSize = .Regular
+    /// Closes on Escape and on a click beside it.
+    pub is_closable: bool = true
+    /// Shows a cross in the corner. Fullscreen dialogs always have one.
+    pub has_close: bool = false
+    /// The name of that cross.
+    pub close_name: str = "Close"
+    /// Leaves the title out of sight.
+    pub is_bare: bool = false
+    pub pad: f64 = 40.0
+    /// Nothing inside has the focus until Tab, unless a control asks for it.
+    pub starts_empty: bool = false
+}
+
+/// A dialog over everything, with nothing behind it in reach. Returns whether it is still open.
+pub fn Ui.dialog(mut ui: Ui, open: bool, title: str, d: DialogStyle, body: (mut Ui) -> ()) -> bool {
+    let t = ui.theme
+    let is_full = d.size is .Fullscreen
+    let most = match d.size {
+        .Small => 550.0
+        .Regular => 800.0
+        .Wide => 1024.0
+        .Width(w) => w
+        .Fullscreen => std.f64.INFINITY
+    }
+    let has_close = d.has_close || is_full
+    // The second control, as upstream's dialogs, whose first one is the button that closes them.
+    let starts_at: Option<u64> = if d.starts_empty { .None } else if has_close { .Some(0) } else { .Some(1) }
+    let f = Float { margin: 0.0, flip: false, z: 7, dismiss: d.is_closable, modal: true, starts_at }
+    let is_left = false
+    let edge = if is_full { 0.0 } else { 40.0 }
+    let stays = ui.float(open, f, Box { key: "dialog ${title}", w: .Fill, h: .Fill, pad: Pad.all(edge), align: .Center, justify: .Center }) { ui =>
+        let veil = Style { base: Look { fill: t.overlay_bg }, enter: .Fade(220.0) }
+        if ui.control(Box { w: .Fill, h: .Fill, pin: .Some(Pin { l: 0.0, t: 0.0, r: 0.0, b: 0.0 }), style: .Some(veil), role: .Region, cursor: .Default }, Control { focus: false }, { _ui => () }) {
+            is_left = d.is_closable
+        }
+        let look = Style { base: Look { fill: t.island_bg, border: t.dialog_border, ink: t.on_surface }, border_width: 1.0, radii: raster.Radii.all(12.0), shadow: .Modal, enter: .Pop }
+        if is_full {
+            look.border_width = 0.0
+            look.radii = raster.Radii {}
+        }
+        ui.stack(w: .Fill, h: if is_full { .Fill } else { .Hug }, max_w: most, shrink: true, align: .Stretch, role: .Dialog, name: title.clone(), style: .Some(look), is_solid: true) { ui =>
+            ui.scroll(Box { key: "inside", w: .Fill, pad: Pad.all(d.pad) }, false) { ui =>
+                if !d.is_bare {
+                    ui.column(w: .Fill, h: .Px(36.0), align: .Start) { ui => ui.text(title, size: 20.0, weight: .Bold, role: .Heading, ellipsis: true) }
+                    ui.block(w: .Fill, h: .Px(1.0), style: .Some(Style.fill(t.dialog_border, 0.0)))
+                    ui.block(h: .Px(23.0))
+                }
+                body(mut ui)
+            }
+            if has_close {
+                let at = if is_full { 20.0 } else { 12.0 }
+                let base = Look { ink: t.gray_40 }
+                let look = Style { base, hover: .Some(Look { ink: t.gray_60 }), press: .Some(base), focus: .Some(t.focus_ring(base)), radii: raster.Radii.all(4.0) }
+                let b = Box { name: d.close_name.clone(), w: if is_full { .Px(36.0) } else { .Hug }, h: if is_full { .Px(26.0) } else { .Hug }, justify: .Center, pin: .Some(Pin { t: at, r: if is_full { 20.0 } else { 8.0 } }), style: .Some(look) }
+                if ui.control(b, Control {}, { ui => ui.icon(Icon.Close, size: 24.0) }) { is_left = true }
+            }
+        }
+    }
+    stays && !is_left
+}
+
+/// The row of buttons that ends a dialog.
+pub fn Ui.dialog_buttons(mut ui: Ui, body: (mut Ui) -> ()) { ui.row(Box { w: .Fill, gap: 8.0, justify: .End }, body) }
+
+pub struct ToastStyle {
+    /// A button after the message, which closes the toast too.
+    pub action: str = ""
+    pub is_closable: bool = false
+    pub close_name: str = "Close"
+    /// Milliseconds it stays; infinite to have it stay.
+    pub duration: f64 = 5000.0
+    /// Change it to give a toast with the same message its full time again.
+    pub version: u64 = 0
+    /// How much is done, for work that goes on.
+    pub progress: Option<f64> = .None
+    /// The least distance from the bottom of the window.
+    pub bottom: f64 = 16.0
+}
+
+/// What became of a toast.
+@derive(Copy)
+pub struct ToastReply { pub closed: bool = false, pub acted: bool = false }
+
+/// A message at the bottom that goes away by itself, except while the pointer is on it.
+pub fn Ui.toast(mut ui: Ui, message: str, s: ToastStyle = ToastStyle {}) -> ToastReply {
+    let t = ui.theme
+    let reply = ToastReply {}
+    let f = Float { x: ui.screen.w / 2.0, y: ui.screen.h - s.bottom, side: .Above, align: .Center, margin: 16.0, flip: false, z: 8, dismiss: false, focus: false }
+    let base = Look { fill: t.island_bg, ink: t.text_primary, border: t.default_border, ring: t.surface_lowest, ring_width: 1.0 }
+    let look = Style { base, radii: raster.Radii.all(8.0), border_width: 1.0, enter: .Fade(500.0) }
+    let b = Box { key: "toast ${std.hash.wyhash(message, s.version)}", min_w: 220.0, max_w: 360.0, pad: Pad.xy(12.0, 8.0), style: .Some(look), role: .Status, name: message.clone() }
+    let is_over = false
+    let _ = ui.float(true, f, b) { ui =>
+        let whole = ui.control(Box { key: "body", w: .Fill, pin: .Some(Pin { l: 0.0, t: 0.0, r: 0.0, b: 0.0 }), role: .Group, cursor: .Default }, Control { focus: false }, { _ui => () })
+        is_over = whole || ui.is_hovered(ui.last)
+        ui.row(w: .Fill, pad: Pad.xy(25.6, 0.0), gap: 4.0, justify: .Center, wrap: true, line_gap: 0.0) { ui =>
+            ui.text(message, size: 12.0, line: 20.0, align: .Center, wrap: true)
+            if !s.action.is_empty() {
+                let base = Look { ink: t.primary }
+                let look = Style { base, hover: .Some(Look { ink: t.primary_darker }), focus: .Some(Look { ring: t.primary, ring_width: 1.0, ..base }), radii: raster.Radii.all(2.0) }
+                if ui.control(Box { name: s.action.clone(), style: .Some(look) }, Control {}, { ui => ui.text(s.action, size: 12.0, weight: .SemiBold, line: 20.0, is_hidden: true) }) { reply = ToastReply { closed: true, acted: true } }
+                is_over = is_over || ui.is_hovered(ui.last)
+            }
+        }
+        if s.progress is .Some(done) { ui.column(w: .Fill, pad: Pad { t: 5.6 }) { ui => ui.progress_bar(message, done) } }
+        if s.is_closable {
+            let base = Look { ink: t.icon_fill }
+            let look = Style { base, focus: .Some(t.focus_ring(base)), radii: raster.Radii.all(4.0) }
+            if ui.control(Box { name: s.close_name.clone(), w: .Px(32.0), h: .Px(32.0), justify: .Center, pin: .Some(Pin { t: 0.0, r: 0.0 }), style: .Some(look) }, Control {}, { ui => ui.icon(Icon.Close, size: 16.0) }) { reply.closed = true }
+            is_over = is_over || ui.is_hovered(ui.last)
+        }
+    }
+    let id = ui.last
+    if !is_over && s.duration != std.f64.INFINITY && ui.timer(id, s.duration) { reply.closed = true }
+    reply
+}
+
+@derive(Copy)
+pub struct SidebarStyle {
+    pub w: f64 = 294.0
+    /// Stands beside the canvas instead of over it.
+    pub is_docked: bool = false
+}
+
+/// The panel along the far side of the window. Describe it in the root.
+pub fn Ui.sidebar(mut ui: Ui, name: str, s: SidebarStyle, body: (mut Ui) -> ()) {
+    let t = ui.theme
+    let look = Style { base: Look { fill: t.sidebar_bg, ink: t.on_surface }, shadow: if s.is_docked { .None } else { .Sidebar } }
+    let b = Box { key: name.clone(), w: .Px(s.w), pin: .Some(Pin { t: 0.0, r: 0.0, b: 0.0 }), style: .Some(look), role: .Region, name: name.clone(), pad: Pad { l: 1.0, t: 16.0, b: 16.0 } }
+    ui.column(b) { ui =>
+        ui.block(w: .Px(1.0), h: .Fill, pin: .Some(Pin { l: 0.0, t: 0.0, b: 0.0 }), style: .Some(Style.fill(t.sidebar_border, 0.0)))
+        body(mut ui)
+    }
+}
+
+/// The top of the sidebar: tabs or a title, then what `body` puts at the far end, with a line below.
+pub fn Ui.sidebar_header(mut ui: Ui, body: (mut Ui) -> ()) {
+    let line = Style.fill(ui.theme.sidebar_border, 0.0)
+    ui.row(w: .Fill, h: .Px(52.0), pad: Pad { l: 12.0, r: 12.0, b: 16.0 }, justify: .Between) { ui =>
+        body(mut ui)
+        ui.block(h: .Px(1.0), pin: .Some(Pin { l: 12.0, r: 12.0, b: -1.0 }), style: .Some(line))
+    }
+}
+
+/// A heading that shows and hides what is below it, as in the stats panel.
+/// Returns whether it is open from now on.
+pub fn Ui.collapsible(mut ui: Ui, title: str, open: bool, body: (mut Ui) -> ()) -> bool {
+    let base = Look { ink: ui.theme.on_surface }
+    let look = Style { base, focus: .Some(ui.theme.focus_ring(base)), radii: raster.Radii.all(2.0) }
+    let is_toggled = ui.control(Box { name: title.clone(), w: .Fill, justify: .Between, style: .Some(look) }, Control { opens: .Some(open) }) { ui =>
+        ui.text(title, size: 14.04, weight: .Bold, is_hidden: true)
+        ui.icon(if open { Icon.CollapseUp } else { Icon.CollapseDown }, size: 12.0)
+    }
+    let stays = open != is_toggled
+    if stays { ui.column(Box { key: title.clone(), w: .Fill }, body) }
+    stays
+}
+
+/// Closes the dialog that is being described.
+pub fn Ui.close_dialog(mut ui: Ui) {
+    for back in 0..ui.open.len() {
+        let node = ui.nodes[ui.open[ui.open.len() - 1 - back].at.to_u64()]
+        if node.afloat is .Some(_) {
+            ui.later.push(Signal { id: node.id, act: .Dismiss })
+            return
+        }
+    }
+}

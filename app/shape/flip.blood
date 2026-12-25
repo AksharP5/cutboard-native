@@ -1,0 +1,48 @@
+/// Flipping the selection: the parts of `excalidraw/actions/actionFlip.ts` behind its two actions.
+namespace shape
+
+/// `flipSelectedElements` and the frame membership after it: mirrors the selection in place, along the x axis for a
+/// horizontal flip and the y axis for a vertical one. Bound arrows on their own swap their arrowheads instead.
+pub fn flip_selected_elements(mut scene: model.Scene, state: model.AppState, axis: geo.Axis, mut fonts: typeface.Fonts) {
+    let options = model.SelectionOptions { include_bound_text_element: true, include_elements_in_frames: true }
+    let selected = model.get_selected_elements(scene, state.selected_element_ids, options)
+    flip_elements(mut scene, selected, axis, mut fonts)
+    update_frame_membership_of_selected_elements(mut scene, state)
+}
+
+/// `flipElements`
+priv fn flip_elements(mut scene: model.Scene, selected: [u64], axis: geo.Axis, mut fonts: typeface.Fonts) {
+    let are_bound_arrows = selected.all({ i =>
+        scene.elements[i].ty is .Arrow && (scene.elements[i].start_binding.is_some() || scene.elements[i].end_binding.is_some())
+    })
+    if are_bound_arrows {
+        for i in selected {
+            let e = scene.elements[i]
+            scene.mutate(i, model.ElementUpdate { start_arrowhead: .Some(e.end_arrowhead), end_arrowhead: .Some(e.start_arrowhead) })
+            if !scene.elements[i].elbowed { continue }
+            let route = update_elbow_arrow_route(scene.elements[i], scene) ?? continue
+            let _ = scene.mutate(i, move route)
+        }
+        return
+    }
+
+    let before = selection_center(scene, selected)
+    let originals = Originals.of(scene, selected)
+    let resize = MultipleResize {
+        flip: Flip { x: axis is .X, y: axis is .Y }
+        options: ResizeOptions { should_maintain_aspect_ratio: true, should_resize_from_center: true }
+    }
+    resize_multiple_elements(mut scene, originals, selected, .Nw, resize, mut fonts)
+    // Arrows end up a little differently, which would add up over repeated flips.
+    let by = before.sub(selection_center(scene, selected))
+    for i in selected {
+        let e = scene.elements[i]
+        scene.mutate(i, model.ElementUpdate { x: .Some(e.x + by.x), y: .Some(e.y + by.y) })
+    }
+}
+
+/// The center of the elements without the labels of wedges, which are on the other side once flipped.
+priv fn selection_center(scene: model.Scene, selected: [u64]) -> geo.Point {
+    let measured = [i for i in selected if !is_ellipse_arc_label(scene.elements[i], scene)]
+    get_common_bounds(scene, measured).center()
+}

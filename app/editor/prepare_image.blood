@@ -1,0 +1,45 @@
+/// Reading a picture that is inserted, and making it smaller. Port of `resizeImageFile` in `data/blob.ts`. It takes
+/// long enough that the outside may want to run it in the background.
+namespace editor
+
+pub struct PreparedImage {
+    /// The file to keep: the one given, or a smaller one.
+    pub mime_type: str
+    pub bytes: Vec<u8>
+    /// What it shows, for the `render.ImageCache`. `.None` when it can't be read.
+    pub picture: Option<render.DecodedImage>
+}
+
+/// Carries out `Request.PrepareImage`. A picture with a side longer than `max_side` is made that long.
+pub fn prepare_image(mime_type: str, move bytes: Vec<u8>, max_side: Option<f64>, mut fonts: typeface.Fonts) -> PreparedImage needs { std.tasks.Tasks } {
+    let mime = mime_type.clone()
+    if max_side is .Some(most) {
+        if reduce(bytes, mime, most) is .Some((kept_mime, smaller)) {
+            mime = kept_mime
+            bytes = move smaller
+        }
+    }
+    let read = try render.decode_image(bytes, mime, mut fonts)
+    PreparedImage { mime_type: mime, bytes: move bytes, picture: if move read is .Ok(p) { .Some(move p) } else { .None } }
+}
+
+/// `.None` when the picture is small enough or can't be read. The smaller file is upright, whatever way the camera was held.
+priv fn reduce(bytes: [u8], mime: str, most: f64) -> Option<(str, Vec<u8>)> {
+    let header = image.probe(bytes, image.Caps.default()) ?? return .None
+    if std.num.max<u32>(header.w, header.h).to_f64() <= most { return .None }
+    let picture = (try render.read_upright(bytes)).ok() ?? return .None
+    let scale = most / std.num.max<u32>(picture.w, picture.h).to_f64()
+    let width = geo.js.max(geo.js.round(picture.w.to_f64() * scale), 1.0).to_u32()
+    let height = geo.js.max(geo.js.round(picture.h.to_f64() * scale), 1.0).to_u32()
+    let made = try {
+        let small = image.resize(picture, width, height)?
+        if mime == data.MIME_JPG {
+            (mime.clone(), image.jpeg_encode(small, 92)?)
+        } else if mime == "image/webp" {
+            (mime.clone(), image.webp_encode(small)?)
+        } else {
+            (data.MIME_PNG.clone(), image.png_encode(small)?)
+        }
+    }
+    (move made).ok()
+}

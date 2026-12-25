@@ -1,0 +1,309 @@
+/// SVG files as a tree of elements whose style sheets and inline styles are already resolved, for `svg_image`.
+namespace render
+
+struct SvgNode {
+    /// Without a prefix. Empty for texts.
+    name: str
+    text: str = ""
+    parent: u32 = 0
+    children: Vec<u32> = []
+    /// Attributes and, over them, properties from style sheets and `style`.
+    values: Map<str, str> = Map.new()
+}
+
+/// The first node is the root.
+struct SvgDocument { nodes: Vec<SvgNode> = [], by_id: Map<str, u32> = Map.new() }
+
+fn SvgDocument.value(d: SvgDocument, node: u32, name: str) -> Option<str> {
+    d.nodes[node.to_u64()].values.lookup(name)
+}
+
+/// The node an `href` or `url()` points to in this document.
+fn SvgDocument.target(d: SvgDocument, reference: str) -> Option<u32> {
+    let from = reference.find("#") ?? return .None
+    let name = reference[from + 1..reference.len()].trim()
+    let end = reference_end(name) ?? name.len()
+    d.by_id.lookup(name[0..end].clone())
+}
+
+/// Where the name in `#name)` or `#name")` ends.
+priv fn reference_end(name: str) -> Option<u64> {
+    let bytes: [u8] = name
+    for i in 0..bytes.len() { if bytes[i] == ')' || bytes[i] == '"' || bytes[i] == '\'' { return .Some(i) } }
+    .None
+}
+
+/// Elements deeper than this are left out, which also bounds the recursion of drawing.
+priv const DEEPEST: u64 = 200
+
+priv fn innermost(open: [u32]) -> Option<u32> { if open.is_empty() { .None } else { .Some(open[open.len() - 1]) } }
+
+/// `.None` if there is no `<svg>` or the markup is broken, as a browser refuses such a file.
+fn SvgDocument.parse(file: [u8]) -> Option<SvgDocument> {
+    let d = SvgDocument {}
+    let open: Vec<u32> = []
+    let sheets = ""
+    let scanner = xml.Scanner.new()
+    scanner.push(file)
+    scanner.finish()
+    let skipped: u64 = 0
+    loop {
+        let step = scanner.next() catch { _ => return .None }
+        let .Token { token: t } = step else { break }
+        let buf = scanner.buffer()
+        match t.kind {
+            .StartTag | .EmptyTag => {
+                if open.is_empty() && (!d.nodes.is_empty() || !t.named(buf, "svg")) { return .None }
+                if skipped > 0 || open.len() >= DEEPEST {
+                    if t.kind is .StartTag { skipped += 1 }
+                    continue
+                }
+                let at = d.nodes.len().to_u32()
+                let node = SvgNode { name: std.text.from_utf8_lossy(t.local(buf)), parent: innermost(open) ?? 0 }
+                let attributes = t.attrs(buf)
+                while attributes.next(buf) is .Some(a) {
+                    let name = std.text.from_utf8_lossy(a.local(buf))
+                    let prefix = std.text.from_utf8_lossy(a.prefix(buf))
+                    // A plain `href` wins over `xlink:href`; `xml:space` isn't `space`.
+                    if prefix == "xlink" && node.values.contains(name) { continue }
+                    if prefix == "xmlns" || name == "xmlns" { continue }
+                    node.values.insert(if prefix == "xml" { "xml:$name" } else { name }, a.value(buf))
+                }
+                if node.values.lookup("id") is .Some(id) { if !d.by_id.contains(id) { d.by_id.insert(id, at) } }
+                d.nodes.push(move node)
+                if innermost(open) is .Some(parent) { d.nodes[parent.to_u64()].children.push(at) }
+                if t.kind is .StartTag { open.push(at) }
+            }
+            .EndTag => { if skipped > 0 { skipped -= 1 } else { let _ = open.try_pop() } }
+            .Text | .Cdata => {
+                let .Some(parent) = innermost(open) else { continue }
+                if skipped > 0 { continue }
+                let content = t.content(buf)
+                let text = if t.kind is .Text { xml.decode(content) } else { std.text.from_utf8_lossy(content) }
+                if d.nodes[parent.to_u64()].name == "style" {
+                    sheets.push(text)
+                    continue
+                }
+                d.nodes[parent.to_u64()].children.push(d.nodes.len().to_u32())
+                d.nodes.push(SvgNode { name: "", text, parent })
+            }
+            _ => {}
+        }
+    }
+    if d.nodes.is_empty() || !open.is_empty() || skipped > 0 { return .None }
+    d.apply_styles(parse_style_sheet(sheets))
+    .Some(move d)
+}
+
+// Styles
+
+/// What one element has to be like: `tag.class#id`.
+priv struct SimpleSelector { tag: str = "", ids: Vec<str> = [], classes: Vec<str> = [] }
+
+/// Elements inside each other, the innermost last.
+priv struct StyleRule { path: Vec<SimpleSelector>, weight: u64, declarations: Vec<(str, str)> }
+
+priv fn parse_style_sheet(css: str) -> Vec<StyleRule> {
+    let rest = without_comments(css)
+    let out: Vec<StyleRule> = []
+    let at: u64 = 0
+    loop {
+        let open = rest.find_from("{", at) ?? break
+        let selector = rest[at..open].trim()
+        let bytes: [u8] = rest
+        let end = open + 1
+        let depth: u64 = 1
+        while end < bytes.len() && depth > 0 {
+            if bytes[end] == '{' { depth += 1 } else if bytes[end] == '}' { depth -= 1 }
+            end += 1
+        }
+        at = end
+        // Fonts, media queries and animations.
+        if selector.starts_with("@") { continue }
+        let body = rest[open + 1..if depth == 0 { end - 1 } else { end }]
+        for one in selector.split(",") {
+            let path = parse_selector(one.trim()) ?? continue
+            let weight = 0u64
+            for s in path { weight += s.ids.len() * 10_000 + s.classes.len() * 100 + (if s.tag == "" { 0u64 } else { 1u64 }) }
+            out.push(StyleRule { path, weight, declarations: declarations_of(body) })
+        }
+    }
+    out
+}
+
+priv fn without_comments(css: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let open = css.find_from("/*", at) ?? break
+        out.push(css[at..open])
+        at = (css.find_from("*/", open + 2) ?? return out) + 2
+    }
+    out.push(css[at..css.len()])
+    out
+}
+
+/// `.None` for what only a browser can tell, such as `:hover`.
+priv fn parse_selector(text: str) -> Option<Vec<SimpleSelector>> {
+    let out: Vec<SimpleSelector> = []
+    for part in text.replace(">", " ").split(" ") {
+        let word = part.trim()
+        if word == "" { continue }
+        let one = SimpleSelector {}
+        let bytes: [u8] = word
+        let i: u64 = 0
+        while i < bytes.len() {
+            let kind = bytes[i]
+            if kind == ':' || kind == '[' || kind == '+' || kind == '~' { return .None }
+            let from = if kind == '.' || kind == '#' { i + 1 } else { i }
+            let to = from
+            while to < bytes.len() && bytes[to] != '.' && bytes[to] != '#' && bytes[to] != ':' && bytes[to] != '[' { to += 1 }
+            let name = word[from..to].clone()
+            if kind == '.' { one.classes.push(name) } else if kind == '#' { one.ids.push(name) } else if name != "*" { one.tag = name }
+            i = if to > i { to } else { i + 1 }
+        }
+        out.push(move one)
+    }
+    if out.is_empty() { .None } else { .Some(move out) }
+}
+
+/// `name: value` pairs. Semicolons in quotes and parentheses, as data URLs have them, don't separate any.
+priv fn declarations_of(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let bytes: [u8] = text
+    let from: u64 = 0
+    let depth: u64 = 0
+    let quote: u8 = 0
+    for i in 0..bytes.len() + 1 {
+        let c: u8 = if i < bytes.len() { bytes[i] } else { ';' }
+        if i < bytes.len() {
+            if quote != 0 {
+                if c == quote { quote = 0 }
+                continue
+            }
+            if c == '"' || c == '\'' { quote = c }
+            if c == '(' { depth += 1 }
+            if c == ')' && depth > 0 { depth -= 1 }
+            if c != ';' || depth > 0 { continue }
+        }
+        let one = text[from..i]
+        from = i + 1
+        let colon = one.find(":") ?? continue
+        let value = one[colon + 1..one.len()].trim()
+        out.push((std.text.lower(one[0..colon].trim()), value))
+    }
+    out
+}
+
+priv fn SvgDocument.apply_styles(mut d: SvgDocument, rules: Vec<StyleRule>) {
+    let order = [i for i in 0..rules.len()]
+    order.sort_by { a, b => if rules[a].weight == rules[b].weight { a.cmp(b) } else { rules[a].weight.cmp(rules[b].weight) } }
+    for n in 0..d.nodes.len() {
+        if d.nodes[n].name == "" { continue }
+        let important: Vec<(str, str)> = []
+        for i in order { if d.matches(n, rules[i].path) { set_values(mut d.nodes[n].values, rules[i].declarations, mut important) } }
+        if d.nodes[n].values.get_view("style") is .Some(style) {
+            let own = declarations_of(style)
+            set_values(mut d.nodes[n].values, own, mut important)
+        }
+        for (name, value) in important { d.nodes[n].values.insert(name.clone(), value.clone()) }
+    }
+}
+
+priv fn set_values(mut values: Map<str, str>, declarations: Vec<(str, str)>, mut important: Vec<(str, str)>) {
+    for (name, value) in declarations {
+        let end = value.find("!") ?? value.len()
+        if end < value.len() { important.push((name.clone(), value[0..end].trim())) } else { values.insert(name.clone(), value.clone()) }
+    }
+}
+
+priv fn SvgDocument.matches(d: SvgDocument, node: u64, path: Vec<SimpleSelector>) -> bool {
+    if !d.is_like(node, path[path.len() - 1]) { return false }
+    let left = path.len() - 1
+    let at = node
+    while left > 0 {
+        if at == 0 { return false }
+        at = d.nodes[at].parent.to_u64()
+        if d.is_like(at, path[left - 1]) { left -= 1 }
+    }
+    true
+}
+
+priv fn SvgDocument.is_like(d: SvgDocument, node: u64, s: SimpleSelector) -> bool {
+    let n = d.nodes[node]
+    if s.tag != "" && s.tag != n.name { return false }
+    for id in s.ids { if n.values.get_view("id") is .Some(own) { if own != id { return false } } else { return false } }
+    if s.classes.is_empty() { return true }
+    let own = " ${n.values.lookup("class") ?? ""} "
+    for c in s.classes { if !own.contains(" $c ") { return false } }
+    true
+}
+
+// Values
+
+/// The numbers in a list with commas, spaces or nothing but signs between them.
+fn svg_numbers(text: str) -> Vec<f64> {
+    let d: [u8] = text
+    let out: Vec<f64> = []
+    let i: u64 = 0
+    while i < d.len() {
+        let from = i
+        if d[i] == '-' || d[i] == '+' { i += 1 }
+        let digits = i
+        while i < d.len() && d[i] >= '0' && d[i] <= '9' { i += 1 }
+        if i < d.len() && d[i] == '.' {
+            i += 1
+            while i < d.len() && d[i] >= '0' && d[i] <= '9' { i += 1 }
+        }
+        if i == digits {
+            i = from + 1
+            continue
+        }
+        if i + 1 < d.len() && (d[i] == 'e' || d[i] == 'E') {
+            let k = if d[i + 1] == '-' || d[i + 1] == '+' { i + 2 } else { i + 1 }
+            if k < d.len() && d[k] >= '0' && d[k] <= '9' {
+                i = k
+                while i < d.len() && d[i] >= '0' && d[i] <= '9' { i += 1 }
+            }
+        }
+        out.push(std.num.parse_f64(text[from..i]) catch { _ => continue })
+    }
+    out
+}
+
+/// A CSS length in pixels. `whole` is what percentages are of, `em` the font size.
+fn svg_length(text: str, whole: f64, em: f64) -> Option<f64> {
+    let t = text.trim()
+    let numbers = svg_numbers(t)
+    if numbers.is_empty() { return .None }
+    let factor: f64 = if t.ends_with("%") { whole / 100.0 } else if t.ends_with("rem") { 16.0 } else if t.ends_with("em") { em } else if t.ends_with("ex") { em / 2.0 }
+        else if t.ends_with("pt") { 4.0 / 3.0 } else if t.ends_with("pc") { 16.0 } else if t.ends_with("mm") { 96.0 / 25.4 } else if t.ends_with("cm") { 96.0 / 2.54 }
+        else if t.ends_with("in") { 96.0 } else { 1.0 }
+    .Some(numbers[0] * factor)
+}
+
+/// The `transform` attribute, functions from left to right.
+fn svg_transform(text: str) -> geo.Affine {
+    let out = geo.Affine.IDENTITY
+    let at: u64 = 0
+    loop {
+        let open = text.find_from("(", at) ?? break
+        let close = text.find_from(")", open) ?? break
+        let name = text[at..open].clone().replace(",", " ").trim().clone()
+        let n = svg_numbers(text[open + 1..close])
+        at = close + 1
+        if n.is_empty() { continue }
+        let radians = n[0] * std.f64.PI / 180.0
+        let step = match name {
+            "translate" => geo.Affine.translation(n[0], if n.len() > 1 { n[1] } else { 0.0 })
+            "scale" => geo.Affine.scaling(n[0], if n.len() > 1 { n[1] } else { n[0] })
+            "rotate" => if n.len() > 2 { geo.Affine.rotation_about(radians, geo.pt(n[1], n[2])) } else { geo.Affine.rotation(radians) }
+            "skewX" => geo.Affine { c: geo.js.tan(radians) }
+            "skewY" => geo.Affine { b: geo.js.tan(radians) }
+            "matrix" => if n.len() == 6 { geo.Affine { a: n[0], b: n[1], c: n[2], d: n[3], e: n[4], f: n[5] } } else { geo.Affine.IDENTITY }
+            _ => geo.Affine.IDENTITY
+        }
+        out = out.then_inner(step)
+    }
+    out
+}

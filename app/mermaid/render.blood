@@ -1,0 +1,213 @@
+/// Parsing and drawing any diagram type. Port of Pele's `core.ts` and of the converter's `pele/parsePele.ts`.
+namespace mermaid
+
+const MAX_EDGES: u64 = 500
+const OUTPUT_LIMIT: u64 = 4_000_000
+/// `DEFAULT_FONT_SIZE`.
+pub const FONT_SIZE: f64 = 20.0
+
+/// What a definition says, by diagram type.
+enum Model { Flowchart(FlowDb), Class(ClassDb), Er(ErDb), State(StateDb), Sequence(SeqDb), Gantt(GanttDb), Quadrant(QuadrantDb), Timeline(TimelineDb), Agentflow(FlowDb), Usecase(UsecaseDb), C4(C4Db), Block(BlockDb), Railroad(RailroadDb), Architecture(ArchitectureDb), Requirement(RequirementDb), Wardley(WardleyDb), Eventmodeling(EventModelDb), GitGraph(GitDb), Venn(VennDb), Xychart(XyChartDb), Sankey(SankeyDb), Cynefin(CynefinDb), TreeView(TreeViewDb), Ishikawa(IshikawaDb), Kanban(KanbanDb), Mindmap(MindmapDb), Journey(JourneyDb), Treemap(TreemapDb), Radar(RadarDb), Packet(PacketDb), Pie(PieDb), Info(Heading) }
+
+/// A definition that has been read, and what it said.
+struct Parsed {
+    /// The definition as it was read.
+    text: str
+    source: Source
+    model: Model
+}
+
+/// The text with `<br>` tags written as `\n`.
+priv fn without_break_tags(text: str) -> str { rx("<br\\s*/?>", "gi").replace_all(text, "\\n") }
+
+priv fn read_model(s: Source, max_edges: u64) -> Model fails { Fault } {
+    let title = s.title.clone() ?? ""
+    match s.kind {
+        .Flowchart | .Swimlane => .Flowchart(parse_flowchart(s.text, s.config, title, max_edges)?)
+        .Class => .Class(parse_class(s.text, title)?)
+        .Er => .Er(parse_er(s.text, title)?)
+        .State => .State(parse_state(s.text, title)?)
+        .Sequence => .Sequence(parse_sequence(s.text, s.config, title)?)
+        .Gantt => .Gantt(parse_gantt(s.text, s.config, title)?)
+        .QuadrantChart => .Quadrant(parse_quadrant(s.text, title)?)
+        .Timeline => .Timeline(parse_timeline(s.text, title)?)
+        .Info => .Info(parse_info(s.text, title)?)
+        .Pie => .Pie(parse_pie(s.text, title)?)
+        .Packet => .Packet(parse_packet(s.text, s.config, title)?)
+        .Radar => .Radar(parse_radar(s.text, title)?)
+        .Treemap => .Treemap(parse_treemap(s.text, title)?)
+        .Journey => .Journey(parse_journey(s.text, title)?)
+        .Mindmap => .Mindmap(parse_mindmap(s.text, title)?)
+        .Kanban => .Kanban(parse_kanban(s.text, title)?)
+        .Ishikawa => .Ishikawa(parse_ishikawa(s.text, title)?)
+        .TreeView => .TreeView(parse_treeview(s.text, title)?)
+        .Cynefin => .Cynefin(parse_cynefin(s.text, title)?)
+        .Sankey => .Sankey(parse_sankey(s.text, title)?)
+        .Xychart => .Xychart(parse_xychart(s.text, title)?)
+        .Venn => .Venn(parse_venn(s.text, title)?)
+        .GitGraph => .GitGraph(parse_git(s.text, s.config, title)?)
+        .Eventmodeling => .Eventmodeling(parse_event_model(s.text, title)?)
+        .Wardley => .Wardley(parse_wardley(s.text, title)?)
+        .Requirement => .Requirement(parse_requirement(s.text, title)?)
+        .Architecture => .Architecture(parse_architecture(s.text, title)?)
+        .Railroad => .Railroad(parse_railroad(s.text, title)?)
+        .Block => .Block(parse_block(s.text, title)?)
+        .C4 => .C4(parse_c4(s.text, title)?)
+        .Usecase => .Usecase(parse_usecase(s.text, title)?)
+        .Agentflow => .Agentflow(parse_agentflow(s.text, s.config, title, max_edges)?)
+    }
+}
+
+fn parse_diagram(text: str, limit: u64, max_edges: u64, extra: Conf) -> Parsed fails { Fault } {
+    let source = read_source(text, limit, extra)?
+    let model = try read_model(source, max_edges)
+    match move model {
+        .Ok(m) => Parsed { text: text[..].clone(), source, model: m }
+        .Err(e) => fail source.placed(e)
+    }
+}
+
+/// `<br>` doesn't parse everywhere `\n` does, so a definition that fails is read again with `<br>` replaced by `\n`. If that fails too, the
+/// first error stands.
+fn parse_with_fallback(text: str, extra: Conf) -> Parsed fails { Fault } {
+    let first = try parse_diagram(text, MAX_TEXT_SIZE, MAX_EDGES, extra)
+    match move first {
+        .Ok(p) => p
+        .Err(e) => {
+            let fallback = without_break_tags(text)
+            if fallback == text { fail e }
+            let second = try parse_diagram(fallback, MAX_TEXT_SIZE, MAX_EDGES, extra)
+            match move second {
+                .Ok(p) => p
+                .Err(_) => fail e
+            }
+        }
+    }
+}
+
+/// Draws a definition that has been read. Text is measured with `face`, the font it will be shown in.
+fn render_diagram(p: Parsed, face: Face, now: f64, size: f64) -> Drawing needs { Widths } fails { Fault } {
+    let s = p.source
+    let look = Look { kind: s.kind, face, size, palette: read_palette(s.kind, s.config), now }
+    let out = match p.model {
+        .Flowchart(db) => render_flowchart(db, s.config, look, s.kind is .Swimlane)
+        .Class(db) => render_class(db, s.config, look)
+        .Er(db) => render_er(db, s.config, look)
+        .State(db) => render_state(db, s.config, look)
+        .Sequence(db) => render_sequence(db, s.config, look)
+        .Gantt(db) => render_gantt(db, s.config, look)?
+        .Quadrant(db) => render_quadrant(db, s.config, look)
+        .Timeline(db) => render_timeline(db, s.config, look)
+        .Agentflow(db) => render_agentflow(db, s.config, look)
+        .Usecase(db) => render_usecase(db, s.config, look)
+        .C4(db) => render_c4(db, look)?
+        .Block(db) => render_block(db, s.config, look)?
+        .Railroad(db) => render_railroad(db, s.config, look)
+        .Architecture(db) => render_architecture(db, s.config, look)
+        .Requirement(db) => render_requirement(db, look)
+        .Wardley(db) => render_wardley(db, s.config, look)
+        .Eventmodeling(db) => render_event_model(db, look)
+        .GitGraph(db) => render_git(db, s.config, look)
+        .Venn(db) => render_venn(db, look)
+        .Xychart(db) => render_xychart(db, s.config, look)?
+        .Sankey(db) => render_sankey(db, s.config, look)?
+        .Cynefin(db) => render_cynefin(db, s.config, look)
+        .TreeView(db) => render_treeview(db, s.config, look)
+        .Ishikawa(db) => render_ishikawa(db, look)
+        .Kanban(db) => render_kanban(db, s.config, look)
+        .Mindmap(db) => render_mindmap(db, s.config, look)
+        .Journey(db) => render_journey(db, look)
+        .Treemap(db) => render_treemap(db, s.config, look)
+        .Radar(db) => render_radar(db, s.config, look)
+        .Packet(db) => render_packet(db, s.config, look)
+        .Pie(db) => render_pie(db, s.config, look)
+        .Info(db) => render_info(db, look)
+    }
+    if units(out.svg) > OUTPUT_LIMIT { fail plain_fault("Diagram output is longer than the limit of $OUTPUT_LIMIT characters.", .Limit) }
+    out
+}
+
+/// Whether diagrams of a type become shapes and arrows, and not an image.
+fn is_converted(kind: DiagramType) -> bool { kind is .Flowchart | .Swimlane | .Sequence | .Class | .Er | .State | .Gantt | .QuadrantChart | .Timeline }
+
+/// Edges that Pele draws with a bend, between nodes whose ids nothing else is likely to have.
+const STEP_PROBE: str = "peleStepProbeA --> peleStepProbeB\npeleStepProbeA --> peleStepProbeC"
+const NO_LIMIT: u64 = 0xffff_ffff_ffff_ffff
+
+/// `isSteppedDefinition`: whether a definition's configuration steps its edges, asked by drawing it with more edges, as straight ones look the
+/// same with any curve.
+priv fn is_stepped_definition(text: str, extra: Conf) -> bool needs { Widths } {
+    let read = try parse_diagram("$text\n$STEP_PROBE\n", NO_LIMIT, NO_LIMIT, extra)
+    let .Ok(p) = read else { return false }
+    let drawn = try render_diagram(p, .Sans, 0.0, 16.0)
+    let .Ok(d) = drawn else { return false }
+    for m in rx("class=\"pele-edge[^\"]*\"[^>]*data-id=\"([^\"]*)\"[^>]*><path d=\"([^\"]*)\"").find_all(d.svg) {
+        if p.model is .Flowchart(_) && !m.text(d.svg, 1).contains("peleStepProbe") { continue }
+        if std.text.lower(m.text(d.svg, 2)).contains("q") { return true }
+    }
+    false
+}
+
+/// What a definition becomes: elements, and for the types that aren't converted, the SVG and the size of the image they are of.
+pub struct Converted { pub elements: Vec<model.Skeleton>, pub image: Option<Drawing> = .None }
+
+/// `parseInt(config.themeVariables.fontSize) || DEFAULT_FONT_SIZE`.
+priv fn text_size(asked: f64) -> f64 {
+    let whole = std.f64.trunc(asked)
+    if whole == 0.0 || whole.is_nan() { FONT_SIZE } else { whole }
+}
+
+/// The SVG that a definition is converted from, or shown as.
+pub fn render_svg(definition: str, now: f64 = 0.0, font_size: f64 = FONT_SIZE) -> Drawing needs { Widths } fails { Fault } {
+    let size = text_size(font_size)
+    let extra = definition_config(definition)
+    let p = parse_with_fallback(definition, extra)?
+    if is_converted(p.source.kind) { lay_out(p, extra, now, size)? } else { render_diagram(p, .Sans, now, size)? }
+}
+
+/// Draws a diagram that becomes elements; crowded charts are drawn again with more room.
+priv fn lay_out(p: Parsed, extra: Conf, now: f64, size: f64) -> Drawing needs { Widths } fails { Fault } {
+    match p.model {
+        .Gantt(db) => lay_out_gantt(p, db, now, size)?
+        .Quadrant(_) => lay_out_quadrant(p, extra, size)?
+        _ => render_diagram(p, .Excalifont, now, size)?
+    }
+}
+
+/// The converter's configuration, with elbow arrows for flowcharts.
+priv fn definition_config(definition: str) -> Conf { converter_config(detect_type(definition) == .Some(.Flowchart)) }
+
+priv fn convert_diagram(p: Parsed, svg: Svg, extra: Conf) -> Vec<model.Skeleton> needs { Widths } fails { Fault } {
+    match p.model {
+        .Flowchart(db) => convert_flowchart(read_flowchart(db, svg, p.source.kind is .Swimlane, p, extra))?
+        .Class(db) => convert_class(db, svg)
+        .Er(db) => convert_er(db, svg)
+        .State(_) => convert_state(svg, p, extra)
+        .Sequence(db) => convert_sequence(db, svg)
+        .Gantt(_) => convert_gantt(svg)
+        .Quadrant(_) => convert_quadrant(svg)
+        .Timeline(_) => convert_timeline(svg)
+        _ => []
+    }
+}
+
+/// `parseMermaidToExcalidraw` with Excalidraw's configuration. `file_id` names the image that a type that isn't converted becomes; `now` is
+/// the time in milliseconds that a Gantt chart marks as today; `font_size` is `themeVariables.fontSize` of the converter's configuration.
+pub fn mermaid_to_excalidraw(definition: str, file_id: str, now: f64, font_size: f64 = FONT_SIZE) -> Converted needs { Widths } fails { Fault } {
+    let size = text_size(font_size)
+    let extra = definition_config(definition)
+    let p = parse_with_fallback(definition, extra)?
+    if is_converted(p.source.kind) {
+        let drawn = try lay_out(p, extra, now, size)
+        if drawn is .Ok(d) {
+            let elements = convert_diagram(p, parse_svg(d.svg, size), extra)?
+            dedupe_points(mut elements)
+            return Converted { elements }
+        }
+    }
+    let d = render_diagram(p, .Sans, now, size)?
+    let image = skeleton(.Image, Area { x: 0.0, y: 0.0, width: d.width, height: d.height })
+    image.status = .Some(.Saved)
+    image.file_id = .Some(file_id[..].clone())
+    Converted { elements: [image], image: .Some(d) }
+}

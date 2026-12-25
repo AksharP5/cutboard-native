@@ -1,0 +1,143 @@
+/// A window without a screen: tests press, type and wait on it as a person would, and find controls by what they are
+/// called.
+namespace chrome
+
+linear struct Stage {
+    c: Chrome
+    e: editor.Editor
+    clock: f64
+    asked: Vec<editor.Request>
+    images: raster.ImageStore
+    cache: render.ImageCache
+}
+
+fn Stage.open(w: f64 = 1440.0, h: f64 = 900.0) -> Stage needs { std.sys.Fs } fails { std.sys.IoError } {
+    let own = typeface.Fonts.open("assets/fonts/bundled.ttc")?
+    errdefer own.close()
+    let others = typeface.Fonts.open("assets/fonts/bundled.ttc")?
+    let scene = model.Scene.new([])
+    scene.env = model.Env.for_tests(7)
+    let e = editor.Editor.new(move scene, model.AppState { show_welcome_screen: true }, move own)
+    let c = Chrome.new(move others)
+    let s = Stage { c: move c, e: move e, clock: 1000.0, asked: [], images: raster.ImageStore.new(), cache: render.ImageCache.new() }
+    let asked = s.c.resize(mut s.e, widget.Screen { w, h }, s.clock)
+    s.asked.append_move(move asked)
+    s.settle()
+    s
+}
+
+fn Stage.close(move s: Stage) {
+    let Stage { c, e, .. } = move s
+    let fonts = c.close()
+    fonts.close()
+    let own = e.close()
+    own.close()
+}
+
+fn Stage.settle(mut s: Stage) {
+    let asked = s.c.frame(mut s.e, s.clock)
+    s.asked.append_move(move asked)
+}
+
+fn Stage.send(mut s: Stage, move event: editor.Event) {
+    s.clock += 16.0
+    let asked = s.c.handle(mut s.e, move event, s.clock)
+    s.asked.append_move(move asked)
+    s.settle()
+}
+
+/// Lets time pass, waking when the interface or the editor asks to.
+fn Stage.wait(mut s: Stage, ms: f64) {
+    let end = s.clock + ms
+    while s.clock < end {
+        let due = geo.js.min(s.c.next_wake() ?? end, s.e.next_deadline() ?? end)
+        s.clock = geo.js.min(geo.js.max(due, s.clock + 8.0), end)
+        let asked = s.e.tick(s.clock)
+        s.asked.append_move(move asked)
+        s.c.invalidate()
+        s.settle()
+    }
+}
+
+/// What a press is made with.
+@derive(Copy)
+struct Press { button: editor.Button = .Left, clicks: u32 = 1, mods: editor.Mods = editor.Mods {}, device: model.PointerType = .Mouse }
+
+fn Stage.point(mut s: Stage, phase: editor.Phase, x: f64, y: f64, p: Press = Press {}) {
+    let buttons: u32 = if phase is .Up || phase is .Move { 0 } else if p.button is .Right { 2 } else if p.button is .Middle { 4 } else { 1 }
+    s.send(.Pointer(editor.Pointer { phase, x, y, button: p.button, buttons, clicks: p.clicks, mods: p.mods, device: p.device, pressure: if buttons > 0 { 0.5 } else { 0.0 } }))
+}
+
+fn Stage.click_at(mut s: Stage, x: f64, y: f64, p: Press = Press {}) {
+    s.point(.Move, x, y, p)
+    s.point(.Down, x, y, p)
+    s.point(.Up, x, y, p)
+}
+
+fn Stage.drag(mut s: Stage, x1: f64, y1: f64, x2: f64, y2: f64) {
+    s.point(.Move, x1, y1)
+    s.point(.Down, x1, y1)
+    for i in 1..=6 {
+        let part = i.to_f64() / 6.0
+        s.send(.Pointer(editor.Pointer { phase: .Move, x: x1 + (x2 - x1) * part, y: y1 + (y2 - y1) * part, buttons: 1, pressure: 0.5 }))
+    }
+    s.point(.Up, x2, y2)
+}
+
+priv const CODES: [(str, str); 12] = [("/", "Slash"), ("?", "Slash"), ("'", "Quote"), ("Enter", "Enter"), ("Escape", "Escape"), ("Tab", "Tab"), ("ArrowRight", "ArrowRight"), ("ArrowDown", "ArrowDown"), (" ", "Space"), ("Delete", "Delete"), ("=", "Equal"), ("-", "Minus")]
+
+priv fn code_of(key: str) -> str {
+    for (name, code) in CODES { if name == key { return code.clone() } }
+    let upper = capitalized(key)
+    if key.len() == 1 && key.byte(0) >= '0' && key.byte(0) <= '9' { "Digit$key" } else { "Key$upper" }
+}
+
+fn Stage.key(mut s: Stage, key: str, mods: editor.Mods = editor.Mods {}) {
+    s.send(.Key(editor.Key { key: key.clone(), code: code_of(key), mods }))
+    s.send(.Key(editor.Key { key: key.clone(), code: code_of(key), mods, down: false }))
+    if mods != (editor.Mods {}) { s.send(.Key(editor.Key { key: if mods.alt { "Alt" } else if mods.ctrl { "Control" } else { "Shift" }, down: false })) }
+}
+
+const CTRL: editor.Mods = editor.Mods { ctrl: true }
+const ALT: editor.Mods = editor.Mods { alt: true }
+
+fn Stage.type_text(mut s: Stage, text: str) { s.send(.Text { text: text.clone() }) }
+
+/// Ctrl+V with this text on the clipboard.
+fn Stage.paste(mut s: Stage, text: str) {
+    s.key("v", CTRL)
+    let asked: Option<u32> = .None
+    for r in s.asked { if r is .ReadClipboard { id } { asked = .Some(id) } }
+    if asked is .Some(id) { s.send(.Reply(.Clipboard { id, content: editor.ClipboardContent { text: text.clone() } })) }
+}
+
+/// What the window gives when the wheel button pastes.
+fn Stage.answer_primary(mut s: Stage, text: str) {
+    let asked: Option<u32> = .None
+    for r in s.asked { if r is .ReadPrimary { id } { asked = .Some(id) } }
+    s.asked.clear()
+    if asked is .Some(id) { s.send(.Reply(.Clipboard { id, content: editor.ClipboardContent { text: text.clone() } })) }
+}
+
+/// Chooses a tool by its key and draws with it from corner to corner.
+fn Stage.draw(mut s: Stage, key: str, x1: f64 = 600.0, y1: f64 = 350.0, x2: f64 = 800.0, y2: f64 = 470.0) {
+    s.key(key)
+    s.drag(x1, y1, x2, y2)
+}
+
+struct NoControl { name: str }
+
+fn Stage.place(s: Stage, role: widget.Role, name: str) -> geo.Point fails { NoControl } {
+    let a = s.c.ui.find(role, name) ?? fail NoControl { name: name.clone() }
+    geo.pt((a.bounds.x1 + a.bounds.x2) / 2.0, (a.bounds.y1 + a.bounds.y2) / 2.0)
+}
+
+fn Stage.click(mut s: Stage, role: widget.Role, name: str) needs { std.test.Asserts } fails { NoControl } {
+    if !s.has(role, name) { std.test.fail_msg("no $role called $name") }
+    let p = s.place(role, name)?
+    s.click_at(p.x, p.y)
+}
+
+fn Stage.has(s: Stage, role: widget.Role, name: str) -> bool { s.c.ui.find(role, name) is .Some(_) }
+
+fn Stage.is_on(s: Stage, role: widget.Role, name: str) -> bool { if s.c.ui.find(role, name) is .Some(a) { a.checked == .Some(true) } else { false } }

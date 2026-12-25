@@ -1,0 +1,328 @@
+/// Turns the laid out nodes into drawing commands.
+namespace widget
+
+/// Records everything that touches `area` into `list`, in logical pixels: render it scaled by `Screen.scale`, after
+/// clearing `area` rounded outwards to whole pixels. `lists` holds the pictures shown with `Ui.picture`, and `images`
+/// those of `Ui.image`; emojis are added to it, so it has to be the same one every time.
+pub fn Ui.paint(
+    mut ui: Ui, mut list: raster.List, area: geo.Bounds, lists: raster.ListStore, mut fonts: typeface.Fonts, mut images: raster.ImageStore
+) needs { std.tasks.Tasks } {
+    if ui.nodes.is_empty() { return }
+    let area = grown(area, 1.0 / ui.screen.scale)
+    ui.paint_node(mut list, 0, area, ui.theme.on_surface, lists, mut fonts, mut images)
+    for k in 0..ui.floats.len() { ui.paint_node(mut list, ui.floats[k].to_u64(), area, ui.theme.on_surface, lists, mut fonts, mut images) }
+    ui.paint_lift(mut list, area, lists, mut fonts, mut images)
+}
+
+/// The nearest edge between device pixels.
+@inline
+fn Ui.snap(ui: Ui, x: f64) -> f64 { (x * ui.screen.scale + 0.5).floor() / ui.screen.scale }
+
+fn Ui.snapped(ui: Ui, b: geo.Bounds) -> geo.Bounds {
+    geo.Bounds { x1: ui.snap(b.x1), y1: ui.snap(b.y1), x2: ui.snap(b.x2), y2: ui.snap(b.y2) }
+}
+
+priv fn grown(b: geo.Bounds, by: f64) -> geo.Bounds { geo.Bounds { x1: b.x1 - by, y1: b.y1 - by, x2: b.x2 + by, y2: b.y2 + by } }
+
+priv fn grown_radii(r: raster.Radii, by: f64) -> raster.Radii {
+    raster.Radii { tl: grown_radius(r.tl, by), tr: grown_radius(r.tr, by), br: grown_radius(r.br, by), bl: grown_radius(r.bl, by) }
+}
+
+@inline
+priv fn grown_radius(r: f64, by: f64) -> f64 { if r > 0.0 { std.num.max(r + by, 0.0) } else { 0.0 } }
+
+fn Ui.paint_node(
+    mut ui: Ui, mut list: raster.List, i: u64, area: geo.Bounds, ink: raster.Color, lists: raster.ListStore, mut fonts: typeface.Fonts, mut images: raster.ImageStore
+) needs { std.tasks.Tasks } {
+    let place = ui.places[i]
+    if !touches(place.reach, area) { return }
+    let node = ui.nodes[i]
+    let r = ui.snapped(place.rect())
+    let ink = if node.ink.a != 0 { node.ink } else { ink }
+    let depth: u64 = 0
+    let radii = raster.Radii {}
+    if node.style != NOBODY {
+        let s = ui.styles[node.style.to_u64()]
+        let look = ui.look_now(i)
+        radii = s.radii
+        if look.ink.a != 0 { ink = look.ink }
+        if look.opacity <= 0.0 { return }
+        if look.dx != 0.0 || look.dy != 0.0 || look.scale != 1.0 {
+            let k = look.scale.to_f64()
+            let c = geo.pt((r.x1 + r.x2) / 2.0, (r.y1 + r.y2) / 2.0)
+            let dx = if ui.is_rtl { -look.dx.to_f64() } else { look.dx.to_f64() }
+            list.push_transform(geo.Affine { a: k, b: 0.0, c: 0.0, d: k, e: c.x * (1.0 - k) + dx, f: c.y * (1.0 - k) + look.dy.to_f64() })
+            depth += 1
+        }
+        if look.opacity < 1.0 {
+            list.push_layer(look.opacity.to_f64(), .SrcOver)
+            depth += 1
+        }
+        ui.paint_box(mut list, r, s, look)
+        if node.afloat is .Some(_) { ui.paint_arrow(mut list, i, r) }
+    }
+    ui.paint_what(mut list, i, r, ink, lists, mut fonts, mut images)
+    if node.end.to_u64() > i + 1 {
+        if node.has(CLIPS) { list.push_clip_rrect(grown(r, -ui.border_of(i)), grown_radii(radii, -ui.border_of(i)), true) }
+        let c = i + 1
+        while c < node.end.to_u64() {
+            if ui.nodes[c].afloat is .None { ui.paint_node(mut list, c, area, ink, lists, mut fonts, mut images) }
+            c = ui.nodes[c].end.to_u64()
+        }
+        if node.has(CLIPS) { list.pop() }
+    }
+    if node.has(SCROLLS_X | SCROLLS_Y) {
+        if ui.thumb(i) is .Some((t, _)) {
+            let is_held = ui.holds.find_index({ h => h.bar == node.id }) is .Some(_)
+            let color = if is_held { ui.theme.scrollbar_thumb_hover } else { ui.theme.scrollbar_thumb }
+            list.fill_rrect(ui.snapped(t), raster.Radii.all(BAR / 2.0), color)
+        }
+    }
+    for _ in 0..depth { list.pop() }
+}
+
+priv fn each_layer(s: Shadow, take: (ShadowLayer) -> ()) {
+    match s {
+        .None => ()
+        .Island => for layer in SHADOW_ISLAND { take(layer) }
+        .IslandStronger => for layer in SHADOW_ISLAND_STRONGER { take(layer) }
+        .Modal => for layer in MODAL_SHADOW { take(layer) }
+        .Dropdown => for layer in LIBRARY_DROPDOWN_SHADOW { take(layer) }
+        .Message => for layer in CHAT_MSG_SHADOW { take(layer) }
+        .Sidebar => for layer in SIDEBAR_SHADOW { take(layer) }
+        .Card => {
+            take(ShadowLayer { dy: 16.0, blur: 48.0, spread: 0.0, color: raster.Color.rgba(0, 0, 0, 20) })
+            take(ShadowLayer { dy: 2.0, blur: 8.0, spread: 0.0, color: raster.Color.rgba(0, 0, 0, 10) })
+        }
+        .Knob => take(ShadowLayer { dy: 1.0, blur: 3.0, spread: 0.0, color: raster.Color.rgba(0, 0, 0, 64) })
+        .Raised => take(ShadowLayer { dy: 1.0, blur: 3.0, spread: 0.0, color: raster.Color.rgba(0, 0, 0, 36) })
+        .Lifted => take(ShadowLayer { dy: 6.0, blur: 16.0, spread: 0.0, color: raster.Color.rgba(0, 0, 0, 64) })
+    }
+}
+
+priv fn each_look(s: Style, take: (Look) -> ()) {
+    take(s.base)
+    if s.hover is .Some(look) { take(look) }
+    if s.press is .Some(look) { take(look) }
+    if s.focus is .Some(look) { take(look) }
+}
+
+/// How far a style may paint outside its box.
+priv fn style_reach(s: Style) -> f64 {
+    let far: f64 = 0.0
+    each_layer(s.shadow) { layer => far = std.num.max(far, layer.dy + layer.blur * 1.5 + layer.spread + 1.0) }
+    each_look(s) { look => far = std.num.max(far, look.ring_width.to_f64()) }
+    far
+}
+
+/// How far a style may move its box.
+priv fn style_drift(s: Style) -> f64 {
+    let far: f64 = 0.0
+    each_look(s) { look =>
+        let growth = if look.scale > 1.0 { (look.scale.to_f64() - 1.0) * 200.0 } else { 0.0 }
+        far = std.num.max(far, std.num.max(look.dx.abs(), look.dy.abs()).to_f64() + growth)
+    }
+    // The bounce overshoots a little.
+    match s.enter {
+        .Pop | .Bounce | .Pulse => far + 40.0
+        _ => if s.ease > 0.0 && far > 0.0 { far + 1.0 } else { far }
+    }
+}
+
+fn Ui.paint_box(ui: Ui, mut list: raster.List, r: geo.Bounds, s: Style, look: Look) {
+    each_layer(s.shadow) { layer =>
+        list.shadow(r, s.radii, layer.blur / 2.0, geo.pt(0.0, layer.dy), layer.spread, layer.color)
+    }
+    let ring = look.ring_width.to_f64()
+    if ring > 0.0 { list.shadow(r, s.radii, 0.0, geo.pt(0.0, 0.0), ring, look.ring) }
+    let is_round = s.radii != raster.Radii {}
+    if is_round { list.fill_rrect(r, s.radii, look.fill) } else { list.fill_rect(r, look.fill) }
+    if ring < 0.0 { list.stroke_rrect(grown(r, ring / 2.0), grown_radii(s.radii, ring / 2.0), raster.StrokeStyle { width: -ring }, look.ring) }
+    if s.border_width > 0.0 && look.border.a != 0 {
+        let w = std.num.max(ui.snap(s.border_width), 1.0 / ui.screen.scale)
+        let style = raster.StrokeStyle { width: w }
+        if s.dash > 0.0 {
+            style.dash = [s.dash, s.dash]
+            // Upstream's marching ants go around by one dash and gap in 0.8 seconds.
+            if s.is_marching && !ui.is_calm { style.dash_offset = -(ui.now / 800.0 % 1.0) * s.dash * 2.0 }
+        }
+        let edge = grown(r, -w / 2.0)
+        if is_round || s.dash > 0.0 { list.stroke_rrect(edge, grown_radii(s.radii, -w / 2.0), style, look.border) } else { list.stroke_rect(edge, style, look.border) }
+    }
+}
+
+fn Ui.paint_what(
+    mut ui: Ui, mut list: raster.List, i: u64, r: geo.Bounds, ink: raster.Color, lists: raster.ListStore, mut fonts: typeface.Fonts, mut images: raster.ImageStore
+) needs { std.tasks.Tasks } {
+    let node = ui.nodes[i]
+    match node.what {
+        .Box => ()
+        .Text { align, .. } => ui.paint_text(mut list, i, align, ink, mut fonts, mut images)
+        .Icon(icon) => ui.icons.draw(mut list, icon, r, ink, ui.theme, node.has(CHECKED), ui.is_rtl)
+        .Field { .. } => ui.paint_field(mut list, i, ink, mut fonts, mut images)
+        .Drawing(k) => list.append(ui.drawings[k.to_u64()].list, geo.Affine.translation(r.x1, r.y1))
+        .Picture { list: id, x, y, scale } => {
+            list.push_clip_rect(r)
+            list.append_ref(lists, id, geo.Affine { a: scale, b: 0.0, c: 0.0, d: scale, e: r.x1 + x, f: r.y1 + y })
+            list.pop()
+        }
+        .Image { id, w, h } => list.image(id, geo.Bounds { x1: 0.0, y1: 0.0, x2: w.to_f64(), y2: h.to_f64() }, r, 1.0, .Linear)
+        .Hole => {
+            list.push_layer(1.0, .DestinationOut)
+            list.fill_rect(r, raster.Color.BLACK)
+            list.pop()
+        }
+        .Spinner => ui.paint_spinner(mut list, r, ink)
+        .Ring(done) => paint_ring(mut list, r, done.to_f64(), ink)
+        .Hues => paint_hues(mut list, r)
+        .Shades(hue) => paint_shades(mut list, r, hue)
+        .Fade(color) => paint_fade(mut list, r, color)
+        .Checkers(radius) => paint_checkers(mut list, r, radius.to_f64())
+    }
+}
+
+/// The tangent of the 20 degrees that Chromium leans letters by.
+priv const SLANT: f64 = 0.36397
+
+fn Ui.paint_line(
+    mut ui: Ui, mut list: raster.List, line: typeface.LineLayout, set: Setting, x: f64, y: f64, ink: raster.Color, mut fonts: typeface.Fonts,
+    mut images: raster.ImageStore
+) needs { std.tasks.Tasks } {
+    let place = geo.Affine.translation(x, y)
+    if set.slant { place.c = -SLANT }
+    list.push_transform(place)
+    ui.emojis.draw_line(mut list, mut fonts, mut images, line, set.size, ink)
+    list.pop()
+}
+
+fn Ui.paint_text(
+    mut ui: Ui, mut list: raster.List, i: u64, align: Align, ink: raster.Color, mut fonts: typeface.Fonts, mut images: raster.ImageStore
+) needs { std.tasks.Tasks } {
+    let place = ui.places[i]
+    if place.text == NOBODY { return }
+    let block = ui.shapes.blocks[place.text.to_u64()]
+    let up = baseline(block.setting)
+    for k in 0..block.lines.len() {
+        let free = place.w - block.lines[k].layout.width
+        let is_end = (align is .End) != ui.is_rtl && !(align is .Center)
+        let x = place.x + (if align is .Center { free / 2.0 } else if is_end { free } else { 0.0 })
+        let y = ui.snap(place.y + k.to_f64() * block.setting.line + up)
+        ui.paint_line(mut list, block.lines[k].layout, block.setting, x, y, ink, mut fonts, mut images)
+    }
+}
+
+/// Upstream's Spinner.scss: a circle turning in 1.6 seconds whose dash grows and shrinks meanwhile.
+fn Ui.paint_spinner(ui: Ui, mut list: raster.List, r: geo.Bounds, ink: raster.Color) {
+    let t = ui.now / 1600.0 % 1.0
+    let (dash, offset) = if t < 0.5 { (1.0 + 149.0 * t * 2.0, 200.0 * t * 2.0) } else { (150.0 - 149.0 * (t * 2.0 - 1.0), 200.0 + 80.0 * (t * 2.0 - 1.0)) }
+    let k = std.num.min(r.x2 - r.x1, r.y2 - r.y1) / 100.0
+    list.push_transform(geo.Affine.translation((r.x1 + r.x2) / 2.0, (r.y1 + r.y2) / 2.0))
+    list.push_transform(geo.Affine.rotation(t * 2.0 * std.f64.PI))
+    let style = raster.StrokeStyle { width: 8.0 * k, cap: .Round }
+    list.stroke(arc(46.0 * k, offset / 46.0, (offset + std.num.min(dash, 289.0)) / 46.0), style, ink)
+    list.pop()
+    list.pop()
+}
+
+/// Part of a circle around the origin, clockwise between two angles in radians.
+priv fn arc(radius: f64, from: f64, to: f64) -> geo.Path {
+    let p = geo.Path.new()
+    let steps = std.num.max(((to - from) / (std.f64.PI / 4.0)).ceil(), 1.0)
+    let step = (to - from) / steps
+    let k = 4.0 / 3.0 * geo.js.tan(step / 4.0)
+    p.move_to(radius * geo.js.cos(from), radius * geo.js.sin(from))
+    for n in 0..steps.to_u64() {
+        let a = from + step * n.to_f64()
+        let b = a + step
+        let (ax, ay) = (geo.js.cos(a), geo.js.sin(a))
+        let (bx, by) = (geo.js.cos(b), geo.js.sin(b))
+        p.cubic_to(radius * (ax - k * ay), radius * (ay + k * ax), radius * (bx + k * by), radius * (by - k * bx), radius * bx, radius * by)
+    }
+    p
+}
+
+/// The ring of upstream's ProgressRing, in the current color.
+priv fn paint_ring(mut list: raster.List, r: geo.Bounds, done: f64, ink: raster.Color) {
+    let k = (r.x2 - r.x1) / 24.0
+    let style = raster.StrokeStyle.round(2.4 * k)
+    list.push_transform(geo.Affine.translation((r.x1 + r.x2) / 2.0, (r.y1 + r.y2) / 2.0))
+    list.stroke_circle(geo.pt(0.0, 0.0), 10.4 * k, style, ink.fade(0.25))
+    let from = -std.f64.PI / 2.0
+    if done > 0.0 { list.stroke(arc(10.4 * k, from, from + 2.0 * std.f64.PI * std.num.min(done, 1.0)), style, ink) }
+    list.pop()
+}
+
+// The surfaces of the color picker
+
+/// The color at a hue in turns, a saturation and a brightness.
+pub fn hsv(hue: f64, saturation: f64, value: f64) -> raster.Color {
+    raster.Color { r: hsv_part(5.0, hue, saturation, value), g: hsv_part(3.0, hue, saturation, value), b: hsv_part(1.0, hue, saturation, value), a: 255 }
+}
+
+priv fn hsv_part(n: f64, hue: f64, saturation: f64, value: f64) -> u8 {
+    let k = (n + hue * 6.0) % 6.0
+    let c = value - value * saturation * std.num.max(0.0, std.num.min(std.num.min(k, 4.0 - k), 1.0))
+    (c * 255.0 + 0.5).to_u8()
+}
+
+/// Hue in turns, saturation and brightness of a color.
+pub fn to_hsv(c: raster.Color) -> (f64, f64, f64) {
+    let r = c.r.to_f64() / 255.0
+    let g = c.g.to_f64() / 255.0
+    let b = c.b.to_f64() / 255.0
+    let high = std.num.max(r, std.num.max(g, b))
+    let span = high - std.num.min(r, std.num.min(g, b))
+    if span == 0.0 { return (0.0, 0.0, high) }
+    let hue = if high == r { (g - b) / span } else if high == g { 2.0 + (b - r) / span } else { 4.0 + (r - g) / span }
+    ((if hue < 0.0 { hue + 6.0 } else { hue }) / 6.0, span / high, high)
+}
+
+priv fn paint_hues(mut list: raster.List, r: geo.Bounds) {
+    let stops: Vec<raster.Stop> = []
+    for n in 0..7 { stops.push(raster.Stop { at: n.to_f64() / 6.0, color: hsv((n % 6).to_f64() / 6.0, 1.0, 1.0) }) }
+    list.gradient_rrect(r, raster.Radii.all((r.y2 - r.y1) / 2.0), geo.pt(r.x1, r.y1), geo.pt(r.x2, r.y1), stops)
+}
+
+priv fn paint_shades(mut list: raster.List, r: geo.Bounds, hue: f64) {
+    let white = raster.Color.WHITE
+    let black = raster.Color.BLACK
+    let round = raster.Radii.all(4.0)
+    list.gradient_rrect(r, round, geo.pt(r.x1, r.y1), geo.pt(r.x2, r.y1), [raster.Stop { at: 0.0, color: white }, raster.Stop { at: 1.0, color: hsv(hue, 1.0, 1.0) }])
+    list.gradient_rrect(r, round, geo.pt(r.x1, r.y1), geo.pt(r.x1, r.y2), [raster.Stop { at: 0.0, color: black.fade(0.0) }, raster.Stop { at: 1.0, color: black }])
+}
+
+priv fn paint_fade(mut list: raster.List, r: geo.Bounds, color: raster.Color) {
+    let round = (r.y2 - r.y1) / 2.0
+    paint_checkers(mut list, r, round)
+    let solid = raster.Color { a: 255, ..color }
+    list.gradient_rrect(r, raster.Radii.all(round), geo.pt(r.x1, r.y1), geo.pt(r.x2, r.y1), [raster.Stop { at: 0.0, color: solid.fade(0.0) }, raster.Stop { at: 1.0, color: solid }])
+}
+
+/// The squares behind a transparent color, as in upstream's `.is-transparent` background image.
+/// Upstream's 16 pixel tile, `left center`.
+priv fn paint_checkers(mut list: raster.List, r: geo.Bounds, radius: f64) {
+    let side: f64 = 8.0
+    list.push_clip_rrect(r, raster.Radii.all(radius), true)
+    let squares = geo.Path.new()
+    let y = (r.y1 + r.y2) / 2.0 - side
+    let is_even = true
+    while y > r.y1 {
+        y -= side
+        is_even = !is_even
+    }
+    while y < r.y2 {
+        let x = r.x1 + (if is_even { 0.0 } else { side })
+        while x < r.x2 {
+            squares.move_to(x, y)
+            squares.line_to(x + side, y)
+            squares.line_to(x + side, y + side)
+            squares.line_to(x, y + side)
+            squares.close()
+            x += side * 2.0
+        }
+        y += side
+        is_even = !is_even
+    }
+    list.fill(squares, .NonZero, raster.Color.rgba(0, 0, 0, 20))
+    list.pop()
+}

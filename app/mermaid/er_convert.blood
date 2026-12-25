@@ -1,0 +1,92 @@
+/// ER diagrams as element skeletons. Port of the converter's `pele/er.ts` and `converter/types/er.ts`.
+namespace mermaid
+
+fn ErCardinality.arrowhead(card: ErCardinality) -> Option<model.Arrowhead> {
+    match card {
+        .OnlyOne => .Some(.CardinalityExactlyOne)
+        .ZeroOrOne => .Some(.CardinalityZeroOrOne)
+        .ZeroOrMore => .Some(.CardinalityZeroOrMany)
+        .OneOrMore => .Some(.CardinalityOneOrMany)
+        .MdParent => .Some(.CardinalityOne)
+    }
+}
+
+/// An entity: its box, labeled with its name, the divider below the name, and the texts of its attributes, grouped.
+struct DrawnEntity { box: model.Skeleton, lines: Vec<DrawnLine> = [], texts: Vec<DrawnText> = [] }
+
+fn Svg.read_entity(s: Svg, entity: ErEntity, group: u64, area: Area, box: u64, mut ids: NewIds) -> DrawnEntity {
+    let table = !entity.attributes.is_empty()
+    let group_id = if table { ids.next() } else { "" }
+    let stroke = s.style_color(box, "stroke")
+    let title = NONE
+    for child in s.children(group) { if title == NONE && s.attr(child, "class").contains("pele-label") { title = child } }
+    let vertical: model.VerticalAlign = if table { .Top } else { .Middle }
+    let e = container_skeleton(.Rectangle, entity.id, area, join(s.text_lines(title), "\n"), .Some(s.font_size(title)), s.style_color(title, "fill"), group_id, vertical, .Some(.Center))
+    e.background_color = .Some(color_or(s.style_color(box, "fill"), NODE_FILL))
+    e.stroke_color = some_text(stroke)
+    e.stroke_width = s.stroke_width(box)
+    if !s.style(box, "stroke-dasharray").is_empty() { e.stroke_style = .Some(.Dashed) }
+    let out = DrawnEntity { box: e }
+    for divider in s.all(group, ".pele-er-divider") {
+        for line in s.path_lines(divider) {
+            out.lines.push(DrawnLine { start: line.start, end: line.end, id: ids.next(), color: stroke.clone(), width: out.box.stroke_width, style: out.box.stroke_style, group: group_id.clone() })
+        }
+    }
+    for text in s.all(group, ".pele-er-attributes text") { out.texts.push(s.grouped_text(text, group_id, mut ids)) }
+    out
+}
+
+priv fn convert_er(db: ErDb, s: Svg) -> Vec<model.Skeleton> {
+    let ids = NewIds {}
+    let boxes: Vec<model.Skeleton> = []
+    let lines: Vec<DrawnLine> = []
+    let texts: Vec<DrawnText> = []
+    let areas: Map<str, Area> = Map.new()
+    // Entities are drawn with their name as id, and related by their id.
+    let groups = s.by_id("g.pele-node.pele-entity[data-id]")
+    for entity in db.entities {
+        let group = groups.get(entity.label)
+        let box = NONE
+        for child in s.children(group) { if box == NONE && s.tag(child) == "rect" { box = child } }
+        let found = s.bounds(box)
+        let .Some(area) = found else { continue }
+        areas.insert(entity.id.clone(), area)
+        let drawn = s.read_entity(entity, group, area, box, mut ids)
+        boxes.push(drawn.box)
+        lines.append_move(drawn.lines)
+        texts.append_move(drawn.texts)
+    }
+
+    let labels = s.by_id("g.pele-edge-label[data-id]")
+    let edges = s.numbered_edges("g.pele-edges > g.pele-edge[data-id]")
+    // Relationships lie below the entities they connect.
+    let out: Vec<model.Skeleton> = []
+    for i in 0..db.relationships.len() {
+        let r = db.relationships[i]
+        let group = edges.lookup("$i") ?? NONE
+        let read = s.read_edge(group)
+        let ends = (areas.lookup(r.a), areas.lookup(r.b))
+        let .Some(edge) = read else { continue }
+        if edge.route.len() < 2 || ends.0 is .None || ends.1 is .None { continue }
+        let own = r.a == r.b
+        // The markers at both ends need room.
+        let route = if own { edge.route.clone() } else { lengthen_route_ends(orient_route(edge.route.clone(), ends.0, ends.1)) }
+        let role = decode_mermaid_text(r.role)
+        // The label of a relationship to itself would cover its small loop, so it is put next to it, where Pele drew it.
+        let label = labels.get(s.attr(group, "data-id"))
+        let drawn = if own { s.first(label, "text") } else { NONE }
+        if drawn != NONE { texts.push(s.text_block(drawn)) }
+        let labeled = !role.is_empty() && drawn == NONE
+        let e = route_arrow(route, r.card_b.arrowhead(), r.card_a.arrowhead(), if labeled { role } else { "" }, if labeled { s.label_position(route, label) } else { .None }, if labeled { .Some(.Center) } else { .None })
+        if !r.identifying { e.stroke_style = .Some(.Dashed) }
+        e.start = bound_to(.Rectangle, r.a)
+        e.end = bound_to(.Rectangle, r.b)
+        // Relationships run at right angles, with corners too tight for Excalidraw to round without overshooting.
+        if route.len() > 2 && !own { e.roundness = .Some(.None) }
+        out.push(e)
+    }
+    out.append_move(boxes)
+    for line in lines { out.push(line_skeleton(line)) }
+    for t in texts { out.push(text_skeleton(t)) }
+    out
+}

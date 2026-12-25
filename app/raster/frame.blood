@@ -1,0 +1,460 @@
+/// Expanding lists into the flat, culled, viewport-relative draws one frame needs.
+namespace raster
+
+/// Viewport pixels `x0..x1` by `y0..y1`.
+@derive(Copy, Eq)
+priv struct Box { x0: i32, y0: i32, x1: i32, y1: i32 }
+
+priv fn meet(a: Box, b: Box) -> Box {
+    Box { x0: std.num.max(a.x0, b.x0), y0: std.num.max(a.y0, b.y0), x1: std.num.min(a.x1, b.x1), y1: std.num.min(a.y1, b.y1) }
+}
+priv fn void(b: Box) -> bool { b.x1 <= b.x0 || b.y1 <= b.y0 }
+priv fn holds(outer: Box, b: Box) -> bool { b.x0 >= outer.x0 && b.y0 >= outer.y0 && b.x1 <= outer.x1 && b.y1 <= outer.y1 }
+
+@derive(Copy, Eq)
+priv enum Paint { Solid, Gradient, Image, Glyphs, Shadow, Clip, Layer, Pop }
+
+/// `at` and `n` index what the paint uses. `masked`: some of it lies where an open clip is not fully open.
+@derive(Copy)
+priv struct Draw {
+    paint: Paint
+    rule: Rule = .NonZero
+    blend: Blend = .SrcOver
+    aa: bool = true
+    masked: bool = false
+    color: u32 = 0
+    alpha: u32 = 255
+    at: u32 = 0
+    n: u32 = 0
+    end: u32 = NONE
+    unit: u32 = NONE
+    slot: u32 = 0
+    area: Box
+}
+
+@derive(Copy)
+priv struct GlyphDraw { mask: u32, x: i32, y: i32 }
+@derive(Copy)
+priv struct GlyphPath { outline: u32, m: geo.Affine }
+
+/// Position along the gradient at the viewport's origin and its change per pixel, into `ramps[ramp..]`.
+@derive(Copy)
+priv struct GradientDraw { t: f64, dx: f64, dy: f64, ramp: u32 }
+
+/// `inv` takes viewport pixels to pixels of mip `level`; samples stay within `x0..=x1`, `y0..=y1`.
+@derive(Copy)
+priv struct ImageDraw { image: u32, level: u32, smooth: bool, inv: geo.Affine, x0: i64, y0: i64, x1: i64, y1: i64 }
+
+@derive(Copy)
+priv struct ShadowDraw { patch: u32, inv: geo.Affine, straight: bool, x: i32, y: i32, w: i32, h: i32 }
+
+/// What encloses a draw: the box it can't leave and the box in which every open clip is fully open.
+@derive(Copy)
+priv struct Space { clip: Box, open: Box }
+
+@derive(Copy)
+priv struct Opened { space: Space, draw: u32, fade: f64 }
+
+priv struct Frame {
+    w: i32 = 0
+    h: i32 = 0
+    draws: Vec<Draw> = []
+    jobs: Vec<Job> = []
+    glyphs: Vec<GlyphDraw> = []
+    glyph_paths: Vec<GlyphPath> = []
+    gradients: Vec<GradientDraw> = []
+    ramps: Vec<u32> = []
+    images: Vec<ImageDraw> = []
+    shadows: Vec<ShadowDraw> = []
+    opened: Vec<Opened> = []
+    weight: u64 = 0
+}
+
+priv fn frame_reset(mut f: Frame, w: i32, h: i32) {
+    f.w = w
+    f.h = h
+    f.draws.clear()
+    f.jobs.clear()
+    f.glyphs.clear()
+    f.glyph_paths.clear()
+    f.gradients.clear()
+    f.ramps.clear()
+    f.images.clear()
+    f.shadows.clear()
+    f.opened.clear()
+    f.weight = 0
+}
+
+/// What the walk needs besides the frame it fills.
+priv struct Tools { glyphs: GlyphCache = GlyphCache {}, shadows: ShadowCache = ShadowCache {} }
+
+priv const MAX_REF_DEPTH: u32 = 32
+
+priv fn to_box(b: geo.Bounds, limit: Box) -> Box {
+    Box {
+        x0: std.f64.floor(clamp(b.x1 - 0.01, limit.x0.to_f64(), limit.x1.to_f64())).to_i32()
+        y0: std.f64.floor(clamp(b.y1 - 0.01, limit.y0.to_f64(), limit.y1.to_f64())).to_i32()
+        x1: std.f64.ceil(clamp(b.x2 + 0.01, limit.x0.to_f64(), limit.x1.to_f64())).to_i32()
+        y1: std.f64.ceil(clamp(b.y2 + 0.01, limit.y0.to_f64(), limit.y1.to_f64())).to_i32()
+    }
+}
+
+/// Adds what `l` shows inside `within`. `view` takes list space to the viewport, `fade` multiplies every alpha.
+priv fn expand<G: GlyphSource>(
+    mut f: Frame, mut tools: Tools, l: List, id: u32, view: geo.Affine, within: Space, fade: f64,
+    images: ImageStore, lists: ListStore, source: G, depth: u32,
+) {
+    let floor = f.opened.len()
+    let space = within
+    let fade = fade
+    let i: u64 = 0
+    while i < l.ops.len() {
+        let op = l.ops[i]
+        i += 1
+        if op.kind is .Pop {
+            if f.opened.len() > floor && f.opened.try_pop() is .Some(o) {
+                space = o.space
+                fade = o.fade
+                if o.draw != NONE {
+                    f.draws[o.draw].end = f.draws.len().to_u32()
+                    f.draws.push(Draw { paint: .Pop, at: o.draw, area: f.draws[o.draw].area })
+                }
+            }
+            continue
+        }
+        let bounds = op.bounds
+        if op.kind is .Ref {
+            // The list may have been rebuilt since.
+            let .Some(now) = lists.slots[op.at].extent else { continue }
+            bounds = mapped(l.xforms[op.xform], now)
+        }
+        let b = mapped(view, bounds)
+        let area = to_box(b, space.clip)
+        if void(area) {
+            if op.end != NONE { i = op.end.to_u64() + 1 }
+            continue
+        }
+        let m = view.then_inner(l.xforms[op.xform])
+        let masked = !holds(space.open, area)
+        match op.kind {
+            .FillPath | .FillRect | .FillRRect | .StrokePath | .StrokeRect | .StrokeRRect => {
+                let d = Draw { paint: .Solid, rule: op.rule, masked, area }
+                if op.gradient != NONE {
+                    d.paint = .Gradient
+                    d.alpha = opacity(fade)
+                    d.at = add_gradient_draw(mut f, l, l.gradients[op.gradient], m)
+                } else {
+                    d.color = op.color.fade(fade).premultiplied()
+                    if d.color >> 24 == 0 { continue }
+                }
+                let (shape, weight): (Shape, u32) = match op.kind {
+                    .FillPath => (Shape.Fill, 2 + path_weight(l, op, m, f.w, f.h))
+                    .StrokePath => (Shape.Stroke, 4 + 4 * (l.paths[op.at].points_end - l.paths[op.at].points))
+                    .FillRect | .FillRRect => (Shape.Rect, 4)
+                    _ => (Shape.StrokeRect, 16)
+                }
+                add_job(mut f, d, Job { shape, list: id, op: (i - 1).to_u32(), m, draw: 0, weight })
+            }
+            .Image => {
+                let alpha = opacity(op.alpha.to_f64() * fade)
+                let rec = l.images[op.at]
+                if alpha == 0 { continue }
+                if add_image_draw(mut f, images, rec, m) is .Some(at) {
+                    let d = Draw { paint: .Image, masked, alpha, at, area }
+                    add_job(mut f, d, Job { shape: .Quad, list: id, op: (i - 1).to_u32(), m, draw: 0, weight: 4 })
+                }
+            }
+            .Shadow => {
+                let color = op.color.fade(fade).premultiplied()
+                if color >> 24 == 0 { continue }
+                let at = add_shadow_draw(mut f, mut tools.shadows, l.shadows[op.at], m)
+                add_job(mut f, Draw { paint: .Shadow, masked, color, at, area }, Job { shape: .Hole, list: id, op: (i - 1).to_u32(), m, draw: 0, weight: 8 })
+            }
+            .Glyphs => {
+                let color = op.color.fade(fade).premultiplied()
+                if color >> 24 == 0 { continue }
+                add_glyphs(mut f, mut tools.glyphs, l, op, (i - 1).to_u32(), id, m, source, Draw { paint: .Glyphs, masked, color, area })
+            }
+            .Ref => {
+                if depth < MAX_REF_DEPTH {
+                    expand(mut f, mut tools, lists.slots[op.at], op.at, m, space, fade, images, lists, source, depth + 1)
+                }
+            }
+            .ClipPath | .ClipRRect => {
+                let o = Opened { space, draw: NONE, fade }
+                space.clip = area
+                let plain: Option<(Box, Box, bool)> = if op.kind is .ClipRRect { straight_clip(l.shapes[op.at], m, op.aa) } else { .None }
+                if plain is .Some((outer, open, exact)) {
+                    space.clip = meet(area, outer)
+                    if exact {
+                        if void(space.clip) {
+                            space = o.space
+                            i = op.end.to_u64() + 1
+                            continue
+                        }
+                        f.opened.push(o)
+                        continue
+                    }
+                    space.open = meet(space.open, open)
+                } else {
+                    space.open = Box { x0: 0, y0: 0, x1: 0, y1: 0 }
+                }
+                o.draw = f.draws.len().to_u32()
+                f.opened.push(o)
+                let (shape, weight): (Shape, u32) = if op.kind is .ClipPath { (Shape.Fill, 2 + path_weight(l, op, m, f.w, f.h)) } else { (Shape.Rect, 4) }
+                add_job(mut f, Draw { paint: .Clip, rule: op.rule, aa: op.aa, masked, area }, Job { shape, list: id, op: (i - 1).to_u32(), m, draw: 0, weight })
+            }
+            .Layer => {
+                let alpha = op.alpha.to_f64()
+                let o = Opened { space, draw: NONE, fade }
+                space.clip = area
+                if op.blend is .SrcOver && alpha * fade <= 0.0 {
+                    space = o.space
+                    i = op.end.to_u64() + 1
+                    continue
+                }
+                if op.blend is .SrcOver && folds(l, i, op.end.to_u64(), alpha * fade) {
+                    f.opened.push(o)
+                    fade *= alpha
+                    continue
+                }
+                o.draw = f.draws.len().to_u32()
+                f.opened.push(o)
+                space.open = area
+                f.draws.push(Draw { paint: .Layer, blend: op.blend, masked, alpha: opacity(alpha * fade), area })
+                fade = 1.0
+            }
+            .Pop => ()
+        }
+    }
+    // A list left with open scopes closes them itself.
+    while f.opened.len() > floor && f.opened.try_pop() is .Some(o) {
+        if o.draw != NONE {
+            f.draws[o.draw].end = f.draws.len().to_u32()
+            f.draws.push(Draw { paint: .Pop, at: o.draw, area: f.draws[o.draw].area })
+        }
+    }
+}
+
+priv fn opacity(x: f64) -> u32 { (clamp(x, 0.0, 1.0) * 255.0 + 0.5).to_u32() }
+
+priv fn path_weight(l: List, op: Op, m: geo.Affine, w: i32, h: i32) -> u32 {
+    let points: u32 = 0
+    for p in l.paths.view_of()[op.at.to_u64()..(op.at + op.n).to_u64()] { if op.n == 1 || is_piece_seen(p, m, w, h) { points += p.points_end - p.points } }
+    points
+}
+
+/// A closed path that lies wholly to one side of the viewport adds as much winding as it takes away.
+priv fn is_piece_seen(p: PathRec, m: geo.Affine, w: i32, h: i32) -> bool {
+    if p.points == p.points_end { return false }
+    let b = mapped(m, p.bounds)
+    b.x2 >= -1.0 && b.y2 >= -1.0 && b.x1 <= w.to_f64() + 1.0 && b.y1 <= h.to_f64() + 1.0
+}
+
+priv fn add_job(mut f: Frame, d: Draw, job: Job) {
+    f.weight += job.weight.to_u64()
+    f.jobs.push(Job { draw: f.draws.len().to_u32(), ..job })
+    f.draws.push(d)
+}
+
+/// Whether a layer's opacity can go straight onto its content: a single shape, or no opacity at all, and nothing
+/// that blends with what is below.
+priv fn folds(l: List, from: u64, to: u64, alpha: f64) -> bool {
+    let shapes: u32 = 0
+    for i in from..to {
+        match l.ops[i].kind {
+            .Pop | .ClipPath | .ClipRRect => ()
+            .Layer => if !(l.ops[i].blend is .SrcOver) { return false }
+            .Ref => return false
+            _ => shapes += 1
+        }
+    }
+    alpha >= 1.0 || shapes <= 1
+}
+
+/// A clip that stays an upright rectangle: the pixels it touches, those it fully covers, and whether they are the same.
+priv fn straight_clip(s: ShapeRec, m: geo.Affine, aa: bool) -> Option<(Box, Box, bool)> {
+    let upright = m.b == 0.0 && m.c == 0.0
+    if !upright && !(m.a == 0.0 && m.d == 0.0) { return .None }
+    let b = mapped(m, s.rect)
+    let limit = Box { x0: -8_000_000, y0: -8_000_000, x1: 8_000_000, y1: 8_000_000 }
+    let near = 1.0 / 512.0
+    let square = is_square(s.radii)
+    if square && !aa {
+        let r = Box { x0: pixel(b.x1), y0: pixel(b.y1), x1: pixel(b.x2), y1: pixel(b.y2) }
+        return .Some((r, r, true))
+    }
+    let outer = Box {
+        x0: std.f64.floor(clamp(b.x1 + near, -8.0e6, 8.0e6)).to_i32()
+        y0: std.f64.floor(clamp(b.y1 + near, -8.0e6, 8.0e6)).to_i32()
+        x1: std.f64.ceil(clamp(b.x2 - near, -8.0e6, 8.0e6)).to_i32()
+        y1: std.f64.ceil(clamp(b.y2 - near, -8.0e6, 8.0e6)).to_i32()
+    }
+    let inner = Box {
+        x0: std.f64.ceil(clamp(b.x1 - near, -8.0e6, 8.0e6)).to_i32()
+        y0: std.f64.ceil(clamp(b.y1 - near, -8.0e6, 8.0e6)).to_i32()
+        x1: std.f64.floor(clamp(b.x2 + near, -8.0e6, 8.0e6)).to_i32()
+        y1: std.f64.floor(clamp(b.y2 + near, -8.0e6, 8.0e6)).to_i32()
+    }
+    if square && outer == inner { return .Some((meet(outer, limit), inner, true)) }
+    let r = most(most(s.radii.tl, s.radii.tr), most(s.radii.br, s.radii.bl))
+    let sx = if upright { std.f64.abs(m.a) } else { std.f64.abs(m.c) }
+    let sy = if upright { std.f64.abs(m.d) } else { std.f64.abs(m.b) }
+    // The inside of the corner arcs reaches to 1 - 1/sqrt(2) of the radius from each side.
+    let ix = std.f64.ceil(least(r * sx * 0.293, 1.0e6)).to_i32()
+    let iy = std.f64.ceil(least(r * sy * 0.293, 1.0e6)).to_i32()
+    let open = Box { x0: inner.x0 + ix, y0: inner.y0 + iy, x1: inner.x1 - ix, y1: inner.y1 - iy }
+    .Some((outer, open, false))
+}
+
+priv fn pixel(x: f64) -> i32 { std.f64.floor(clamp(x, -8.0e6, 8.0e6) + 0.5).to_i32() }
+
+priv fn invert(m: geo.Affine) -> geo.Affine {
+    let det = m.a * m.d - m.b * m.c
+    let k = 1.0 / det
+    geo.Affine {
+        a: m.d * k
+        b: -m.b * k
+        c: -m.c * k
+        d: m.a * k
+        e: (m.c * m.f - m.d * m.e) * k
+        f: (m.b * m.e - m.a * m.f) * k
+    }
+}
+
+/// Entries in a gradient's color table.
+priv const RAMP: u32 = 1024
+
+priv fn add_gradient_draw(mut f: Frame, l: List, g: GradientRec, m: geo.Affine) -> u32 {
+    let inv = invert(m)
+    let dx = g.p1.x - g.p0.x
+    let dy = g.p1.y - g.p0.y
+    let len = dx * dx + dy * dy
+    let k = if len > 0.0 { 1.0 / len } else { 0.0 }
+    let ramp = f.ramps.len().to_u32()
+    let stops = l.stops.view_of()[g.stops.to_u64()..(g.stops + g.stops_n).to_u64()]
+    for i in 0..RAMP { f.ramps.push(ramp_color(stops, i.to_f64() / (RAMP - 1).to_f64())) }
+    f.gradients.push(GradientDraw {
+        t: ((inv.e - g.p0.x) * dx + (inv.f - g.p0.y) * dy) * k
+        dx: (inv.a * dx + inv.b * dy) * k
+        dy: (inv.c * dx + inv.d * dy) * k
+        ramp
+    })
+    (f.gradients.len() - 1).to_u32()
+}
+
+priv fn ramp_color(stops: [Stop], t: f64) -> u32 {
+    if t <= stops[0].at { return stops[0].color.premultiplied() }
+    for i in 1..stops.len() {
+        if t <= stops[i].at {
+            let a = stops[i - 1]
+            let b = stops[i]
+            let k = if b.at > a.at { (t - a.at) / (b.at - a.at) } else { 1.0 }
+            return blend_color(a.color, b.color, k).premultiplied()
+        }
+    }
+    stops[stops.len() - 1].color.premultiplied()
+}
+
+priv fn blend_color(a: Color, b: Color, k: f64) -> Color {
+    Color { r: between_u8(a.r, b.r, k), g: between_u8(a.g, b.g, k), b: between_u8(a.b, b.b, k), a: between_u8(a.a, b.a, k) }
+}
+priv fn between_u8(a: u8, b: u8, k: f64) -> u8 { (a.to_f64() + (b.to_f64() - a.to_f64()) * k + 0.5).to_u8() }
+
+priv fn add_image_draw(mut f: Frame, images: ImageStore, rec: ImageRec, m: geo.Affine) -> Option<u32> {
+    if rec.image.to_u64() >= images.slots.len() || images.slots[rec.image].levels.is_empty() { return .None }
+    let w = rec.dst.x2 - rec.dst.x1
+    let h = rec.dst.y2 - rec.dst.y1
+    if w == 0.0 || h == 0.0 || m.a * m.d - m.b * m.c == 0.0 { return .None }
+    let to_src = geo.Affine {
+        a: (rec.src.x2 - rec.src.x1) / w
+        d: (rec.src.y2 - rec.src.y1) / h
+        e: rec.src.x1 - rec.dst.x1 * (rec.src.x2 - rec.src.x1) / w
+        f: rec.src.y1 - rec.dst.y1 * (rec.src.y2 - rec.src.y1) / h
+    }
+    let inv = to_src.then_inner(invert(m))
+    if !std.f64.is_finite(inv.a + inv.b + inv.c + inv.d + inv.e + inv.f) { return .None }
+    // Pixels of the image per device pixel, along either side of the image.
+    let (across, down) = (std.f64.sqrt(inv.a * inv.a + inv.c * inv.c), std.f64.sqrt(inv.b * inv.b + inv.d * inv.d))
+    let level: u64 = 0
+    let last = images.slots[rec.image].levels.len() - 1
+    let (step, most_step): (f64, f64) = match rec.sampling {
+        .Nearest => (0.0, 1.0)
+        .Linear => (least(across, down) + 1.0e-9, 2.0)
+        .Fine => (most(across, down), 1.35)
+    }
+    while level < last && step >= most_step {
+        step /= 2.0
+        level += 1
+    }
+    let base_w = images.slots[rec.image].levels[0].width.to_f64()
+    let base_h = images.slots[rec.image].levels[0].height.to_f64()
+    let level_w = images.slots[rec.image].levels[level].width
+    let level_h = images.slots[rec.image].levels[level].height
+    let kx = level_w.to_f64() / base_w
+    let ky = level_h.to_f64() / base_h
+    let x0 = clamp(std.f64.floor(rec.src.x1 * kx + 1.0e-6), 0.0, (level_w - 1).to_f64()).to_i64()
+    let y0 = clamp(std.f64.floor(rec.src.y1 * ky + 1.0e-6), 0.0, (level_h - 1).to_f64()).to_i64()
+    f.images.push(ImageDraw {
+        image: rec.image
+        level: level.to_u32()
+        smooth: rec.sampling != .Nearest
+        inv: geo.Affine.scaling(kx, ky).then_inner(inv)
+        x0
+        y0
+        x1: std.num.max(x0, clamp(std.f64.ceil(rec.src.x2 * kx - 1.0e-6) - 1.0, 0.0, (level_w - 1).to_f64()).to_i64())
+        y1: std.num.max(y0, clamp(std.f64.ceil(rec.src.y2 * ky - 1.0e-6) - 1.0, 0.0, (level_h - 1).to_f64()).to_i64())
+    })
+    .Some((f.images.len() - 1).to_u32())
+}
+
+priv fn add_glyphs<G: GlyphSource>(mut f: Frame, mut g: GlyphCache, l: List, op: Op, at: u32, id: u32, m: geo.Affine, source: G, draw: Draw) {
+    let run = l.runs[op.style]
+    let size = run.size * m.a
+    let clip = draw.area
+    let d = draw
+    if m.b == 0.0 && m.c == 0.0 && m.a > 0.0 && std.f64.abs(m.a - m.d) <= m.a * 1.0e-6 && size <= MASK_SIZE {
+        let strike = strike_id(mut g, run.font, size)
+        d.at = f.glyphs.len().to_u32()
+        let last: u32 = NONE
+        let last_step: u32 = NONE
+        let mask: u32 = NONE
+        for i in op.at.to_u64()..(op.at + op.n).to_u64() {
+            let p = l.glyphs[i]
+            let qx = std.f64.floor((p.x * m.a + m.e) * SUBPIXELS + 0.5)
+            let y = std.f64.floor(p.y * m.d + m.f + 0.5)
+            if !(std.f64.abs(qx) < 1.0e8) || !(std.f64.abs(y) < 1.0e8) { continue }
+            let q = qx.to_i32()
+            let step = (q & 3).to_u32()
+            if p.glyph != last || step != last_step {
+                mask = mask_id(mut g, source, strike, p.glyph, step)
+                last = p.glyph
+                last_step = step
+            }
+            if mask == NONE { continue }
+            let k = g.masks[mask]
+            let x = (q >> 2) + k.left
+            let top = y.to_i32() + k.top
+            if x >= clip.x1 || top >= clip.y1 || x + k.w <= clip.x0 || top + k.h <= clip.y0 { continue }
+            f.glyphs.push(GlyphDraw { mask, x, y: top })
+        }
+        d.n = f.glyphs.len().to_u32() - d.at
+        if d.n > 0 { f.draws.push(d) }
+        return
+    }
+    let k = run.size / em_size(mut g, source, run.font)
+    d.paint = .Solid
+    d.at = f.glyph_paths.len().to_u32()
+    let weight: u32 = 4
+    for i in op.at.to_u64()..(op.at + op.n).to_u64() {
+        let p = l.glyphs[i]
+        let outline = outline_id(mut g, source, run.font, p.glyph)
+        if g.outlines[outline].blank { continue }
+        let to = m.then_inner(geo.Affine { a: k, d: -k, e: p.x, f: p.y })
+        if void(to_box(mapped(to, g.outlines[outline].bounds), clip)) { continue }
+        weight += g.outlines[outline].path.points_end - g.outlines[outline].path.points
+        f.glyph_paths.push(GlyphPath { outline, m: to })
+    }
+    d.n = f.glyph_paths.len().to_u32() - d.at
+    if d.n > 0 { add_job(mut f, d, Job { shape: .Outlines, list: id, op: at, m, draw: 0, weight }) }
+}

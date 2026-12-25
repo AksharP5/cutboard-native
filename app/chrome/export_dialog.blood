@@ -1,0 +1,587 @@
+/// Exporting to a picture. Port of `components/ImageExportDialog.tsx` and `ExportPrompt.tsx`.
+namespace chrome
+
+pub struct ExportState {
+    priv is_open: bool = false
+    priv selected_only: bool = false
+    /// There was a selection when the dialog opened.
+    priv has_selection: bool = false
+    priv prompt: Option<ExportPrompt> = .None
+    /// What was clicked and still has to be checked against the size of the drawing.
+    priv wants: Option<ExportWish> = .None
+    priv copy: CopyPhase = .Idle
+    /// The options the copy was made with.
+    priv copied_with: u64 = 0
+    priv job: PngJob = PngJob {}
+    priv save: PngJob = PngJob { is_save: true }
+}
+
+@derive(Copy, Eq)
+priv enum ExportPrompt { LargePng, LargeClipboard }
+
+@derive(Copy, Eq)
+priv enum ExportWish { Png, Clipboard }
+
+@derive(Copy, Eq)
+enum CopyPhase { Idle, Running { id: u32, since: f64 }, Copied { at: f64 } }
+
+/// How the parts of the dialog are arranged.
+@derive(Copy, Eq)
+priv enum ExportLayout {
+    /// The preview on the left.
+    Wide
+    /// One below the other, on a tall and narrow window.
+    Tall
+    Phone
+    /// A phone on its side.
+    PhoneWide
+}
+
+priv fn layout_of(p: Parts, screen: widget.Screen) -> ExportLayout {
+    if p.device.is_phone() { return if screen.w > screen.h && screen.h <= 499.0 { .PhoneWide } else { .Phone } }
+    if screen.w <= 900.0 && screen.h >= 700.0 { .Tall } else { .Wide }
+}
+
+priv fn muted_ink(t: widget.Theme) -> raster.Color { if t.is_dark { t.gray_40 } else { t.gray_70 } }
+
+fn describe_export(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let .Some(.ImageExport { confirm_clipboard_size }) = e.state.open_dialog else {
+        p.exporting.is_open = false
+        return
+    }
+    if !p.exporting.is_open {
+        let has_selection = e.selection().len() > 0
+        p.exporting = ExportState { is_open: true, selected_only: has_selection, has_selection, job: p.exporting.job, save: p.exporting.save }
+        if confirm_clipboard_size {
+            p.exporting.prompt = .Some(.LargeClipboard)
+            e.state.export_file_type = .Png
+        }
+    }
+    let layout = layout_of(p, ui.screen())
+    let shell = match layout {
+        .Wide => Shell { w: 1080.0, h: 720.0, edge: 24.0 }
+        .Tall => Shell { w: 736.0, h: 1056.0, edge: 24.0 }
+        _ => Shell { is_full: true }
+    }
+    let name = p.t("imageExportDialog.header")
+    let stays = dialog_shell(mut ui, name, shell) { ui, size => describe_export_body(mut p, mut e, mut ui, size, layout) }
+    if e.state.open_dialog is .Some(.ImageExport { .. }) {
+        describe_prompt(mut p, mut e, mut ui)
+        if !stays {
+            e.state.open_dialog = .None
+            p.commit(mut e)
+        }
+    }
+}
+
+priv fn describe_export_body(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, size: geo.Size, layout: ExportLayout) {
+    let t = ui.theme
+    let title = p.t("imageExportDialog.header")
+    match layout {
+        .Wide => ui.row(w: .Fill, h: .Fill, align: .Stretch) { ui =>
+            export_preview(mut p, mut e, mut ui, geo.Size { width: size.width - 360.0, height: size.height }, 22.0)
+            ui.column(w: .Px(360.0), h: .Fill) { ui =>
+                export_title(mut ui, title, 60.0, 24.0)
+                export_types(mut p, mut e, mut ui, widget.Pad { l: 24.0, r: 24.0, b: 8.0 })
+                ui.scroll(widget.Box { key: "settings", w: .Fill, grow: 1.0, shrink: true, pad: widget.Pad { l: 24.0, r: 24.0, t: 10.0, b: 4.0 } }, false) { ui =>
+                    export_scale(mut p, mut e, mut ui, 14.0)
+                    export_switches(mut p, mut e, mut ui, 49.0, 1)
+                }
+                export_buttons(mut p, mut e, mut ui, widget.Pad { l: 24.0, t: 12.0, r: 24.0, b: 24.0 }, 48.0)
+            }
+        }
+        .Tall => ui.column(w: .Fill, h: .Fill) { ui =>
+            export_title(mut ui, title, 60.0, 24.0)
+            export_types(mut p, mut e, mut ui, widget.Pad { l: 24.0, r: 24.0, b: 18.0 })
+            // Two rows of switches, with a selection and without.
+            let below = 18.0 + 85.0 + 98.0 + 4.0 + 84.0
+            export_preview(mut p, mut e, mut ui, geo.Size { width: size.width, height: size.height - 122.0 - below }, 22.0)
+            ui.column(w: .Fill, pad: widget.Pad { l: 24.0, r: 24.0, t: 18.0, b: 4.0 }) { ui =>
+                export_scale(mut p, mut e, mut ui, 14.0)
+                export_switches(mut p, mut e, mut ui, 49.0, 2)
+            }
+            export_buttons(mut p, mut e, mut ui, widget.Pad { l: 24.0, t: 12.0, r: 24.0, b: 24.0 }, 48.0)
+        }
+        .Phone => ui.column(w: .Fill, h: .Fill) { ui =>
+            let columns = if size.width >= 351.0 { 2 } else { 1 }
+            let switches: f64 = if p.exporting.has_selection { 4.0 } else { 3.0 }
+            let rows = if columns == 1 { switches } else if p.exporting.has_selection { 3.0 } else { 2.0 }
+            let fixed = 56.0 + 58.0 + 14.0 + 81.0 + rows * 45.0
+            let room = size.height - 76.0 - fixed
+            ui.scroll(widget.Box { key: "all", w: .Fill, grow: 1.0, shrink: true }, false) { ui =>
+                export_title(mut ui, title, 56.0, 18.0)
+                export_types(mut p, mut e, mut ui, widget.Pad { l: 18.0, r: 18.0, b: 14.0 })
+                export_preview(mut p, mut e, mut ui, geo.Size { width: size.width, height: geo.js.max(room, 152.0) }, 14.0)
+                ui.column(w: .Fill, pad: widget.Pad { l: 18.0, r: 18.0, t: 14.0 }) { ui =>
+                    export_scale(mut p, mut e, mut ui, 10.0)
+                    export_switches(mut p, mut e, mut ui, 45.0, columns)
+                }
+            }
+            export_buttons(mut p, mut e, mut ui, widget.Pad { l: 18.0, t: 10.0, r: 18.0, b: 18.0 }, 48.0)
+        }
+        .PhoneWide => ui.row(w: .Fill, h: .Fill, align: .Stretch) { ui =>
+            let left = size.width * 0.38
+            export_preview(mut p, mut e, mut ui, geo.Size { width: left, height: size.height }, 14.0)
+            ui.column(w: .Px(size.width - left), h: .Fill) { ui =>
+                export_types(mut p, mut e, mut ui, widget.Pad { l: 20.0, t: 8.0, r: 60.0 })
+                ui.scroll(widget.Box { key: "settings", w: .Fill, grow: 1.0, shrink: true, pad: widget.Pad { l: 20.0, r: 20.0, t: 8.0 } }, false) { ui =>
+                    export_scale(mut p, mut e, mut ui, 10.0, true)
+                    export_switches(mut p, mut e, mut ui, 45.0, if size.width >= 351.0 { 2 } else { 1 })
+                }
+                export_buttons(mut p, mut e, mut ui, widget.Pad { l: 20.0, t: 10.0, r: 20.0, b: 14.0 }, 44.0)
+            }
+        }
+    }
+    let base = widget.Look { ink: muted_ink(t) }
+    let hover = widget.Look { fill: t.surface_low, ..base }
+    let look = widget.Style { base, hover: .Some(hover), press: .Some(hover), focus: .Some(widget.Look { ring: t.brand_hover, ring_width: 1.0, ..base }), radii: raster.Radii.all(8.0) }
+    let b = widget.Box { name: p.t("buttons.close"), w: .Px(44.0), h: .Px(44.0), justify: .Center, pin: .Some(widget.Pin { t: 8.0, r: 10.0 }), style: .Some(look) }
+    if ui.control(b, widget.Control {}, { ui => ui.icon(widget.Icon.Close, size: 24.0) }) {
+        e.state.open_dialog = .None
+        p.commit(mut e)
+    }
+}
+
+priv fn export_title(mut ui: widget.Ui, title: str, h: f64, gutter: f64) {
+    ui.row(w: .Fill, h: .Px(h)) { ui =>
+        ui.row(role: .Heading, name: title.clone(), w: .Fill, h: .Px(26.0), pad: widget.Pad.xy(gutter, 0.0)) { ui => ui.text(title, size: 20.0, weight: .Bold, line: 26.0, is_hidden: true) }
+    }
+}
+
+priv fn export_types(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, pad: widget.Pad) {
+    ui.stack(widget.Box { key: "types", w: .Fill, pad }) { ui =>
+        let types = [widget.Choice { name: "PNG", icon: .Some(widget.Icon.Image) }, widget.Choice { name: "SVG", icon: .Some(widget.Icon.Vector) }]
+        let is_svg = e.state.export_file_type is .Svg
+        if ui.choices(p.t("imageExportDialog.label.fileType"), types, .Some(if is_svg { 1 } else { 0 }), .Cards) is .Some(i) {
+            let _ = p.run(mut e, .ChangeExportFileType(if i == 0 { .Png } else { .Svg }))
+        }
+        // An export goes on while another type is picked.
+        let j = p.exporting.job
+        if is_svg && j.phase is .Encoding | .Finishing {
+            ui.row(w: .Part(0.5), pin: .Some(widget.Pin { l: 0.0, b: 4.0 }), pad: widget.Pad { l: 10.0, r: 14.0 }) { ui =>
+                ui.row(w: .Fill, h: .Px(3.0), clip: true, style: .Some(widget.Style.fill(ui.theme.surface_low, 2.0))) { ui =>
+                    ui.block(w: .Part(j.percent / 100.0), h: .Fill, style: .Some(widget.Style.fill(ui.theme.primary, 0.0)))
+                }
+            }
+        }
+    }
+}
+
+priv fn setting_label(mut ui: widget.Ui, words: str) { ui.text(words, size: 16.0, weight: .SemiBold, line: 21.0) }
+
+/// `getDeviceExportScale`: the density of the screen, if an export can have it.
+priv fn device_scale(density: f64) -> Option<f64> {
+    let scale = geo.js.round(density * 100.0) / 100.0
+    if scale >= 1.0 && scale <= 3.0 { .Some(scale) } else { .None }
+}
+
+/// `getExportScales`.
+priv fn export_scales(device: Option<f64>, current: f64) -> Vec<f64> {
+    let scales: Vec<f64> = [1.0, 2.0, 3.0]
+    if device is .Some(s) { if !scales.contains(s) { scales.push(s) } }
+    if std.f64.is_finite(current) && current > 0.0 && !scales.contains(current) { scales.push(current) }
+    scales.sort_by({ a, b => a.cmp(b) })
+    scales
+}
+
+priv fn export_scale(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, below: f64, is_low: bool = false) {
+    let device = device_scale(ui.screen().scale)
+    let scales = export_scales(device, e.state.export_scale)
+    let choices: Vec<widget.Choice> = []
+    for s in scales { choices.push(widget.Choice { name: "${widget.number(s)}×", icon: if device == .Some(s) { .Some(widget.Icon.DeviceDesktop) } else { .None } }) }
+    let label = p.t("imageExportDialog.label.scale")
+    let current = scales.find_index({ s => s == e.state.export_scale })
+    let picked: Option<u64> = .None
+    if is_low {
+        ui.row(key: "scale", w: .Fill, gap: 16.0) { ui =>
+            setting_label(mut ui, label)
+            ui.stack(grow: 1.0) { ui => picked = ui.choices(label, choices, current, .Track) }
+        }
+    } else {
+        ui.column(key: "scale", w: .Fill) { ui =>
+            ui.row(w: .Fill, h: .Px(21.0), justify: .Between, gap: 12.0) { ui =>
+                setting_label(mut ui, label)
+                if device is .Some(s) {
+                    let words = t_with(p.lang, "imageExportDialog.label.scaleMatchesDisplay", [("scale", widget.number(s))])
+                    ui.column(h: .Px(21.0), pad: widget.Pad { t: 3.0 }) { ui => ui.text(words, size: 13.0, line: 17.0, ink: muted_ink(ui.theme)) }
+                }
+            }
+            ui.block(h: .Px(6.0))
+            picked = ui.choices(label, choices, current, .Track)
+        }
+    }
+    ui.block(h: .Px(below))
+    if picked is .Some(i) { let _ = p.run(mut e, .ChangeExportScale(scales[i])) }
+}
+
+@derive(Copy, Eq)
+priv enum ExportSwitch { Selected, Background, Dark, Embed }
+
+priv fn export_switches(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, row: f64, columns: u64) {
+    let is_phone = p.device.is_phone()
+    let all: Vec<ExportSwitch> = if p.exporting.has_selection { [.Selected, .Background, .Dark, .Embed] } else { [.Background, .Dark, .Embed] }
+    let i: u64 = 0
+    while i < all.len() {
+        // On an upright phone the first and the last label are too long to share a line.
+        let is_alone = columns == 1 || i + 1 == all.len() || is_phone && (all[i] is .Embed || all[i] is .Selected && row == 45.0 && ui.screen().h > ui.screen().w)
+        if is_alone {
+            export_switch(mut p, mut e, mut ui, all[i], row)
+            i += 1
+            continue
+        }
+        ui.row(key: "pair $i", w: .Fill, gap: 32.0) { ui =>
+            ui.column(w: .Px(0.0), grow: 1.0) { ui => export_switch(mut p, mut e, mut ui, all[i], row) }
+            ui.column(w: .Px(0.0), grow: 1.0) { ui => export_switch(mut p, mut e, mut ui, all[i + 1], row) }
+        }
+        i += 2
+    }
+}
+
+priv fn export_switch(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, which: ExportSwitch, row: f64) {
+    let (key, on) = match which {
+        .Selected => ("onlySelected", p.exporting.selected_only)
+        .Background => ("withBackground", e.state.export_background)
+        .Dark => ("darkMode", e.state.export_with_dark_mode)
+        .Embed => ("embedScene", e.state.export_embed_scene)
+    }
+    let label = p.t("imageExportDialog.label.$key")
+    let is_changed = false
+    ui.column(key: key.clone(), w: .Fill, h: .Px(row)) { ui =>
+        ui.block(w: .Fill, h: .Px(1.0), style: .Some(widget.Style.fill(ui.theme.surface_low, 0.0)))
+        ui.row(w: .Fill, h: .Px(row - 1.0), gap: 16.0) { ui =>
+            ui.column(grow: 1.0, w: .Px(0.0)) { ui =>
+                setting_label(mut ui, label)
+                if which is .Embed && !p.device.is_phone() { ui.text(p.t("imageExportDialog.hint.embedScene"), size: 13.0, line: 17.0, ink: muted_ink(ui.theme)) }
+            }
+            is_changed = ui.switch(label, mut on)
+        }
+    }
+    if !is_changed { return }
+    match which {
+        .Selected => { p.exporting.selected_only = on }
+        .Background => { let _ = p.run(mut e, .ChangeExportBackground(on)) }
+        .Dark => { let _ = p.run(mut e, .ExportWithDarkMode(on)) }
+        .Embed => { let _ = p.run(mut e, .ChangeExportEmbedScene(on)) }
+    }
+}
+
+/// How long the check mark on the copy button stays.
+priv const COPIED_FOR: f64 = 2000.0
+
+priv fn export_buttons(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, pad: widget.Pad, h: f64) {
+    let is_png = e.state.export_file_type is .Png
+    let kind = if is_png { "Png" } else { "Svg" }
+    p.follow_copy(options_version(p, e), mut ui)
+    ui.row(widget.Box { key: "buttons", w: .Fill, pad, gap: 10.0 }) { ui =>
+        if is_png { png_button(mut p, mut e, mut ui, h) } else {
+            let words = t_with(p.lang, "imageExportDialog.button.download", [("type", "SVG")])
+            if wide_button(mut ui, p.t("imageExportDialog.title.exportToSvg"), .Some(widget.Icon.Download), words, h, true) {
+                p.export(mut e, editor.ImageExport { kind: .Svg, selected_only: p.exporting.selected_only })
+            }
+        }
+        let t = ui.theme
+        let is_busy = if p.exporting.copy is .Running { since, .. } { p.now - since >= 50.0 } else { false }
+        let is_done = p.exporting.copy is .Copied { .. }
+        let base = widget.Look { fill: if is_done { t.success } else { t.surface_high }, ink: if is_done { t.success_text } else { t.on_surface } }
+        let hover = if is_done || is_busy { base } else { widget.Look { fill: t.surface_primary_container, ..base } }
+        let look = widget.Style { base, hover: .Some(hover), press: .Some(hover), focus: .Some(widget.Look { ring: t.brand_hover, ring_width: 1.0, ..base }), radii: raster.Radii.all(11.0), border_width: 1.0, ease: 150.0 }
+        let name = p.t("imageExportDialog.title.copy${kind}ToClipboard")
+        let b = widget.Box { name, h: .Px(h), pad: widget.Pad.xy(16.0, 0.0), gap: 8.0, justify: .Center, style: .Some(look) }
+        if ui.control(b, widget.Control { disabled: is_done || is_busy }, { ui =>
+            let is_covered = is_done || is_busy
+            if is_covered { ui.block(w: .Px(20.0), h: .Px(20.0)) } else { ui.icon(widget.Icon.Copy, size: 20.0) }
+            ui.text(p.t("labels.copy"), size: 16.0, weight: .SemiBold, line: 21.0, ink: if is_covered { base.fill } else { CLEAR }, is_hidden: true)
+            if is_busy { ui.spinner(19.2, base.ink, .Some(widget.Pin {})) }
+            if is_done { ui.row(pin: .Some(widget.Pin {}), style: .Some(widget.Style { enter: .Bounce })) { ui => ui.icon(widget.Icon.TablerCheck, size: 20.0) } }
+        }) {
+            if is_png { p.exporting.wants = .Some(.Clipboard) } else { p.copy_picture(mut e, .Svg, .None) }
+        }
+    }
+}
+
+/// The large button of the dialog with its colors as a `FilledButton`.
+priv fn wide_button(mut ui: widget.Ui, name: str, icon: Option<widget.Icon>, words: str, h: f64, is_enabled: bool) -> bool {
+    let t = ui.theme
+    let base = widget.Look { fill: t.primary, ink: t.surface_lowest }
+    let look = widget.Style { base, hover: .Some(widget.Look { fill: t.brand_hover, ..base }), press: .Some(widget.Look { fill: t.brand_active, ..base }), focus: .Some(widget.Look { ring: t.brand_hover, ring_width: 1.0, ..base }), radii: raster.Radii.all(11.0), border_width: 1.0, ease: 150.0 }
+    ui.control(widget.Box { name: name.clone(), key: "download", grow: 1.0, h: .Px(h), gap: 8.0, justify: .Center, style: .Some(look) }, widget.Control { disabled: !is_enabled }) { ui =>
+        if icon is .Some(i) { ui.icon(i, size: 20.0) }
+        ui.text(words, size: 16.0, weight: .SemiBold, line: 21.0, is_hidden: true)
+    }
+}
+
+/// `PngExportButton`: it turns into the progress of the export, and into the button that stops it.
+priv fn png_button(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, h: f64) {
+    let j = p.exporting.job
+    if !j.has_ring(p.now) {
+        let words = t_with(p.lang, "imageExportDialog.button.download", [("type", "PNG")])
+        if wide_button(mut ui, p.t("imageExportDialog.title.exportToPng"), .Some(widget.Icon.Download), words, h, j.phase is .Idle) { p.exporting.wants = .Some(.Png) }
+        return
+    }
+    let t = ui.theme
+    let is_success = j.is_success()
+    let fill = if is_success { t.success } else { t.primary }
+    let base = widget.Look { fill, ink: if is_success { t.success_text } else { t.surface_lowest } }
+    let hover = if j.phase is .Encoding { widget.Look { fill: t.brand_hover, ..base } } else { base }
+    let look = widget.Style { base, hover: .Some(hover), press: .Some(hover), focus: .Some(widget.Look { ring: t.brand_hover, ring_width: 1.0, ..base }), radii: raster.Radii.all(11.0), ease: 180.0 }
+    let name = p.t(if is_success { "imageExportDialog.pngExported" } else if j.phase is .Finishing { "imageExportDialog.finishingPng" } else { "imageExportDialog.cancelPng" })
+    let is_over = ui.is_hovered(ui.id("download"))
+    let is_stopped = ui.control(widget.Box { name, key: "download", grow: 1.0, h: .Px(h), justify: .Center, style: .Some(look) }, widget.Control { disabled: !(j.phase is .Encoding), value: "${j.percent.to_u64()}%" }) { ui =>
+        if is_success {
+            ui.row(style: .Some(widget.Style { enter: .Bounce })) { ui => ui.icon(widget.Icon.TablerCheck, size: 24.0) }
+        } else {
+            let done = j.percent / 100.0
+            let ink = base.ink
+            ui.draw(.Px(24.0), .Px(24.0), (j.percent.to_u64() << 1) | (if is_over { 1 } else { 0 })) { list => paint_ring(mut list, done, ink, is_over) }
+        }
+    }
+    if is_stopped { p.exporting.job.stop() }
+}
+
+/// `ProgressRingGraphic` at its larger size.
+priv fn paint_ring(mut list: raster.List, done: f64, ink: raster.Color, has_stop: bool) {
+    let middle = geo.pt(12.0, 12.0)
+    list.stroke_circle(middle, 9.0, raster.StrokeStyle { width: 2.4 }, ink.fade(0.25))
+    let path = geo.Path.new()
+    let steps: u64 = 48
+    for i in 0..=steps {
+        let (sin, cos) = geo.js.sin_cos(done * i.to_f64() / steps.to_f64() * std.f64.TAU)
+        if i == 0 { path.move_to(12.0 + sin * 9.0, 12.0 - cos * 9.0) } else { path.line_to(12.0 + sin * 9.0, 12.0 - cos * 9.0) }
+    }
+    list.stroke(path, raster.StrokeStyle { width: 2.4, cap: .Round, join: .Round }, ink)
+    if has_stop { list.fill_rrect(geo.Bounds { x1: 8.0, y1: 8.0, x2: 16.0, y2: 16.0 }, raster.Radii.all(1.5), ink) }
+}
+
+// The preview
+
+/// What the picture depends on.
+priv fn options_version(p: Parts, e: editor.Editor) -> u64 {
+    let s = e.state
+    std.hash.wyhash("${p.exporting.selected_only} ${s.export_background} ${s.export_with_dark_mode} ${s.export_scale} ${s.export_file_type is .Png}", e.scene.nonce)
+}
+
+priv fn export_preview(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, size: geo.Size, pad: f64) {
+    let t = ui.theme
+    let below = if p.device.is_phone() { 38.0 } else { 46.0 }
+    let room = geo.Size { width: geo.js.max(size.width - pad * 2.0, 1.0), height: geo.js.max(size.height - pad - below, 1.0) }
+    let selected_only = p.exporting.selected_only
+    let has_background = e.state.export_background
+    let version = std.hash.wyhash("$selected_only $has_background ${e.state.export_with_dark_mode} ${room.width} ${room.height} ${ui.screen().scale}", e.scene.nonce)
+    let is_empty = e.scene.elements.all({ x => x.is_deleted })
+    let shown = p.pictures.show("export", version, p.now) { =>
+        let parts = e.prepare_elements_for_export(selected_only)
+        let editor.ExportedElements { elements, frame } = move parts
+        let options = render.ExportOptions.from_state(e.state)
+        options.scale = 1.0
+        options.frame = move frame
+        options.clock = e.local_time()
+        PictureOrder { elements: move elements, state: e.state.clone(), options: move options, room }
+    }
+    p.answer_wish(mut e, shown)
+    let is_late = if p.pictures.behind_since("export") is .Some(since) { p.now - since >= 200.0 } else { false }
+    ui.stack(widget.Box { key: "preview", w: .Px(size.width), h: .Px(size.height), clip: true, style: if has_background { .Some(widget.Style.fill(t.surface_mid, 0.0)) } else { .None } }) { ui =>
+        if !has_background { ui.draw(.Px(size.width), .Px(size.height), std.hash.wyhash("checkers", size.height.to_u64())) { list => paint_checkers(mut list, size) } }
+        if shown is .Some(_) {
+            ui.stack(key: "picture", pin: .Some(widget.Pin { l: pad, t: pad }), style: .Some(widget.Style { enter: .Fade(200.0) })) { ui =>
+                show_picture(mut ui, "", room, shown, version) { list, place =>
+                    if has_background {
+                        let round = raster.Radii.all(3.0)
+                        list.shadow(place, round, 1.0, geo.pt(0.0, 1.0), 0.0, raster.Color.rgba(0, 0, 0, 26))
+                        list.shadow(place, round, 10.0, geo.pt(0.0, 6.0), 0.0, raster.Color.rgba(0, 0, 0, 26))
+                    }
+                }
+            }
+        }
+        if is_late {
+            ui.row(w: .Px(44.0), h: .Px(44.0), justify: .Center, pin: .Some(widget.Pin {}), style: .Some(widget.Style.fill(t.island_bg, 22.0))) { ui => ui.spinner(28.0, t.primary) }
+        }
+        if p.exporting.job.can_hide && p.exporting.job.phase is .Encoding | .Finishing { hide_button(mut p, mut e, mut ui) }
+        let .Some(s) = shown else { return }
+        if is_empty { return }
+        let (w, h) = render.get_export_size(s.content.width, s.content.height, s.padding, e.state.export_scale)
+        let words = "${widget.number(w)} × ${widget.number(h)} px"
+        let pill = widget.Box { role: .Group, name: words.clone(), pin: .Some(widget.Pin { b: if p.device.is_phone() { 8.0 } else { 10.0 } }), pad: widget.Pad.xy(8.0, 2.0), style: .Some(widget.Style.fill(t.island_bg, 6.0)) }
+        ui.row(pill) { ui => ui.text(words, size: 13.0, weight: .SemiBold, line: 16.9, ink: muted_ink(t), is_hidden: true) }
+    }
+}
+
+fn paint_checkers(mut list: raster.List, size: geo.Size) {
+    let dark = raster.Color.rgba(0, 0, 0, 20)
+    // The pattern is centered from top to bottom.
+    let top = (size.height - 16.0) / 2.0
+    top -= (top / 16.0).ceil() * 16.0
+    let y = top
+    while y < size.height {
+        let x: f64 = 0.0
+        while x < size.width {
+            list.fill_rect(geo.Bounds { x1: x, y1: y, x2: x + 8.0, y2: y + 8.0 }, dark)
+            list.fill_rect(geo.Bounds { x1: x + 8.0, y1: y + 8.0, x2: x + 16.0, y2: y + 16.0 }, dark)
+            x += 16.0
+        }
+        y += 16.0
+    }
+}
+
+/// "Run in background", for an export that takes its time.
+priv fn hide_button(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let t = ui.theme
+    let base = widget.Look { fill: t.island_bg, ink: t.on_surface, border: t.default_border }
+    let look = widget.Style { base, hover: .Some(widget.Look { fill: t.surface_low, ..base }), focus: .Some(widget.Look { ring: t.brand_hover, ring_width: 1.0, ..base }), radii: raster.Radii.all(20.0), border_width: 1.0, shadow: .Island }
+    let name = p.t("imageExportDialog.backgroundExport")
+    let b = widget.Box { name: name.clone(), h: .Px(40.0), pad: widget.Pad { l: 10.0, r: 14.0 }, gap: 6.0, pin: .Some(widget.Pin { t: 12.0, r: 12.0 }), style: .Some(look) }
+    if ui.control(b, widget.Control {}, { ui =>
+        ui.icon(widget.Icon.ChevronDown, size: 16.0)
+        ui.text(name, size: 14.0, weight: .SemiBold, is_hidden: true)
+    }) {
+        e.state.open_dialog = .None
+        p.commit(mut e)
+    }
+}
+
+// Exporting
+
+/// Has the editor do it, through the window.
+priv fn Parts.export(mut p: Parts, mut e: editor.Editor, how: editor.ImageExport) {
+    p.requests.append_move(e.handle(.ExportImage(how), p.now))
+}
+
+/// What the click on a button leads to, once the size of the picture is known.
+priv fn Parts.answer_wish(mut p: Parts, mut e: editor.Editor, shown: Option<Shown>) {
+    let .Some(wish) = p.exporting.wants else { return }
+    let .Some(s) = shown else { return }
+    if p.pictures.behind_since("export") is .Some(_) { return }
+    p.exporting.wants = .None
+    let scale = e.state.export_scale
+    let size = PngSizes.of(s, scale)
+    match wish {
+        .Clipboard => {
+            if render.fits_png_clipboard(size.width, size.height) { p.copy_picture(mut e, .Png, .None) } else { p.exporting.prompt = .Some(.LargeClipboard) }
+        }
+        .Png => {
+            if !size.fits && size.at_one is .None {
+                e.state.error_message = .Some("canvasError.pngTooLarge")
+                p.commit(mut e)
+            } else if size.is_large || !size.fits {
+                p.exporting.prompt = .Some(.LargePng)
+            } else {
+                p.save_png(mut e, .None)
+            }
+        }
+    }
+}
+
+/// `getPngSizes`.
+@derive(Copy)
+priv struct PngSizes { width: f64, height: f64, is_large: bool, fits: bool, at_one: Option<geo.Size> = .None }
+
+priv fn PngSizes.of(s: Shown, scale: f64) -> PngSizes {
+    let (width, height) = render.get_export_size(s.content.width, s.content.height, s.padding, scale)
+    let out = PngSizes { width, height, is_large: width * height > render.LARGE_PNG_PIXELS, fits: render.is_png_size_supported(width, height, scale, true) }
+    if scale > 1.0 {
+        let (w, h) = render.get_export_size(s.content.width, s.content.height, s.padding, 1.0)
+        if render.is_png_size_supported(w, h, 1.0, true) { out.at_one = .Some(geo.Size { width: w, height: h }) }
+    }
+    out
+}
+
+priv fn Parts.save_png(mut p: Parts, mut e: editor.Editor, scale: Option<f64>) {
+    if !(p.exporting.job.phase is .Idle) { return }
+    p.exporting.prompt = .None
+    p.exporting.job = PngJob { phase: .Choosing }
+    p.export(mut e, editor.ImageExport { kind: .Png, selected_only: p.exporting.selected_only, scale })
+    for r in p.requests { if r is .AskSavePath { id, .. } { p.exporting.job.id = .Some(id) } }
+    // It had nothing to export.
+    if p.exporting.job.id is .None { p.exporting.job.end() }
+}
+
+priv fn Parts.copy_picture(mut p: Parts, mut e: editor.Editor, kind: model.ExportFileType, scale: Option<f64>) {
+    if p.exporting.copy is .Running { .. } { return }
+    p.exporting.copied_with = options_version(p, e)
+    p.export(mut e, editor.ImageExport { kind, to_clipboard: true, selected_only: p.exporting.selected_only, scale })
+    let asked: Option<u32> = .None
+    for r in p.requests { if r is .Export(x) { if x.to is .Clipboard { asked = .Some(x.id) } } }
+    p.exporting.copy = if asked is .Some(id) { .Running { id, since: p.now } } else { .Idle }
+}
+
+/// The state of the copy goes when what it is of has changed, or after a while.
+priv fn Parts.follow_copy(mut p: Parts, version: u64, mut ui: widget.Ui) {
+    if p.exporting.copy is .Idle { return }
+    if version != p.exporting.copied_with && !(p.exporting.prompt == .Some(.LargeClipboard)) {
+        p.exporting.copy = .Idle
+        return
+    }
+    if p.exporting.copy is .Copied { at } {
+        let left = at + COPIED_FOR - p.now
+        if left <= 0.0 { p.exporting.copy = .Idle } else { let _ = ui.timer(ui.id("copied"), left) }
+    }
+    if p.exporting.copy is .Running { since, .. } { if p.now - since < 50.0 { let _ = ui.timer(ui.id("copying"), since + 50.0 - p.now) } }
+}
+
+/// The question before an export that is larger than usual.
+priv fn describe_prompt(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let .Some(prompt) = p.exporting.prompt else { return }
+    let .Some(shown) = p.pictures.latest("export") else { return }
+    let scale = e.state.export_scale
+    let size = PngSizes.of(shown, scale)
+    let pixels = "${widget.number(size.width)} × ${widget.number(size.height)} px"
+    let is_copying = p.exporting.copy is .Running { .. }
+    let is_left = false
+    let chosen: Option<f64> = .None
+    let saves = false
+    match prompt {
+        .LargeClipboard => {
+            let can_save = size.fits && p.exporting.job.phase is .Idle
+            let words = t_with(p.lang, "imageExportDialog.largeClipboard.message", [("limit", "40")]).replace("Excalidraw", "Cutboard")
+            if can_save { words.push(" ${p.t("imageExportDialog.largeClipboard.saveHint")}") }
+            let reduced = render.get_reduced_clipboard_size(shown.content.width, shown.content.height, shown.padding, scale)
+            let stays = export_prompt(p, p.t("imageExportDialog.largeClipboard.title"), pixels, words, mut ui) { ui =>
+                if ui.button(p.t("buttons.cancel"), skin: .Outlined(.Muted), disabled: is_copying) { is_left = true }
+                if can_save { if ui.button(p.t("imageExportDialog.savePng"), skin: .Outlined(.Primary), disabled: is_copying) { saves = true } }
+                if reduced is .Some((at, w, h)) {
+                    let label = t_with(p.lang, "imageExportDialog.largeClipboard.copy", [("width", widget.number(w)), ("height", widget.number(h))])
+                    if ui.button(label, skin: .Filled(.Primary), is_busy: is_copying, autofocus: true) { chosen = .Some(at) }
+                }
+            }
+            if !stays && !is_copying { is_left = true }
+        }
+        .LargePng => {
+            let stays = export_prompt(
+                p, p.t(if size.fits { "imageExportDialog.largePng.title" } else { "imageExportDialog.largePng.overLimit" }), pixels
+                p.t(if size.fits { "imageExportDialog.largePng.message" } else { "imageExportDialog.largePng.reduce" }), mut ui
+            ) { ui =>
+                if ui.button(p.t("buttons.cancel"), skin: .Outlined(.Muted)) { is_left = true }
+                if size.at_one is .Some(one) {
+                    let label = t_with(p.lang, "imageExportDialog.largePng.atOne", [("width", widget.number(one.width)), ("height", widget.number(one.height))])
+                    if ui.button(label, skin: .Filled(.Primary), autofocus: true) { chosen = .Some(1.0) }
+                }
+                if size.fits {
+                    if ui.button(p.t("imageExportDialog.largePng.proceed"), skin: if size.at_one is .Some(_) { .Outlined(.Primary) } else { .Filled(.Primary) }, autofocus: size.at_one is .None) { chosen = .Some(scale) }
+                }
+            }
+            if !stays { is_left = true }
+        }
+    }
+    if is_left {
+        p.exporting.prompt = .None
+        ui.invalidate()
+        return
+    }
+    if saves {
+        p.exporting.prompt = .None
+        p.exporting.wants = .Some(.Png)
+        ui.invalidate()
+    }
+    let .Some(at) = chosen else { return }
+    if prompt is .LargePng { p.save_png(mut e, .Some(at)) } else { p.copy_picture(mut e, .Png, .Some(at)) }
+}
+
+/// `ExportPrompt`.
+priv fn export_prompt(p: Parts, title: str, pixels: str, words: str, mut ui: widget.Ui, actions: (mut widget.Ui) -> ()) -> bool {
+    show_dialog(p, title, .Small, mut ui) { ui =>
+        ui.text(pixels, size: 16.0, weight: .Bold, line: 24.0)
+        ui.block(h: .Px(8.0))
+        ui.text(words, size: 16.0, line: 24.0, wrap: true)
+        ui.block(h: .Px(24.0))
+        if p.device.is_phone() { ui.column(widget.Box { w: .Fill, gap: 8.0 }, actions) } else { ui.row(widget.Box { w: .Fill, gap: 8.0, justify: .End, wrap: true }, actions) }
+    }
+}

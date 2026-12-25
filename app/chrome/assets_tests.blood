@@ -1,0 +1,155 @@
+/// The Assets tab of the sidebar: what the keyboard and the pointer do, and what the window is asked for.
+namespace chrome
+
+priv fn card(id: str, page: str = "https://www.fixture.example/brand") -> AssetCard { AssetCard { id: id.clone(), title: "Fixture $id", page: page.clone(), license: "MIT", reason: "Its own page" } }
+
+priv fn cards(prefix: str, n: u64) -> Vec<AssetCard> { [card("$prefix$i") for i in 0..n] }
+
+priv fn Stage.open_assets(mut s: Stage) needs { std.test.Asserts } fails { NoControl } {
+    s.click(.Button, "Library")?
+    s.click(.Tab, "Assets")?
+    s.wait(300.0)
+}
+
+/// What the panel asked the window for since the last time.
+priv fn Stage.wishes(mut s: Stage) -> Vec<str> {
+    [
+        match wish {
+            .List => "list", .StopFinding => "stop", .InsertFound(i) => "found $i", .InsertSaved(id) => "saved $id"
+            .Find { query, context, wants_images, research } => "find $query|$context|$wants_images|$research"
+        } for wish in s.c.take_asset_wishes()
+    ]
+}
+
+/// The card that the keyboard is at.
+priv fn Stage.chosen(s: Stage) -> str {
+    for a in s.c.ui.access() { if a.role is .ListItem && a.checked == .Some(true) { return a.name.clone() } }
+    ""
+}
+
+priv fn Stage.shows_words(s: Stage, words: str) -> bool { s.c.ui.access().any({ a => a.name == words }) }
+
+test "assets are found, chosen and inserted with the keyboard alone" { provide { std.sys.Host } {
+    let s = Stage.open()?
+    defer s.close()
+    s.open_assets()?
+    assert s.wishes() == ["list"]
+    s.key("Enter")
+    assert s.wishes().is_empty()
+    s.type_text(" figma ")
+    s.key("Enter")
+    assert s.wishes() == ["find figma||false|false"]
+    s.key("Enter")
+    assert s.wishes().is_empty()
+    s.c.show_found(cards("f", 2), [])
+    s.c.show_saved(cards("s", 1))
+    s.settle()
+    s.key("ArrowDown")
+    s.key("ArrowDown")
+    assert s.chosen() == "Fixture f1"
+    s.key("Enter")
+    s.key("Enter")
+    // Once, however often it is pressed while the picture is on its way.
+    assert s.wishes() == ["found 1"]
+    s.c.end_insertion("")
+    s.settle()
+    s.key("PageDown")
+    assert s.chosen() == "Fixture s0"
+    s.key("Enter")
+    assert s.wishes() == ["saved s0"]
+    s.c.end_insertion("The download failed.")
+    s.settle()
+    assert s.shows_words("The download failed.")
+
+    // Other words are for another search. What went wrong with the insertion stays to be read.
+    s.type_text("x")
+    assert s.chosen() == ""
+    s.key("Enter")
+    assert s.wishes() == ["find figma x||false|false"]
+    s.c.show_found([], ["Nothing."])
+    s.settle()
+    assert s.shows_words("Nothing.") && s.shows_words("The download failed.")
+
+    s.key("Escape")
+    assert s.e.state.open_sidebar is .None
+    assert !s.c.ui.is_typing()
+    s.open_assets()?
+    assert s.shows_words("Nothing.")
+    s.key("Enter")
+    assert s.wishes() == ["list", "find figma x||false|false"]
+} }
+
+test "a new list of saved assets leaves the chosen one chosen" { provide { std.sys.Host } {
+    let s = Stage.open()?
+    defer s.close()
+    s.open_assets()?
+    s.c.show_found(cards("f", 2), [])
+    s.settle()
+    s.key("ArrowDown")
+    s.key("ArrowDown")
+    s.c.show_saved([card("old")])
+    s.settle()
+    assert s.chosen() == "Fixture f1"
+    s.key("ArrowDown")
+    assert s.chosen() == "Fixture old"
+    s.c.show_saved([card("new"), card("old")])
+    s.settle()
+    assert s.chosen() == "Fixture old"
+    s.c.show_saved([card("new")])
+    s.settle()
+    assert s.chosen() == ""
+} }
+
+test "assets with the pointer: a card is inserted, its page opens, and a search ends" { provide { std.sys.Host } {
+    let s = Stage.open()?
+    defer s.close()
+    s.open_assets()?
+    s.c.show_saved(cards("s", 40))
+    s.settle()
+    let _ = s.wishes()
+    s.asked.clear()
+    s.click(.Link, "Open source page")?
+    assert s.asked.any({ r => r is .OpenUrl { url, .. } && url == "https://www.fixture.example/brand" })
+    assert s.wishes().is_empty()
+    s.click(.ListItem, "Fixture s1")?
+    assert s.wishes() == ["saved s1"]
+    s.c.end_insertion("")
+
+    s.click(.Radio, "Images")?
+    assert !s.has(.Switch, "Agent research")
+    s.click(.TextField, "Find an image")?
+    s.type_text("a photo")
+    s.key("Enter")
+    assert s.wishes() == ["find a photo||true|true"]
+    s.click(.Link, "Cancel")?
+    assert s.wishes() == ["stop"]
+    s.c.show_found([], [])
+    s.settle()
+    assert !s.has(.Link, "Cancel")
+    s.click(.Radio, "Logos")?
+    s.click(.Switch, "Agent research")?
+    s.click(.TextField, "Context (optional)")?
+    s.type_text("a camera")
+    s.key("Enter")
+    assert s.wishes() == ["find a photo|a camera|false|true"]
+    s.c.show_found([], [])
+    s.settle()
+
+    // The keyboard brings what it chooses into view.
+    for _ in 0..12 { s.key("PageDown") }
+    assert s.chosen() == "Fixture s36"
+    let at = s.place(.ListItem, "Fixture s36")?
+    assert at.y > 240.0 && at.y < 860.0
+} }
+
+test "assets are in the command palette" { provide { std.sys.Host } {
+    let s = Stage.open()?
+    defer s.close()
+    s.key("/", CTRL)
+    s.type_text("logos")
+    s.key("Enter")
+    s.wait(300.0)
+    assert s.c.shows_tab(.Assets)
+    assert s.wishes() == ["list"]
+    assert s.c.ui.is_typing()
+} }

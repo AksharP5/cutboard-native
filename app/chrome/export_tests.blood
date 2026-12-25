@@ -1,0 +1,125 @@
+/// The export dialog does what its controls say, up to what it asks of the window and what it shows of the answers.
+namespace chrome
+
+priv fn open_export(w: f64 = 1440.0, h: f64 = 900.0) -> Stage needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let s = Stage.open(w, h)?
+    s.draw("r")
+    s.key("E", editor.Mods { ctrl: true, shift: true })
+    s.finish_pictures()
+    s
+}
+
+priv fn Stage.has_words(s: Stage, words: str) -> bool { s.c.ui.access().any({ a => a.name == words }) }
+
+/// The last picture that was asked for.
+priv fn Stage.export_asked(s: Stage) -> Option<editor.Export> {
+    let found: Option<u64> = .None
+    for i in 0..s.asked.len() { if s.asked[i] is .Export(_) { found = .Some(i) } }
+    let .Some(at) = found else { return .None }
+    if s.asked[at] is .Export(x) { .Some(x.clone()) } else { .None }
+}
+
+priv fn Stage.path_asked(s: Stage) -> Option<u32> {
+    let id: Option<u32> = .None
+    for r in s.asked { if r is .AskSavePath { id: asked, .. } { id = .Some(asked) } }
+    id
+}
+
+struct NotAsked {}
+
+test "the export dialog changes what is exported" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let s = open_export()?
+    defer s.close()
+    for (name, on) in [("Only selected", true), ("Background", true), ("Dark mode", false), ("Include drawing data", false)] {
+        assert s.is_on(.Switch, name) == on
+        s.click(.Switch, name)?
+        assert s.is_on(.Switch, name) == !on
+    }
+    assert !s.e.state.export_background
+    assert s.e.state.export_with_dark_mode
+    assert s.e.state.export_embed_scene
+    s.click(.Radio, "2×")?
+    s.finish_pictures()
+    assert s.e.state.export_scale == 2.0
+    assert s.has_words("440 × 280 px")
+    s.click(.Radio, "SVG")?
+    assert s.e.state.export_file_type is .Svg
+    s.click(.Button, "Export to SVG")?
+    let id = s.path_asked() ?? fail NotAsked {}
+    s.send(.Reply(.SavePath { id, path: .Some("/tmp/a.svg") }))
+    let x = s.export_asked() ?? fail NotAsked {}
+    assert x.kind is .Svg
+    assert x.options.background is .None
+    assert x.options.embeds_scene
+    s.click(.Button, "Close")?
+    assert !s.has(.Dialog, "Export")
+} }
+
+test "a PNG shows how far it is, and can be stopped" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let s = open_export()?
+    defer s.close()
+    s.click(.Button, "Export to PNG")?
+    s.finish_pictures()
+    let id = s.path_asked() ?? fail NotAsked {}
+    s.send(.Reply(.SavePath { id, path: .None }))
+    assert s.has(.Button, "Export to PNG")
+
+    s.click(.Button, "Export to PNG")?
+    s.finish_pictures()
+    let again = s.path_asked() ?? fail NotAsked {}
+    assert again != id
+    s.send(.Reply(.SavePath { id: again, path: .Some("/tmp/a.png") }))
+    assert s.export_asked() is .Some(_)
+    assert s.c.export_progress(again, 0.1)
+    s.wait(1200.0)
+    assert s.has(.Button, "Cancel PNG export")
+    // It may go on by itself.
+    s.click(.Button, "Run in background")?
+    s.wait(400.0)
+    assert !s.has(.Dialog, "Export")
+    assert s.c.export_progress(again, 0.5)
+    s.wait(100.0)
+    s.click(.Button, "Cancel PNG export")?
+    assert !s.c.export_progress(again, 0.6)
+    s.send(.Reply(.Saved { id: again, outcome: .Stopped }))
+    assert !s.has(.Button, "Cancel PNG export")
+} }
+
+test "copying a picture says when it is done" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let s = open_export()?
+    defer s.close()
+    s.click(.Button, "Copy PNG to clipboard")?
+    s.finish_pictures()
+    let x = s.export_asked() ?? fail NotAsked {}
+    assert x.to is .Clipboard
+    s.send(.Reply(.Saved { id: x.id, outcome: .Done }))
+    let copy = s.c.ui.find(.Button, "Copy PNG to clipboard") ?? fail NotAsked {}
+    assert copy.is_disabled
+    s.wait(2200.0)
+    let copy = s.c.ui.find(.Button, "Copy PNG to clipboard") ?? fail NotAsked {}
+    assert !copy.is_disabled
+} }
+
+test "a very large picture is asked about first" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let s = Stage.open()?
+    defer s.close()
+    s.draw("r", 300.0, 200.0, 1200.0, 800.0)
+    for i in 0..s.e.scene.elements.len() { let _ = s.e.scene.mutate(i, model.ElementUpdate { width: .Some(14000.0), height: .Some(9000.0) }) }
+    s.key("E", editor.Mods { ctrl: true, shift: true })
+    s.finish_pictures()
+    s.click(.Radio, "3×")?
+    s.finish_pictures()
+    s.click(.Button, "Copy PNG to clipboard")?
+    s.finish_pictures()
+    assert s.has(.Dialog, "This image is too large for the clipboard")
+    assert s.export_asked() is .None
+    s.key("Escape")
+    s.wait(300.0)
+    assert !s.has(.Dialog, "This image is too large for the clipboard")
+    assert s.has(.Dialog, "Export")
+    s.click(.Button, "Export to PNG")?
+    s.finish_pictures()
+    assert s.path_asked() is .None
+    assert s.has(.Button, "Export at 1× (14020 × 9020)")
+    assert s.has(.Dialog, "Export a very large PNG?")
+} }

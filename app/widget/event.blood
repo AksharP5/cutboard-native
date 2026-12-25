@@ -1,0 +1,94 @@
+/// What goes in and out of the toolkit: input events, and what the window must do in return. Positions are logical
+/// pixels from the window's top left, times are milliseconds on any clock that only goes forward.
+namespace widget
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Down, Move, Up, Cancel }
+
+@derive(Copy, Eq, Show)
+pub enum Button { Left, Middle, Right, Other }
+
+@derive(Copy, Eq, Show)
+pub struct Mods { pub shift: bool = false, pub ctrl: bool = false, pub alt: bool = false, pub meta: bool = false }
+
+@derive(Copy, Eq, Show)
+pub struct Pointer {
+    pub phase: Phase = .Move
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    /// The button that changed, for `Down` and `Up`.
+    pub button: Button = .Left
+    /// 2 for a double press, 3 for a triple.
+    pub clicks: u32 = 1
+    pub mods: Mods = Mods {}
+    /// 1 for the mouse, otherwise the finger or pen.
+    pub id: u64 = 1
+    pub is_touch: bool = false
+}
+
+/// Scrolling in the signs of `WheelEvent.deltaX` and `deltaY`: positive scrolls right and down.
+@derive(Copy, Eq, Show)
+pub struct Wheel {
+    pub x: f64
+    pub y: f64
+    pub dx: f64 = 0.0
+    pub dy: f64 = 0.0
+    /// A touchpad, whose motion is already smooth, as opposed to a notched wheel.
+    pub is_precise: bool = false
+    pub mods: Mods = Mods {}
+}
+
+/// `key` and `code` are spelled as `KeyboardEvent.key` and `KeyboardEvent.code`.
+@derive(Eq, Show)
+pub struct Key {
+    pub key: str
+    pub code: str = ""
+    pub is_down: bool = true
+    pub is_repeat: bool = false
+    pub mods: Mods = Mods {}
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    Pointer(Pointer)
+    /// The mouse left the window.
+    Leave
+    Wheel(Wheel)
+    /// A key the input method did not take.
+    Key(Key)
+    /// Text typed or committed by an input method.
+    Text(str)
+    /// Text an input method is still composing; empty ends it. The caret and the clause being converted are in
+    /// characters from the start of `text`.
+    Compose { text: str, cursor: u64, selected: u64 }
+    /// The clipboard's text, in answer to `Request.Paste`.
+    Paste(str)
+    /// The window lost the keyboard focus: buttons and keys held are let go.
+    Blur
+}
+
+/// Who an event belongs to. One that the interface did not take is the canvas's.
+@derive(Copy, Eq, Show)
+pub enum Route { Ui, Canvas }
+
+/// What the window must do for the interface.
+@derive(Eq, Show)
+pub enum Request {
+    /// Put this on the clipboard.
+    Copy(str)
+    /// Read the clipboard and answer with `Event.Paste`.
+    Paste
+    /// The same with the text that was selected last in any program, which Linux keeps apart from the clipboard.
+    PastePrimary
+}
+
+@derive(Copy, Eq, Show)
+pub enum Cursor { Default, Pointer, Text, Grab, Grabbing, Move, Crosshair, NotAllowed, EwResize, NsResize }
+
+/// Whose editing keys text fields follow: Option for words and Command for lines on macOS, Ctrl and Home elsewhere.
+@derive(Copy, Eq, Show)
+pub enum Keys { Mac, Pc }
+
+/// The size of the window in logical pixels, and how many device pixels each has.
+@derive(Copy, Eq, Show)
+pub struct Screen { pub w: f64, pub h: f64, pub scale: f64 = 1.0 }

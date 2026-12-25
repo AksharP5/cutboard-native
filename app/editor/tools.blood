@@ -1,0 +1,71 @@
+/// Choosing a tool. Port of `setActiveTool`, `toggleLock` and `isToolSupported` in `components/App.tsx`.
+namespace editor
+
+@derive(Copy)
+pub struct ToolChoice {
+    pub locked: Option<bool> = .None
+    /// Chosen by a key while the selection tool was on, for one use.
+    pub from_selection: bool = false
+    pub keep_selection: bool = false
+    /// Choosing the eraser or the hand again goes back to the tool before it.
+    pub toggle: bool = false
+}
+
+/// `TOGGLE_TOOLS`.
+pub fn is_toggle_tool(tool: model.ToolType) -> bool { tool is .Hand | .Eraser }
+
+/// `isActiveToolPointerCapturing`: the tool draws in view mode too, where the pointer otherwise pans.
+pub fn Editor.is_active_tool_pointer_capturing(e: Editor) -> bool { e.state.active_tool.ty is .Laser }
+
+/// The selection tool the person prefers: the arrow, or the lasso.
+pub fn Editor.preferred_selection_tool(e: Editor) -> model.ToolType {
+    if e.state.preferred_selection_tool.lasso { .Lasso } else { .Selection }
+}
+
+/// `setActiveTool`.
+pub fn Editor.set_active_tool(mut e: Editor, tool: model.ToolType, choice: ToolChoice = ToolChoice {}) {
+    let current = e.state.active_tool
+    if e.draw_shape.is_drawing { let _ = perform(mut e, .Finalize(FinalizeInput {}), .Api) }
+
+    let next = if choice.toggle && is_toggle_tool(tool) && current.ty == tool {
+        model.update_active_tool(current, current.last_active_tool ?? e.preferred_selection_tool(), model.ToolOptions { last_active_tool: .Some(.None) })
+    } else {
+        let options = model.ToolOptions { locked: choice.locked, from_selection: choice.from_selection }
+        if is_toggle_tool(tool) && current.ty != tool { options.last_active_tool = .Some(.Some(current.ty)) }
+        model.update_active_tool(current, tool, options)
+    }
+    if next.ty is .Hand {
+        e.set_cursor(.Grab)
+    } else if !e.pan.is_space_held {
+        apply_tool_cursor(mut e, next.ty)
+    }
+    if !(next.ty is .Arrow | .Line) { e.state.suggested_binding = .None }
+    if next.ty is .Image { on_image_tool(mut e) }
+
+    e.state.snap_lines.clear()
+    e.state.origin_snap_offset = .None
+    e.state.active_embeddable = .None
+    if !model.is_selection_like_tool(next.ty) { e.state.selected_linear_element = .None }
+    e.state.frame_to_highlight = .None
+    if next.ty is .Freedraw { e.store.schedule(.Immediately) }
+    e.state.active_tool = next
+    let keeps_selection = next.ty is .Selection || (next.ty is .Lasso && choice.keep_selection)
+    if !keeps_selection {
+        e.state.selected_element_ids.clear()
+        e.state.selected_group_ids.clear()
+        e.state.editing_group_id = .None
+        e.state.multi_element = .None
+    }
+}
+
+/// `toggleLock`: keeps the tool after drawing with it. Unlocking goes back to the selection tool.
+pub fn Editor.toggle_lock(mut e: Editor) {
+    let current = e.state.active_tool
+    let next = if current.locked {
+        model.update_active_tool(current, e.preferred_selection_tool())
+    } else {
+        model.update_active_tool(current, current.ty, model.ToolOptions { from_selection: current.from_selection })
+    }
+    next.locked = !current.locked
+    e.state.active_tool = next
+}

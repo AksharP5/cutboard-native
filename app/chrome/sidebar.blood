@@ -1,0 +1,146 @@
+/// The sidebar beside the drawing with its tabs. Port of `components/DefaultSidebar.tsx` and `components/Sidebar/`, with
+/// tabs of our own. `search_panel.blood`, `library_panel.blood`, `assets_panel.blood` and `pages_panel.blood` have what is
+/// in it.
+namespace chrome
+
+pub struct SidebarState {
+    priv library: LibraryPanel = LibraryPanel {}
+    priv search: SearchPanel = SearchPanel {}
+    /// Stays as it is while the sidebar is closed.
+    priv assets: AssetsPanel = AssetsPanel {}
+    priv pages: PagesPanel = PagesPanel {}
+    priv id: u64 = 0
+    /// The button that opens it.
+    priv trigger: u64 = 0
+    /// Tells this app from others in the links that the site of the public libraries makes.
+    pub token: str = ""
+    /// The tab on the screen.
+    priv shown: Option<model.SidebarTab> = .None
+}
+
+/// `--right-sidebar-width`
+priv const SIDEBAR_WIDTH: f64 = 294.0
+
+fn open_tab(e: editor.Editor) -> Option<model.SidebarTab> { if e.state.open_sidebar is .Some(open) { .Some(open.tab ?? .Library) } else { .None } }
+
+/// Whether the sidebar is part of the window rather than over it. The search always is, given the room.
+priv fn is_docked(p: Parts, e: editor.Editor) -> bool {
+    p.device.can_fit_sidebar && (open_tab(e) == .Some(.Search) || e.state.default_sidebar_docked_preference)
+}
+
+/// Opens a tab with the keyboard in it, also when it is there already.
+fn Parts.go_to_tab(mut p: Parts, mut e: editor.Editor, tab: model.SidebarTab) {
+    e.state.open_sidebar = .Some(model.OpenSidebar { tab: .Some(tab) })
+    p.sidebar.shown = .None
+}
+
+/// Returns the width it takes from the interface while it is docked.
+fn describe_sidebar(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) -> f64 {
+    let tab = open_tab(e)
+    let is_new = tab != p.sidebar.shown
+    if is_new {
+        p.sidebar.shown = tab
+        p.sidebar.library = LibraryPanel {}
+        p.sidebar.search = SearchPanel {}
+    }
+    let .Some(tab) = tab else { return 0.0 }
+    let docks = is_docked(p, e)
+    let library = capitalized(p.t("toolBar.library"))
+    let search = p.t("search.title")
+    let assets = p.t("app.assets")
+    let pages = p.t("app.pages")
+    let next: Option<model.OpenSidebar> = e.state.open_sidebar
+    ui.sidebar("sidebar", w: SIDEBAR_WIDTH, is_docked: docks || tab is .Search) { ui =>
+        ui.sidebar_header { ui =>
+            let tabs = [widget.Choice { name: search.clone(), icon: .Some(widget.Icon.Search) }, widget.Choice { name: library.clone(), icon: .Some(widget.Icon.Library) }, widget.Choice { name: assets.clone(), icon: .Some(widget.Icon.Image) }, widget.Choice { name: pages.clone(), icon: .Some(widget.Icon.Load) }]
+            if ui.choices("tabs", tabs, .Some(match tab { .Search => 0, .Library => 1, .Assets => 2, .Pages => 3 }), .SidebarTabs) is .Some(i) {
+                next = .Some(model.OpenSidebar { tab: .Some(match i { 0 => .Search, 1 => .Library, 2 => .Assets, _ => .Pages }) })
+            }
+            let usual = ui.metrics.large_button
+            if p.device.is_phone() { ui.metrics.large_button = ui.metrics.button }
+            ui.row { ui =>
+                if !(tab is .Search) && p.device.can_fit_sidebar {
+                    let lock = p.t("labels.sidebarLock")
+                    if ui.button(lock, skin: .Plain, icon: .Some(widget.Icon.Pin), is_on: .Some(docks), fills: true) {
+                        e.state.default_sidebar_docked_preference = !e.state.default_sidebar_docked_preference
+                        p.commit(mut e)
+                    }
+                    ui.tooltip(lock)
+                }
+                if ui.button(p.t("buttons.close"), skin: .Plain, icon: .Some(widget.Icon.Close)) { next = .None }
+            }
+            ui.metrics.large_button = usual
+        }
+        ui.tab_panel(match tab { .Search => search, .Library => library, .Assets => assets, .Pages => pages }) { ui =>
+            match tab {
+                .Search => describe_search(mut p, mut e, mut ui, is_new)
+                .Library => describe_library(mut p, mut e, mut ui, is_new)
+                .Assets => describe_assets(mut p, mut ui, is_new)
+                .Pages => describe_pages(mut p, mut e, mut ui, is_new)
+            }
+        }
+    }
+    p.sidebar.id = ui.last()
+    if tab is .Library { describe_removal(mut p, mut e, mut ui) }
+    // Only what was chosen here: an item put on the canvas may have closed it too.
+    if next != e.state.open_sidebar && e.state.open_sidebar.is_some() {
+        e.state.open_sidebar = next
+        p.commit(mut e)
+    }
+    if !p.device.is_phone() { p.regions.covered.x2 = SIDEBAR_WIDTH }
+    if docks { SIDEBAR_WIDTH } else { 0.0 }
+}
+
+/// What the sidebar does with an event before anyone else gets it. Returns whether that was all.
+fn Chrome.sidebar_event(mut c: Chrome, mut e: editor.Editor, event: editor.Event) -> bool {
+    let tab = open_tab(e) ?? return false
+    if c.ui.has_modal() || e.state.open_dialog.is_some() { return false }
+    let place = c.ui.rect(c.parts.sidebar.id) ?? return false
+    match event {
+        .Pointer(x) => {
+            if !(x.phase is .Down) || is_docked(c.parts, e) || contains(place, x.x, x.y) { return false }
+            if c.ui.rect(c.parts.sidebar.trigger) is .Some(b) { if contains(b, x.x, x.y) { return false } }
+            c.close_sidebar(mut e)
+            false
+        }
+        .Key(k) => {
+            if !k.down || k.composing || c.ui.is_open() { return false }
+            if tab is .Search { return c.search_key(mut e, k) }
+            if tab is .Assets { return c.assets_key(mut e, k) }
+            if k.key != "Escape" { return false }
+            if tab is .Pages { return c.escape_sidebar(mut e) }
+            if c.parts.leave_library(mut c.ui, place) { return true }
+            if c.parts.sidebar.library.field_is_empty(mut c.ui) {
+                c.close_sidebar(mut e)
+                c.ui.set_focus(0, false)
+                return true
+            }
+            if !is_docked(c.parts, e) { c.close_sidebar(mut e) }
+            false
+        }
+        _ => false
+    }
+}
+
+fn contains(b: geo.Bounds, x: f64, y: f64) -> bool { x >= b.x1 && x < b.x2 && y >= b.y1 && y < b.y2 }
+
+/// Escape in a tab of our own. Returns whether it was for the sidebar and not for the canvas.
+fn Chrome.escape_sidebar(mut c: Chrome, mut e: editor.Editor) -> bool {
+    let is_inside = c.ui.is_focused_inside(c.parts.sidebar.id)
+    if is_inside || !is_docked(c.parts, e) { c.close_sidebar(mut e) }
+    if is_inside { c.ui.set_focus(0, false) }
+    is_inside
+}
+
+/// Whether a panel waits for the window, which may have asked for something while the last frame was made.
+pub fn Chrome.has_wishes(c: Chrome) -> bool { !c.parts.sidebar.assets.wishes.is_empty() || !c.parts.sidebar.pages.wishes.is_empty() }
+
+/// Whether this tab is on the screen.
+pub fn Chrome.shows_tab(c: Chrome, tab: model.SidebarTab) -> bool { c.parts.sidebar.shown == .Some(tab) }
+
+fn Chrome.close_sidebar(mut c: Chrome, mut e: editor.Editor) {
+    e.state.open_sidebar = .None
+    let asked = e.tick(c.parts.now)
+    c.keep(move asked)
+    c.is_behind = true
+}

@@ -1,0 +1,183 @@
+/// Changing the points of lines and arrows. Port of the coordinate conversions and the point mutations of
+/// `element/src/linearElementEditor.ts`.
+namespace shape
+
+/// One entry of `PointsPositionUpdates`: where the point at `index` goes, relative to the element.
+@derive(Copy, Eq, Show)
+pub struct PointMove { pub index: u64, pub point: geo.Point, pub is_dragging: bool = false }
+
+/// The bindings to write along with new points; `.None` leaves one alone.
+@derive(std.Default)
+pub struct BindingChange {
+    pub start: Option<Option<model.Binding>> = .None
+    pub end: Option<Option<model.Binding>> = .None
+}
+
+/// The point where the line or arrow is turned around, or anything if it isn't turned.
+priv fn turning_point(e: model.Element) -> geo.Point {
+    if e.angle == 0.0 { geo.Point.ZERO } else { linear_element_center(e) }
+}
+
+/// `LinearElementEditor.createPointAt`: the scene point, put on the grid if there is one, relative to the element.
+pub fn create_point_at(e: model.Element, p: geo.Point, grid_size: Option<f64>) -> geo.Point {
+    geo.point_rotate_rads(geo.get_grid_point(p.x, p.y, grid_size), turning_point(e), -e.angle).sub(geo.pt(e.x, e.y))
+}
+
+/// `LinearElementEditor.pointFromAbsoluteCoords`.
+pub fn point_from_absolute_coords(e: model.Element, p: geo.Point) -> geo.Point {
+    if e.is_elbow_arrow() { return p.sub(geo.pt(e.x, e.y)) }
+    create_point_at(e, p, .None)
+}
+
+/// `LinearElementEditor.getNormalizeElementPointsAndCoords`: the update that puts the first point at (0, 0).
+pub fn get_normalize_element_points_and_coords(e: model.Element) -> model.ElementUpdate {
+    let offset = if e.points.len() > 0 { e.points[0] } else { geo.Point.ZERO }
+    model.ElementUpdate { points: .Some([p.sub(offset) for p in e.points]), x: .Some(e.x + offset.x), y: .Some(e.y + offset.y) }
+}
+
+priv fn has_index(indices: [u64], k: u64) -> bool { indices.any({ i => i == k }) }
+
+priv fn last_index(e: model.Element) -> u64 { if e.points.len() == 0 { 0 } else { e.points.len() - 1 } }
+
+priv fn moved_to(moves: [PointMove], index: u64) -> Option<PointMove> {
+    let out: Option<PointMove> = .None
+    for m in moves { if m.index == index { out = .Some(m) } }
+    out
+}
+
+/// `_updatePoints`: writes `next`, of which the first point is at `offset` from the element's origin, and moves the
+/// element so that its points stay where they are in the scene.
+priv fn update_points(
+    mut scene: model.Scene,
+    i: u64,
+    move next: Vec<geo.Point>,
+    offset: geo.Point,
+    move bindings: BindingChange,
+    options: ElbowOptions,
+) -> bool {
+    let u = model.ElementUpdate { start_binding: move bindings.start, end_binding: move bindings.end }
+    if scene.elements[i].is_elbow_arrow() {
+        u.points = .Some(move next)
+        return mutate_element(mut scene, i, move u, options)
+    }
+    let e = scene.elements[i]
+    let by = if e.angle == 0.0 {
+        offset
+    } else {
+        // The element turns around another point once its points change.
+        let was = curve_ops_center(open_outline(e, e.points), e)
+        let now = curve_ops_center(open_outline(e, next), e)
+        geo.point_rotate_rads(offset, was.sub(now), e.angle)
+    }
+    u.x = .Some(e.x + by.x)
+    u.y = .Some(e.y + by.y)
+    u.points = .Some(move next)
+    scene.mutate(i, move u)
+}
+
+priv fn curve_ops_center(ops: [geo.Seg], e: model.Element) -> geo.Point {
+    coords_of(get_min_max_xy_from_curve_path_ops(ops).translate(e.x, e.y)).center()
+}
+
+/// `LinearElementEditor.movePoints`. The first point stays at (0, 0): moving it moves the element and every other
+/// point the other way. With `move_mid_points_with_element` the points between the ends go along with the first one
+/// instead. Returns whether the element changed.
+pub fn move_points(
+    mut scene: model.Scene,
+    i: u64,
+    moves: [PointMove],
+    move bindings: BindingChange = BindingChange {},
+    options: ElbowOptions = ElbowOptions {},
+    move_mid_points_with_element: bool = false,
+) -> bool {
+    let n = scene.elements[i].points.len()
+    if n == 0 { return false }
+    let first = moved_to(moves, 0)
+    let last = moved_to(moves, n - 1)
+    if scene.elements[i].ty is .Line && scene.elements[i].polygon {
+        if first.is_some() { last = first } else { first = last }
+    }
+    let offset = if first is .Some(m) { m.point } else { geo.Point.ZERO }
+    let next = scene.elements[i].points.clone()
+    for m in moves { if m.index < n { next[m.index] = m.point } }
+    if first is .Some(m) { next[0] = m.point }
+    if last is .Some(m) { next[n - 1] = m.point }
+    if scene.elements[i].is_elbow_arrow() {
+        next = [next[0], next[n - 1]]
+    } else {
+        for k in 0..n {
+            let stays = move_mid_points_with_element && k != 0 && k != n - 1 && moved_to(moves, k).is_none()
+            if !stays { next[k] = next[k].sub(offset) }
+        }
+    }
+    let route = options
+    route.is_dragging = moves.any({ m => m.is_dragging })
+    update_points(mut scene, i, move next, offset, move bindings, route)
+}
+
+/// Writes points whose first one may be anywhere, keeping a polygon closed at its last one.
+priv fn write_points(mut scene: model.Scene, i: u64, move next: Vec<geo.Point>, close: bool) -> bool {
+    let n = next.len()
+    if n == 0 { return false }
+    if close { next[0] = next[n - 1] }
+    let offset = next[0]
+    for p in mut next { p = p.sub(offset) }
+    update_points(mut scene, i, move next, offset, BindingChange {}, ElbowOptions {})
+}
+
+/// `LinearElementEditor.deletePoints`. `is_uncommitted` says that the last point is the one following the pointer
+/// while the line is edited, which leaves a polygon closed.
+pub fn delete_points(mut scene: model.Scene, i: u64, indices: [u64], is_uncommitted: bool = false) -> bool {
+    let e = scene.elements[i]
+    let next = [e.points[k] for k in 0..e.points.len() if !has_index(indices, k)]
+    let breaks = is_uncommitted || has_index(indices, 0) || has_index(indices, last_index(e))
+    let close = e.ty is .Line && e.polygon && breaks
+    write_points(mut scene, i, move next, close)
+}
+
+/// `LinearElementEditor.addPoints`: appends points; a polygon's first point follows the last.
+pub fn add_points(mut scene: model.Scene, i: u64, added: [geo.Point]) -> bool {
+    let e = scene.elements[i]
+    let next = e.points.clone()
+    for p in added { next.push(p) }
+    let close = e.ty is .Line && e.polygon
+    write_points(mut scene, i, move next, close)
+}
+
+/// `LinearElementEditor.duplicateSelectedPoints`: adds a point halfway to the next one after every selected point
+/// and selects those. Returns whether there was anything to do.
+pub fn duplicate_selected_points(mut scene: model.Scene, mut editor: model.LinearElementEditor) -> bool {
+    let .Some(i) = editor_element(editor, scene) else { return false }
+    let selected = editor.selected_points_indices.clone() ?? { return false }
+    if !editor.is_editing { return false }
+    let points = scene.elements[i].points.view_of()
+    let next: Vec<geo.Point> = Vec.with_capacity(points.len() + selected.len())
+    let copies: Vec<u64> = []
+    let added_to_end = false
+    for k in 0..points.len() {
+        next.push(points[k])
+        if !selected.contains(k) { continue }
+        copies.push(next.len())
+        if k + 1 < points.len() {
+            next.push(geo.pt((points[k].x + points[k + 1].x) / 2.0, (points[k].y + points[k + 1].y) / 2.0))
+        } else {
+            next.push(points[k])
+            added_to_end = true
+        }
+    }
+    mutate_element(mut scene, i, model.ElementUpdate { points: .Some(move next) })
+    // Upstream's way of making the copy of the last point visible.
+    if added_to_end {
+        let at = last_index(scene.elements[i])
+        let last = scene.elements[i].points[at]
+        move_points(mut scene, i, [PointMove { index: at, point: last.add(geo.pt(30.0, 30.0)) }])
+    }
+    editor.selected_points_indices = .Some(move copies)
+    true
+}
+
+/// `LinearElementEditor.getElement`, as a position in the scene.
+pub fn editor_element(editor: model.LinearElementEditor, scene: model.Scene) -> Option<u64> {
+    let .Some(i) = scene.position(editor.element_id) else { return .None }
+    if scene.elements[i].is_deleted { .None } else { .Some(i) }
+}

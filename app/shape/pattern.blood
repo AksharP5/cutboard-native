@@ -1,0 +1,273 @@
+/// The regular expressions that `element/src/embeddable.ts` recognizes links with, read as JavaScript reads them, so
+/// that they can stay as upstream wrote them. Has what those use: classes, groups, alternatives, greedy and lazy
+/// repetition and anchors, and nothing that looks around or back.
+namespace shape
+
+/// Jumps are relative, so that steps can be put together in any order.
+@derive(Copy)
+priv enum Step {
+    Char(u32)
+    /// `.`: anything within a line.
+    Any
+    Class(u64)
+    /// Tries `first`, then `second`.
+    Split { first: i64, second: i64 }
+    Jump(i64)
+    Save(u64)
+    Start
+    End
+}
+
+@derive(Copy) priv struct CharRange { low: u32, high: u32 }
+priv struct CharClass { negated: bool, ranges: Vec<CharRange> = [], has_space: bool = false }
+
+/// A regular expression ready to use.
+struct Pattern { steps: Vec<Step> = [], classes: Vec<CharClass> = [], groups: u64 = 1, ignore_case: bool = false }
+
+priv struct PatternReader { source: str, at: u64 = 0, out: Pattern }
+
+fn Pattern.of(source: str, ignore_case: bool = false) -> Pattern {
+    let r = PatternReader { source: source.clone(), out: Pattern { ignore_case } }
+    let steps = r.alternatives()
+    let out = move r.out
+    out.steps = move steps
+    out
+}
+
+priv fn PatternReader.next(mut r: PatternReader) -> u32 {
+    let c = r.source.decode_char(r.at)
+    r.at += c.len
+    c.c
+}
+
+priv fn PatternReader.take(mut r: PatternReader, text: str) -> bool {
+    if !r.source.matches_at(r.at, text) { return false }
+    r.at += text.len()
+    true
+}
+
+priv fn PatternReader.alternatives(mut r: PatternReader) -> Vec<Step> {
+    let first = r.sequence()
+    if !r.take("|") { return first }
+    let second = r.alternatives()
+    let out: Vec<Step> = [.Split { first: 1, second: first.len().to_i64() + 2 }]
+    let past = second.len().to_i64() + 1
+    out.append_move(move first)
+    out.push(.Jump(past))
+    out.append_move(move second)
+    out
+}
+
+priv fn PatternReader.sequence(mut r: PatternReader) -> Vec<Step> {
+    let out: Vec<Step> = []
+    while r.at < r.source.len() && !r.source.matches_at(r.at, "|") && !r.source.matches_at(r.at, ")") {
+        let start = r.at
+        let groups = r.out.groups
+        let one = r.atom()
+        if r.take("*") {
+            let lazy = r.take("?")
+            let length = one.len().to_i64()
+            out.push(choice(1, length + 2, lazy))
+            out.append_move(move one)
+            out.push(.Jump(-(length + 1)))
+        } else if r.take("+") {
+            let lazy = r.take("?")
+            let length = one.len().to_i64()
+            out.append_move(move one)
+            out.push(choice(-length, 1, lazy))
+        } else if r.take("?") {
+            let lazy = r.take("?")
+            out.push(choice(1, one.len().to_i64() + 1, lazy))
+            out.append_move(move one)
+        } else if r.take("{") {
+            let count = r.next() - '0'
+            let end = r.at + 1
+            out.append_move(move one)
+            for _ in 1..count {
+                r.at = start
+                r.out.groups = groups
+                out.append_move(r.atom())
+            }
+            r.at = end
+        } else {
+            out.append_move(move one)
+        }
+    }
+    out
+}
+
+/// Going on with the repetition or leaving it, in the order the expression prefers.
+priv fn choice(again: i64, leave: i64, lazy: bool) -> Step {
+    if lazy { .Split { first: leave, second: again } } else { .Split { first: again, second: leave } }
+}
+
+priv fn PatternReader.atom(mut r: PatternReader) -> Vec<Step> {
+    if r.take("(?:") {
+        let inner = r.alternatives()
+        r.at += 1
+        return inner
+    }
+    if r.take("(") {
+        let group = r.out.groups
+        r.out.groups += 1
+        let out: Vec<Step> = [.Save(group * 2)]
+        out.append_move(r.alternatives())
+        out.push(.Save(group * 2 + 1))
+        r.at += 1
+        return out
+    }
+    if r.take("[") { return [r.class_step()] }
+    if r.take("^") { return [.Start] }
+    if r.take("$") { return [.End] }
+    if r.take(".") { return [.Any] }
+    let c = r.next()
+    if c != '\\' { return [.Char(c)] }
+    let class = CharClass { negated: false }
+    let escaped = r.next()
+    if !add_escape(mut class, escaped) { return [.Char(escaped)] }
+    r.out.classes.push(move class)
+    [.Class(r.out.classes.len() - 1)]
+}
+
+priv const WORD_RANGES: [CharRange; 4] = [
+    CharRange { low: '0', high: '9' }
+    CharRange { low: 'A', high: 'Z' }
+    CharRange { low: '_', high: '_' }
+    CharRange { low: 'a', high: 'z' }
+]
+
+/// Adds what `\s`, `\S`, `\d` or `\w` stands for.
+priv fn add_escape(mut class: CharClass, c: u32) -> bool {
+    if c == 's' {
+        class.has_space = true
+    } else if c == 'd' {
+        class.ranges.push(CharRange { low: '0', high: '9' })
+    } else if c == 'w' {
+        for range in WORD_RANGES { class.ranges.push(range) }
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn PatternReader.class_step(mut r: PatternReader) -> Step {
+    let class = CharClass { negated: r.take("^") }
+    if r.take("\\s\\S]") {
+        class.ranges.push(CharRange { low: 0, high: 0x10FFFF })
+    } else {
+        while !r.take("]") {
+            let low = r.next()
+            if low == '\\' {
+                let escaped = r.next()
+                if !add_escape(mut class, escaped) { class.ranges.push(CharRange { low: escaped, high: escaped }) }
+            } else if r.source.matches_at(r.at, "-") && !r.source.matches_at(r.at, "-]") {
+                r.at += 1
+                class.ranges.push(CharRange { low, high: r.next() })
+            } else {
+                class.ranges.push(CharRange { low, high: low })
+            }
+        }
+    }
+    r.out.classes.push(move class)
+    .Class(r.out.classes.len() - 1)
+}
+
+priv fn CharClass.has(class: CharClass, c: u32) -> bool {
+    let found = class.has_space && model.is_js_space(c)
+    for range in class.ranges { found = found || c >= range.low && c <= range.high }
+    found != class.negated
+}
+
+priv fn swapped_case(c: u32) -> u32 {
+    if c >= 'a' && c <= 'z' { c - 32 } else if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+/// What a pattern matched: the ends of the whole and then of each group.
+struct Matched { ends: Vec<Option<u64>> }
+
+/// The text of a group, unless the match went around it.
+fn Matched.group(m: Matched, text: str, i: u64) -> Option<str> {
+    let .Some(start) = m.ends[i * 2] else { return .None }
+    let .Some(end) = m.ends[i * 2 + 1] else { return .None }
+    .Some(text[start..end].clone())
+}
+
+/// `text.match(pattern)`
+fn Pattern.find(p: Pattern, text: str) -> Option<Matched> {
+    let anchored = p.steps.len() > 0 && p.steps[0] is .Start
+    let at: u64 = 0
+    loop {
+        if p.match_at(text, at) is .Some(m) { return .Some(move m) }
+        if anchored || at >= text.len() { return .None }
+        at += text.decode_char(at).len
+    }
+}
+
+fn Pattern.is_in(p: Pattern, text: str) -> bool { p.find(text).is_some() }
+
+/// Either a place to try next or the end of a group to put back on the way there.
+@derive(Copy)
+priv enum Retry { From { step: u64, at: u64 }, Restore { slot: u64, value: Option<u64> } }
+
+priv fn Pattern.match_at(p: Pattern, text: str, from: u64) -> Option<Matched> {
+    let ends: Vec<Option<u64>> = [.None for _ in 0..p.groups * 2]
+    ends[0] = .Some(from)
+    let retries: Vec<Retry> = []
+    let step: u64 = 0
+    let at = from
+    loop {
+        if step == p.steps.len() {
+            ends[1] = .Some(at)
+            return .Some(Matched { ends })
+        }
+        let ok = true
+        match p.steps[step] {
+            .Split { first, second } => {
+                retries.push(.From { step: (step.to_i64() + second).to_u64(), at })
+                step = (step.to_i64() + first).to_u64()
+            }
+            .Jump(by) => step = (step.to_i64() + by).to_u64()
+            .Save(slot) => {
+                retries.push(.Restore { slot, value: ends[slot] })
+                ends[slot] = .Some(at)
+                step += 1
+            }
+            .Start => {
+                ok = at == 0
+                step += 1
+            }
+            .End => {
+                ok = at == text.len()
+                step += 1
+            }
+            _ => {
+                ok = at < text.len()
+                if ok {
+                    let c = text.decode_char(at)
+                    ok = p.accepts(step, c.c)
+                    at += c.len
+                    step += 1
+                }
+            }
+        }
+        while !ok {
+            match retries.pop() ?? { return .None } {
+                .From { step: other, at: back } => {
+                    step = other
+                    at = back
+                    ok = true
+                }
+                .Restore { slot, value } => ends[slot] = value
+            }
+        }
+    }
+}
+
+priv fn Pattern.accepts(p: Pattern, step: u64, c: u32) -> bool {
+    match p.steps[step] {
+        .Char(want) => c == want || p.ignore_case && swapped_case(c) == want
+        .Class(i) => p.classes[i].has(c) || p.ignore_case && p.classes[i].has(swapped_case(c))
+        .Any => !(c == 10 || c == 13 || c == 0x2028 || c == 0x2029)
+        _ => false
+    }
+}

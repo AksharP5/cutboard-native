@@ -1,0 +1,127 @@
+/// The other end of a `Door`: finding the process that has a drawing open, and asking it things.
+namespace service
+
+/// A connection to a running Cutboard.
+pub linear struct Wire { address: str, priv fd: std.os.Fd, priv rx: std.bytes.Bytes, priv asked: u64 }
+
+priv fn not_running(where: str) -> Failure { failure("NOT_RUNNING", "No Cutboard is listening at $where.") }
+
+/// Connects to an address of `find_address` or `address_at`. Fails `NOT_RUNNING` when nobody is there any more.
+pub fn Wire.open(address: str) -> Wire needs { std.sys.Net, std.sys.Unix } fails { Failure } {
+    if address.starts_with("unix:") {
+        let fd = std.sys.Unix.connect(address[5..]) catch { _ => fail not_running(address[5..]) }
+        return Wire { address: address.clone(), fd: move fd, rx: std.bytes.Bytes.new(), asked: 0 }
+    }
+    let parts = address.split(":")
+    if parts.len() != 3 || parts[0] != "tcp" { fail not_running(address) }
+    let port = std.num.parse_u64(parts[1]) catch { _ => fail not_running(address) }
+    if port == 0 || port > 65535 { fail not_running(address) }
+    // The system itself answers for a program that listens, at once. Where none does, Windows keeps trying until this is over.
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .Some(std.os.Timespec { sec: 0, nsec: 200_000_000 })) catch { _ => fail not_running("port $port") }
+    let wire = Wire { address: address.clone(), fd: move fd, rx: std.bytes.Bytes.new(), asked: 0 }
+    let greeted = try wire.send(parts[2])
+    if greeted is .Err(why) {
+        wire.close()
+        fail why
+    }
+    wire
+}
+
+pub fn Wire.close(move w: Wire) needs { std.sys.Net } {
+    let Wire { fd, .. } = move w
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn Wire.send(mut w: Wire, line: str) needs { std.sys.Net } fails { Failure } {
+    let bytes = std.bytes.Bytes.with_capacity(line.len() + 1)
+    bytes.push_str(line)
+    bytes.push_byte(10)
+    std.sys.Net.send(w.fd, bytes.view_of()) catch { _ => fail lost() }
+}
+
+priv fn lost() -> Failure { failure("DISCONNECTED", "Cutboard closed the connection. Look at the drawing before trying again: the outcome of the last command is unknown.") }
+
+/// The next line, waiting for it.
+fn Wire.read(mut w: Wire) -> str needs { std.sys.Net } fails { Failure } {
+    let seen: u64 = 0
+    while true {
+        if std.bytes.find_byte_opt(w.rx.view_range(seen, w.rx.len()), 10) is .Some(n) {
+            let line = std.text.from_utf8_lossy(w.rx.view_range(0, seen + n))
+            w.rx.consume(seen + n + 1)
+            return line
+        }
+        seen = w.rx.len()
+        let got = std.sys.Net.recv_upto(w.fd, mut w.rx, READ_BYTES) catch { _ => fail lost() }
+        if got == 0 { fail lost() }
+    }
+    ""
+}
+
+/// Asks for one command and returns its result as JSON. `params` is a JSON object; `file` the drawing that must be
+/// open there. Events that arrive in between are dropped.
+pub fn Wire.ask(mut w: Wire, method: str, params: str, file: Option<str> = .None) -> str needs { std.sys.Net } fails { Failure } {
+    w.send_request(method, params, file)?
+    w.read_answer()?
+}
+
+fn Wire.send_request(mut w: Wire, method: str, params: str, file: Option<str>) needs { std.sys.Net } fails { Failure } {
+    w.asked += 1
+    let id = w.asked
+    let line = "{\"id\":$id,\"method\":${std.json.Value.Str(method.clone()).encode()},\"params\":$params"
+    if file is .Some(path) { line.push(",\"file\":${std.json.Value.Str(path.clone()).encode()}") }
+    line.push("}")
+    w.send(line)?
+}
+
+fn Wire.read_answer(mut w: Wire) -> str needs { std.sys.Net } fails { Failure } {
+    let start = "{\"id\":${w.asked},\"result\":"
+    while true {
+        let answer = w.read()?
+        if answer.starts_with(start) { return answer[start.len()..answer.len() - 1].clone() }
+        let v = (try std.json.Value.parse(answer)).ok() ?? continue
+        if v.get_view("error") is .Some(why) { fail failure(text_of_field(why, "code"), text_of_field(why, "message")) }
+    }
+    ""
+}
+
+/// Whether the other end is still there, as far as can be told without asking.
+fn Wire.is_alive(mut w: Wire) -> bool needs { std.sys.Net } {
+    if (try std.sys.Net.set_nonblocking(w.fd, true)) is .Err(_) { return false }
+    let got = try std.sys.Net.recv_upto(w.fd, mut w.rx, READ_BYTES)
+    let is_open = match got { .Ok(n) => n > 0, .Err(why) => why.kind is .WouldBlock || why.is_interrupted() }
+    is_open && (try std.sys.Net.set_nonblocking(w.fd, false)) is .Ok(_)
+}
+
+/// The address of a socket somebody named: that of the socket itself, or what a file there says.
+pub fn address_at(path: str) -> str needs { std.sys.Fs } {
+    let found = try std.sys.Fs.stat(path)
+    if found is .Ok(st) { if st.kind is .File { return (try std.sys.Fs.read_text(path)).ok() ?? "" } }
+    "unix:$path"
+}
+
+/// Where the process is that has this drawing open, or without a path the window that was used last. It may have ended
+/// without a trace: then `Wire.open` fails.
+pub fn find_address(places: Places, path: Option<str>) -> Option<str> needs { std.sys.Fs } { (try std.sys.Fs.read_text(places.address_file(path))).ok() }
+
+fn Places.address_file(p: Places, path: Option<str>) -> str { join(p.runtime, if path is .Some(file) { "${file_key(file)}.at" } else { "window.at" }) }
+
+/// Says where a drawing can be found.
+priv fn write_address(places: Places, path: Option<str>, address: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.write_atomic(places.address_file(path), std.bytes.of_str(address)) }
+
+/// Takes that back, unless somebody else has it now.
+priv fn remove_address(places: Places, path: Option<str>, address: str) needs { std.sys.Fs } {
+    if find_address(places, path) == .Some(address.clone()) { let _ = try std.sys.Fs.remove(places.address_file(path)) }
+}
+
+/// Removes the sockets of processes that ended without doing so.
+priv fn sweep_sockets(places: Places) needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    let .Ok(entries) = try std.sys.Fs.list(places.runtime) else { return }
+    for x in entries {
+        if !x.name.ends_with(".sock") { continue }
+        let path = join(places.runtime, x.name)
+        match (try std.sys.Unix.connect(path)) {
+            .Ok(fd) => std.sys.Net.close_quiet(move fd)
+            .Err(_) => { let _ = try std.sys.Fs.remove(path) }
+        }
+    }
+}

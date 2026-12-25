@@ -1,0 +1,105 @@
+/// Errors with Mermaid's messages, and the way back from a place in the text a parser reads to the place in the source.
+/// Port of Pele's `errors.ts`.
+namespace mermaid
+
+@derive(Copy, Eq)
+pub enum FaultCode { UnsupportedDiagram, Syntax, Semantic, Limit }
+
+/// A definition that can't be drawn. `at` is the place in the parsed text until the message is written, then -1.
+pub struct Fault { pub message: str, pub code: FaultCode, priv at: i64 = -1, priv style: PlaceStyle = .Parse }
+
+/// How a message names its place: as a parse or a lexical error with the line shown, or by the number of the line alone.
+@derive(Copy, Eq)
+enum PlaceStyle { Parse, Lexical, Line, Filled }
+
+/// What stands for the line and for the column in the message of a `filled_fault`.
+const LINE_HERE: str = "\u{1}line"
+const COLUMN_HERE: str = "\u{1}column"
+
+/// The same error at another place.
+fn Fault.moved(e: Fault, at: u64) -> Fault { Fault { message: e.message.clone(), code: e.code, at: at.to_i64(), style: e.style } }
+
+/// `from..to` of the input stands in the output as `len` bytes, of which `lead` open an entity placeholder.
+@derive(Copy)
+struct Edit { from: u64, to: u64, len: u64, lead: u64 = 0 }
+
+/// A parse error at `offset` of the text being parsed.
+pub fn syntax_fault(offset: u64, detail: str) -> Fault { Fault { message: detail.clone(), code: .Syntax, at: offset.to_i64() } }
+
+pub fn lexical_fault(offset: u64) -> Fault { Fault { message: "", code: .Syntax, at: offset.to_i64(), style: .Lexical } }
+
+/// An error on the line that `offset` of the parsed text is on.
+fn line_fault(offset: u64, message: str) -> Fault { Fault { message: message.clone(), code: .Syntax, at: offset.to_i64(), style: .Line } }
+
+/// An error whose message names its line and column in its own words.
+fn filled_fault(offset: u64, message: str, code: FaultCode = .Syntax) -> Fault { Fault { message: message.clone(), code, at: offset.to_i64(), style: .Filled } }
+
+/// The line of `offset` of the parsed text, `add` lines on, in the definition as it was written. A message of any kind may hold it and the three below.
+fn written_line(offset: u64, add: u64 = 0) -> str { "\u{2}L$offset,$add\u{3}" }
+fn written_column(offset: u64, add: u64 = 0) -> str { "\u{2}C$offset,$add\u{3}" }
+fn written_offset(offset: u64) -> str { "\u{2}O$offset,0\u{3}" }
+fn written_length(from: u64, end: u64) -> str { "\u{2}D$from,$end\u{3}" }
+
+/// An error whose message names no place.
+pub fn plain_fault(message: str, code: FaultCode = .Syntax) -> Fault { Fault { message: message.clone(), code } }
+
+/// A parse error at `offset` of `src`, for text that isn't the parsed text itself.
+pub fn syntax_fault_in(src: str, offset: u64, detail: str) -> Fault {
+    plain_fault(located(src, offset, src, [], detail, .Parse))
+}
+
+/// The offset in an input that offset `at` in its edited output comes from.
+priv fn step_input(edits: [Edit], at: u64) -> u64 {
+    let shift: i64 = 0
+    for e in edits {
+        let start = (e.from.to_i64() - shift).to_u64()
+        if at < start { break }
+        if at < start + e.len {
+            let k = at - start
+            // Placeholders open with characters of several bytes, which count as one.
+            if e.lead > 0 { k = if k < 3 { 0 } else if k < 5 { 1 } else if k < e.lead { 2 } else { k - e.lead + (if e.lead == 7 { 3 } else { 2 }) } }
+            return e.from + std.num.min<u64>(k, e.to - e.from - 1)
+        }
+        shift += e.to.to_i64() - e.from.to_i64() - e.len.to_i64()
+    }
+    (at.to_i64() + shift).to_u64()
+}
+
+priv fn located(parsed: str, offset: u64, source: str, steps: [Vec<Edit>], detail: str, style: PlaceStyle) -> str {
+    // Errors at the end are shown on the last line with content.
+    let b0: [u8] = parsed
+    let end = trimmed_len(parsed)
+    let past = end > 0 && offset >= end
+    let at = offset
+    if past {
+        at = end - 1
+        while b0[at] & 0xc0 == 0x80 { at -= 1 }
+    }
+    let k = steps.len()
+    while k > 0 {
+        k -= 1
+        at = step_input(steps[k], at)
+    }
+    if past { at += char_len(source, at) }
+    let line: u64 = 1
+    let line_start: u64 = 0
+    let b: [u8] = source
+    for i in 0..std.num.min<u64>(at, b.len()) {
+        if b[i] == '\n' {
+            line += 1
+            line_start = i + 1
+        }
+    }
+    let line_end = index_or_end(source, "\n", at)
+    let column = units(source[line_start..std.num.min<u64>(at, b.len())])
+    if at > b.len() { column += at - b.len() }
+    if style == .Line { return "Line $line: $detail" }
+    if style == .Filled { return detail.replace(LINE_HERE, "$line").replace(COLUMN_HERE, "${column + 1}") }
+    let head = if style == .Lexical { "Lexical error on line $line. Unrecognized text." } else { "Parse error on line $line:" }
+    let out = "$head\n${source[line_start..line_end]}\n${repeat("-", column)}^"
+    if style == .Parse {
+        out.push("\n")
+        out.push(detail)
+    }
+    out
+}

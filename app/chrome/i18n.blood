@@ -1,0 +1,90 @@
+/// The interface in the user's language. Port of upstream's `i18n.ts`; the texts are in `words/`, generated from its `locales`.
+namespace chrome
+
+/// The code is upstream's, such as `pt-BR`; the label is what its speakers call it.
+priv struct Listed { code: str, label: str, is_rtl: bool }
+
+/// A language of the interface, English unless another is chosen. Changing it loads nothing: every text is part of the program.
+@derive(Copy, Eq, Show)
+pub struct Lang { priv at: u64 = 0 }
+
+/// The languages to choose from, in the order they are listed.
+pub fn languages() -> Vec<Lang> { [Lang { at: i } for i in 0..LANGUAGES.len()] }
+
+/// The language with this code, or English when there is none.
+pub fn Lang.of(code: str) -> Lang {
+    for i in 0..LANGUAGES.len() {
+        if LANGUAGES[i].code == code { return Lang { at: i } }
+    }
+    Lang {}
+}
+
+/// The language for a system locale, such as `pt_BR.UTF-8` or `de-AT`. Upstream takes the first language that starts
+/// with the browser's. Where it has none for a region, this falls back on the language itself and upstream on English.
+pub fn Lang.for_locale(locale: str) -> Lang {
+    let end: u64 = 0
+    while end < locale.len() && locale.byte(end) != '.' && locale.byte(end) != '@' { end += 1 }
+    let code = "${locale[..end]}".replace("_", "-")
+    if code.is_empty() { return Lang {} }
+    for i in 0..LANGUAGES.len() {
+        if LANGUAGES[i].code.starts_with(code) { return Lang { at: i } }
+    }
+    let dash = code.find("-") ?? code.len()
+    let start = "${code[..dash]}-"
+    for i in 0..LANGUAGES.len() {
+        if LANGUAGES[i].code.starts_with(start) { return Lang { at: i } }
+    }
+    Lang {}
+}
+
+pub fn Lang.code(l: Lang) -> str { LANGUAGES[l.at].code.clone() }
+
+pub fn Lang.label(l: Lang) -> str { LANGUAGES[l.at].label.clone() }
+
+pub fn Lang.is_rtl(l: Lang) -> bool { LANGUAGES[l.at].is_rtl }
+
+/// The text called `key`, such as `labels.undo`: in the chosen language, or in English where it has none.
+/// A key that doesn't exist is its own text.
+pub fn t(lang: Lang, key: str) -> str {
+    let .Some(word) = word_index(key) else { return own_word(key) ?? key.clone() }
+    let (start, end) = word_place(lang.at, word)
+    if start < end { return words_of(lang.at)[start..end].clone() }
+    let (first, last) = word_place(0, word)
+    WORDS_EN[first..last].clone()
+}
+
+/// `t` with each `{{name}}` replaced by its value. Upstream has one text with `{name}`.
+pub fn t_with(lang: Lang, key: str, values: [(str, str)]) -> str {
+    let out = t(lang, key)
+    for value in values {
+        let name = "{{${value.0}}}"
+        if !out.contains(name) { name = "{${value.0}}" }
+        let .Some(at) = (try out.find(name)).ok() else { continue }
+        out = "${out[..at]}${value.1}${out[at + name.len()..]}"
+    }
+    out
+}
+
+/// Whether `t` knows the key.
+pub fn has_word(key: str) -> bool { word_index(key).is_some() || own_word(key).is_some() }
+
+priv fn place_in(starts: [u32], word: u64) -> (u64, u64) { (starts[word].to_u64(), starts[word + 1].to_u64() - 1) }
+
+@overflow(wrap)
+priv fn word_hash(key: str) -> u32 {
+    let hash: u32 = 0x811c9dc5
+    let bytes: [u8] = key
+    for byte in bytes { hash = (hash ^ byte.to_u32()) * 0x01000193 }
+    hash
+}
+
+priv fn word_index(key: str) -> Option<u64> {
+    let mask = WORD_SLOTS.len() - 1
+    let at = word_hash(key).to_u64() & mask
+    while WORD_SLOTS[at] != 0 {
+        let word = WORD_SLOTS[at].to_u64() - 1
+        if WORD_KEYS[word] == key { return .Some(word) }
+        at = (at + 1) & mask
+    }
+    .None
+}

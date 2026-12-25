@@ -1,0 +1,125 @@
+/// Resolves a parsed class diagram into the nodes and edges that are drawn, and draws the markers at their ends. Port of Pele's
+/// `diagrams/class/graph.ts` and `markers.ts`.
+namespace mermaid
+
+@derive(Copy, Eq)
+enum ClassShape { Namespace, Class, Note, Interface }
+
+struct ClassVertex {
+    id: str
+    label: str
+    shape: ClassShape
+    /// The namespace node this one is drawn in.
+    parent: u64 = NONE
+    /// The place among the diagram's classes, for a class.
+    class: u64 = NONE
+}
+
+struct ClassEdge {
+    id: str
+    source: u64
+    target: u64
+    label: str = ""
+    start: ClassEnd = .Plain
+    end: ClassEnd = .Plain
+    start_title: str = ""
+    end_title: str = ""
+    dashed: bool = false
+    /// From a note to the class it is about.
+    note: bool = false
+}
+
+struct ClassGraph { nodes: Vec<ClassVertex> = [], edges: Vec<ClassEdge> = [] }
+
+/// The namespace that a class or note is drawn in. Only namespaces the source declares are, unless they are `hierarchical`.
+fn ClassDb.declared(db: ClassDb, id: str, hierarchical: bool) -> str {
+    let out = id[..].clone()
+    while !hierarchical && db.namespace(out) is .Some(k) && !db.namespaces[k].explicit { out = db.namespaces[k].parent.clone() }
+    out
+}
+
+/// With `hierarchical` off, each namespace is labeled with its full name.
+fn build_class_graph(db: ClassDb, hierarchical: bool) -> ClassGraph {
+    let g = ClassGraph {}
+    let namespace_at: Map<str, u64> = Map.new()
+    for ns in db.namespaces {
+        if !hierarchical && !ns.explicit { continue }
+        namespace_at.insert(ns.id.clone(), g.nodes.len())
+        g.nodes.push(ClassVertex { id: ns.id.clone(), label: if hierarchical { ns.label.clone() } else { ns.id.clone() }, shape: .Namespace })
+    }
+    if hierarchical { for i in 0..g.nodes.len() { g.nodes[i].parent = namespace_at.lookup(db.namespaces[i].parent) ?? NONE } }
+
+    let class_at: Map<str, u64> = Map.new()
+    for i in 0..db.classes.len() {
+        let c = db.classes[i]
+        class_at.insert(c.id.clone(), g.nodes.len())
+        let parent = namespace_at.lookup(db.declared(c.parent, hierarchical)) ?? NONE
+        g.nodes.push(ClassVertex { id: c.id.clone(), label: c.label.clone(), shape: .Class, parent, class: i })
+    }
+    for i in 0..db.notes.len() {
+        let note = db.notes[i]
+        if class_at.lookup(note.class) is .Some(target) { g.edges.push(ClassEdge { id: "edgeNote$i", source: g.nodes.len(), target, note: true }) }
+        g.nodes.push(ClassVertex { id: note.id.clone(), label: note.text.clone(), shape: .Note, parent: namespace_at.lookup(db.declared(note.parent, hierarchical)) ?? NONE })
+    }
+    // Mermaid leaves every lollipop interface outside the namespaces. Here it stays beside its class.
+    let interface_at: Map<str, u64> = Map.new()
+    for item in db.interfaces {
+        interface_at.insert(item.id.clone(), g.nodes.len())
+        let parent = if class_at.lookup(item.class) is .Some(owner) { g.nodes[owner].parent } else { NONE }
+        g.nodes.push(ClassVertex { id: item.id.clone(), label: item.label.clone(), shape: .Interface, parent })
+    }
+    for i in 0..db.relations.len() {
+        let r = db.relations[i]
+        // An interface stands at the lollipop end of a relation with no other marker.
+        let start_free = r.type1 is .Lollipop && r.type2 is .Plain
+        let end_free = r.type2 is .Lollipop && r.type1 is .Plain
+        let source = if start_free { interface_at.lookup(r.id1) } else { class_at.lookup(r.id1) }
+        let target = if end_free { interface_at.lookup(r.id2) } else { class_at.lookup(r.id2) }
+        if source is .None || target is .None { continue }
+        g.edges.push(ClassEdge {
+            id: "id_${r.id1}_${r.id2}_${i + 1}", source: source ?? NONE, target: target ?? NONE, label: r.title.clone(), start: r.type1, end: r.type2
+            start_title: r.title1.clone(), end_title: r.title2.clone(), dashed: r.dotted
+        })
+    }
+    g
+}
+
+const TRIANGLE: f64 = 12.0
+const DIAMOND: f64 = 16.0
+const HALF_MARKER: f64 = 6.0
+const RING: f64 = 5.0
+
+/// How far the line stops short of the node so that it meets the back of the marker.
+fn ClassEnd.trim(end: ClassEnd) -> f64 {
+    match end {
+        .Extension => TRIANGLE
+        .Composition | .Aggregation => DIAMOND
+        .Lollipop => 2.0 * RING
+        .Dependency => marker_trim("arrow_point")
+        .Plain => 0.0
+    }
+}
+
+/// Draws an end marker whose tip is at (x, y), pointing along (dx, dy).
+fn ClassEnd.drawn(end: ClassEnd, x: f64, y: f64, dx: f64, dy: f64, color: str) -> str {
+    let nx = -dy
+    let ny = dx
+    match end {
+        .Extension => {
+            let bx = x - dx * TRIANGLE
+            let by = y - dy * TRIANGLE
+            let h = HALF_MARKER
+            "<path class=\"pele-marker\" d=\"M${num(x)},${num(y)}L${num(bx + nx * h)},${num(by + ny * h)}L${num(bx - nx * h)},${num(by - ny * h)}Z\" stroke-linejoin=\"round\"/>"
+        }
+        .Composition | .Aggregation => {
+            let mx = x - dx * DIAMOND / 2.0
+            let my = y - dy * DIAMOND / 2.0
+            let h = HALF_MARKER - 1.0
+            let fill = if end is .Composition { " fill=\"$color\"" } else { "" }
+            "<path class=\"pele-marker\" d=\"M${num(x)},${num(y)}L${num(mx + nx * h)},${num(my + ny * h)}L${num(x - dx * DIAMOND)},${num(y - dy * DIAMOND)}L${num(mx - nx * h)},${num(my - ny * h)}Z\" stroke-linejoin=\"round\"$fill/>"
+        }
+        .Lollipop => "<circle class=\"pele-marker\" cx=\"${num(x - dx * RING)}\" cy=\"${num(y - dy * RING)}\" r=\"5\"/>"
+        .Dependency => marker("arrow_point", x, y, dx, dy, color)
+        .Plain => ""
+    }
+}

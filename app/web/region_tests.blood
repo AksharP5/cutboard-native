@@ -1,0 +1,85 @@
+namespace web
+
+fn place_at(x: f64, y: f64, zoom: f64, angle: f64 = 0.0) -> Place {
+    Place { x, y, zoom, width: 400.0, height: 300.0, angle, opacity: 1.0, radius: 0.0, padding: 0.0, is_visible: true, is_active: false, is_hovered: false }
+}
+
+fn region_at(p: Place, density: f64, margin: f64 = MARGIN) -> Region {
+    region_of(p, density, 1000.0, 800.0, margin) ?? Region { x: 0, y: 0, w: 0, h: 0, scale: 1.0, phase_x: 0.0, phase_y: 0.0 }
+}
+
+test "a page that fits is rendered whole and lands on whole pixels" {
+    for (x, zoom, density) in [(100.0f64, 1.0f64, 1.0f64), (100.3, 1.0, 1.5), (-20.75, 1.25, 1.25), (300.5, 0.37, 2.0)] {
+        let p = place_at(x, 50.2, zoom)
+        let r = region_at(p, density)
+        assert r.x == -1 && r.y == -1
+        let t = r.target(p, density)
+        assert t.area.x == std.f64.floor(t.area.x) && t.area.y == std.f64.floor(t.area.y)
+        assert std.f64.abs(t.area.w - r.w.to_f64()) < 1e-6
+        // The element's own corner is where the canvas has it.
+        assert std.f64.abs(t.area.x - r.x.to_f64() + r.phase_x - x * density) < 1e-6
+    }
+}
+
+test "only what a large page shows is rendered, and a pan stays inside for a while" {
+    let p = place_at(-3000.0, -2000.0, 20.0)
+    let r = region_at(p, 1.0)
+    assert r.w == 1384 && r.h == 1184
+    assert r.x == 2808 && r.y == 1808
+    let moved = place_at(-3150.0, -2000.0, 20.0)
+    assert r.covers(region_at(moved, 1.0, 0.0))
+    assert !r.covers(region_at(place_at(-3250.0, -2000.0, 20.0), 1.0, 0.0))
+    // Zoomed out a little, the same picture still covers the window, smaller.
+    let out = place_at(-3000.0 * 0.9, -2000.0 * 0.9, 18.0)
+    assert r.covers(region_at(out, 1.0, 0.0)) && !r.is_sharp(out, 1.0)
+    assert std.f64.abs(r.target(out, 1.0).area.w - 1384.0 * 0.9) < 1e-6
+}
+
+test "a point goes into the picture and back, turned or not" {
+    for angle in [0.0f64, 0.5, 3.0] {
+        let p = place_at(120.0, 80.0, 1.5, angle)
+        let r = region_at(p, 1.25)
+        for at in [geo.pt(300.0, 200.0), geo.pt(130.0, 400.0)] {
+            let back = r.to_window(p, r.to_view(p, at))
+            assert std.f64.abs(back.x - at.x) < 1e-9 && std.f64.abs(back.y - at.y) < 1e-9
+        }
+        // The picture's centre is drawn where its middle pixel belongs.
+        let t = r.target(p, 1.25)
+        let middle = r.to_window(p, geo.pt(r.w.to_f64() / 2.0, r.h.to_f64() / 2.0))
+        assert std.f64.abs(t.area.x + t.area.w / 2.0 - middle.x * 1.25) < 0.51 && std.f64.abs(t.area.y + t.area.h / 2.0 - middle.y * 1.25) < 0.51
+    }
+}
+
+test "a page out of sight has no picture, and none is larger than a texture may be" {
+    assert region_of(place_at(5000.0, 0.0, 1.0), 1.0, 1000.0, 800.0, 0.0).is_none()
+    let wide = region_of(place_at(-2000.0, 0.0, 60.0), 1.0, 12_000.0, 800.0, MARGIN)
+    let .Some(r) = wide else { return assert false }
+    assert r.w == 8192
+}
+
+test "for an agent all of a page is rendered, wherever it is, and no more of it than fits" {
+    for (x, zoom, angle, density) in [(5000.0f64, 1.0f64, 0.0f64, 1.0f64), (-20.3, 0.1, 0.0, 2.0), (30.0, 1.5, 0.7, 1.25), (0.0, 60.0, 0.0, 1.0)] {
+        let p = place_at(x, 50.0, zoom, angle)
+        let r = whole_region(p, density)
+        assert r.is_whole(p)
+        // An agent reads what a person zoomed far out can't.
+        assert r.scale >= 1.0
+        assert r.w <= 8192 && r.w.to_f64() * r.h.to_f64() <= MAX_PIXELS * 1.01
+    }
+    let part = region_at(place_at(-3000.0, -2000.0, 20.0), 1.0)
+    assert !part.is_whole(place_at(-3000.0, -2000.0, 20.0))
+}
+
+test "changed tiles become few patches" {
+    let bands: Vec<Patch> = [Patch { x: 0, y: 0, w: 64, h: 16 }, Patch { x: 0, y: 16, w: 64, h: 16 }, Patch { x: 64, y: 32, w: 64, h: 8 }]
+    let joined: Vec<Patch> = [Patch { x: 0, y: 0, w: 64, h: 32 }, Patch { x: 64, y: 32, w: 64, h: 8 }]
+    assert join_patches(move bands) == joined
+    let many: Vec<Patch> = [Patch { x: i % 2 * 64, y: i * 16, w: 64, h: 16 } for i in 0u32..60]
+    let whole: Vec<Patch> = [Patch { x: 0, y: 0, w: 128, h: 960 }]
+    assert join_patches(move many) == whole
+    let from: [u32; 3] = [0xff112233, 0x80102030, 0]
+    let to: [u32; 3] = [0; 3]
+    assert convert(from, mut to) != 0
+    assert to[0] == 0xff332211 && to[1] == 0x80302010
+    assert convert(from, mut to) == 0
+}

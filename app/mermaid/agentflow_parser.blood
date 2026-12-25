@@ -1,0 +1,281 @@
+/// Reads agentflow diagrams, which are flowcharts whose blocks are flows, connectors and globals. Port of Pele's `diagrams/agentflow/parser.ts`
+/// and `db.ts`. The meaning Pele also derives, with diagnostics and the place of every statement, serves tools that read a diagram and is left out.
+namespace mermaid
+
+const AGENT_START: str = "'COMMENT', 'SEMI', 'NEWLINE', 'SPACE', 'EOF', 'flow', 'global', 'connector', 'acc_title', 'acc_descr', 'acc_descr_multiline_value', 'STYLE', 'LINKSTYLE', 'CLASSDEF', 'CLASS', 'CLICK', 'NODE_STRING'"
+
+/// Names for the shapes that carry meaning in an agentflow.
+priv fn agent_shape(name: str) -> str {
+    match name {
+        "task" => "roundedRect"
+        "tool" => "subroutine"
+        "input" => "lean-right"
+        "decision" => "diamond"
+        "refdoc" => "lin-doc"
+        "action" => "hexagon"
+        "round" => "rect"
+        _ => name[..].clone()
+    }
+}
+
+/// The comma that ends a line's code, taken out where it is no part of a quoted scalar or a flow collection. `quote` and `depth` go on from line
+/// to line, and `block` is the indent of the block scalar the line may be part of, or -1.
+struct CommaScan { quote: u8 = 0, depth: u64 = 0, block: i64 = -1 }
+
+fn CommaScan.line(mut s: CommaScan, line: str) -> str {
+    let indent = (line.len() - trim_start(line).len()).to_i64()
+    if s.block >= 0 {
+        if is_blank_text(line) || indent > s.block { return line[..].clone() }
+        s.block = -1
+    }
+    let end = line.len()
+    let i: u64 = 0
+    while i < line.len() {
+        let c = at(line, i)
+        if s.quote != 0 {
+            if s.quote == '"' && c == '\\' { i += 1 } else if c == s.quote { s.quote = 0 }
+        } else if c is '"' | '\'' {
+            s.quote = c
+        } else if c == '#' && (i == 0 || is_blank(at(line, i - 1))) {
+            end = i
+            break
+        } else if c is '[' | '{' {
+            s.depth += 1
+        } else if c is ']' | '}' && s.depth > 0 {
+            s.depth -= 1
+        }
+        i += 1
+    }
+    if s.quote != 0 || s.depth > 0 { return line[..].clone() }
+    if rx(":\\s*[>|][\\d+-]*\\s*$$").test(line[..end]) {
+        s.block = indent
+        return line[..].clone()
+    }
+    "${rx(",([\\t ]*)$$").replace_first(line[..end], "$$1")}${line[end..]}"
+}
+
+/// Removes the comma that ends a line of a metadata body of several lines, which block YAML does not allow.
+priv fn strip_line_commas(body: str) -> str {
+    let scan = CommaScan {}
+    let out: Vec<str> = []
+    for line in split(body, "\n") { out.push(scan.line(line)) }
+    join(out, "\n")
+}
+
+/// The metadata between the braces at `place`.
+priv fn agent_metadata(id: str, source: str, place: u64) -> Conf fails { Fault } {
+    let several = source.contains("\n")
+    let parsed = try parse_yaml(if several { "$source\n" } else { "{\n$source\n}" })
+    match move parsed {
+        .Ok(v) => v.clone()
+        .Err(e) => {
+            // Block YAML rejects the comma-separated style of the single-line form, so it is read once more without the commas.
+            let stripped = if several { strip_line_commas(source) } else { source[..].clone() }
+            if stripped != source {
+                let again = try parse_yaml("$stripped\n")
+                if again is .Ok(v) { return v.clone() }
+            }
+            fail filled_fault(place, "Metadata of \"$id\" is not valid YAML. ${e.message} ($LINE_HERE:$COLUMN_HERE)")
+        }
+    }
+}
+
+priv fn json_quoted(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, s)
+    out.to_str() ?? ""
+}
+
+/// `JSON.stringify(value)`.
+priv fn conf_json(c: Conf) -> str {
+    match c {
+        .Text(s) => json_quoted(s)
+        .Number(x) => if std.f64.is_finite(x) { number_text(x) } else { "null" }
+        .List(items) => {
+            let parts: Vec<str> = []
+            for x in items { parts.push(conf_json(x)) }
+            "[${join(parts, ",")}]"
+        }
+        .Map(entries) => {
+            let parts: Vec<str> = []
+            for e in entries { parts.push("${json_quoted(e.key)}:${conf_json(e.value)}") }
+            "{${join(parts, ",")}}"
+        }
+        _ => c.show()
+    }
+}
+
+/// Gives an element what a metadata block at `place` of the text says.
+fn FlowDb.describe(mut db: FlowDb, id: str, metadata: str, place: u64) fails { Fault } {
+    if is_blank_text(id) { return }
+    let doc = agent_metadata(id, metadata, place)?
+    if doc is .Null { doc = Conf.empty() }
+    if doc.truthy() {
+        if db.subgraph_at.lookup(id) is .Some(k) {
+            db.subgraphs[k].metadata = overlay(if db.subgraphs[k].metadata.is_map() { db.subgraphs[k].metadata.clone() } else { Conf.empty() }, doc)
+            return
+        }
+        if db.connectors.contains(id) { return }
+    }
+    if db.edge_at.lookup(id) is .Some(k) {
+        if doc.has("curve") { db.edges[k].curve = if doc.get("curve").truthy() { doc.get("curve").show() } else { "" } }
+        return
+    }
+    db.add_vertex(id)?
+    let .Some(k) = db.node_at.lookup(id) else { return }
+    let shape = doc.get("shape")
+    if shape.truthy() {
+        let .Text(name) = shape else { fail plain_fault("No such shape: ${conf_json(shape)}.", .Semantic) }
+        if name != std.text.lower(name) || name.contains("_") { fail plain_fault("No such shape: $name. Shape names should be lowercase.", .Semantic) }
+        let drawn = agent_shape(name)
+        if known_shape(drawn).is_empty() && drawn != "constructor" { fail plain_fault("No such shape: $drawn.", .Semantic) }
+        db.nodes[k].shape = drawn
+    }
+    let label = doc.get("label")
+    if !label.truthy() { return }
+    db.nodes[k].text = label.show()
+    db.nodes[k].label_type = match doc.get("labelType").text() ?? "" {
+        "string" => .Str
+        "text" => .Text
+        _ => .Markdown
+    }
+}
+
+fn FlowDb.add_connector(mut db: FlowDb, id_text: str, title_text: str) -> str {
+    let id = trim(id_text)
+    let title = trim(title_text)
+    if id.is_empty() { return id }
+    let known = db.node_at.lookup(id) ?? NONE
+    if db.connectors.contains(id) {
+        if !title.is_empty() { db.nodes[known].text = title }
+        return id
+    }
+    db.connectors.insert(id.clone())
+    let node = FlowNode { id: id.clone(), text: if title.is_empty() { id.clone() } else { title } }
+    if known != NONE {
+        db.nodes[known] = node
+        return id
+    }
+    db.node_at.insert(id.clone(), db.nodes.len())
+    db.nodes.push(node)
+    id
+}
+
+/// Every node named inside a `global` block stays out of the flows that mention it.
+fn FlowDb.add_global(mut db: FlowDb, list: [DocItem]) {
+    for entry in list {
+        match entry {
+            .Text(s) => db.global_nodes.insert(trim(s))
+            .Nodes(items) => for s in items { db.global_nodes.insert(trim(s)) }
+            .Dir(_) => {}
+        }
+    }
+    for i in 0..db.subgraphs.len() {
+        let kept: Vec<str> = []
+        for id in db.subgraphs[i].nodes { if !db.global_nodes.contains(id) { kept.push(id.clone()) } }
+        db.subgraphs[i].nodes = kept
+    }
+}
+
+/// The parts of a block's header after its keyword: an id, a title in brackets and metadata.
+fn FlowParser.agent_header(mut p: FlowParser) -> FlowFrame fails { Fault } {
+    p.expect(.Space, p.separators())?
+    let frame = FlowFrame { id: .Some(p.text_no_tags()?), title: .Some(FlowText { text: "", kind: .Text }) }
+    if p.eat(.Sqs) {
+        frame.title = .Some(p.text()?)
+        p.expect(.Sqe, TEXT_TOKENS)?
+    }
+    if p.kind() is .ShapeData {
+        frame.data_place = p.place(p.i)
+        frame.data = .Some(p.shape_data())
+    }
+    if !p.at_separator() { fail p.wrong("${p.separators()}, 'SHAPE_DATA'") }
+    p.i += 1
+    frame
+}
+
+fn FlowParser.connector(mut p: FlowParser) -> DocItem fails { Fault } {
+    p.i += 1
+    let frame = p.agent_header()?
+    let id = p.db.add_connector(if frame.id is .Some(t) { t.text.clone() } else { "" }, if frame.title is .Some(t) { t.text.clone() } else { "" })
+    if frame.data is .Some(data) { p.db.describe(id, data, frame.data_place)? }
+    .Text(id)
+}
+
+/// Statements up to the end. Blocks nest without recursion: each open one keeps the list of its parent.
+fn FlowParser.agent_document(mut p: FlowParser) fails { Fault } {
+    let open: Vec<FlowFrame> = []
+    let list: Vec<DocItem> = []
+    let collect = false
+    while true {
+        let kind = p.kind()
+        match kind {
+            .End => break
+            .EndWord => {
+                if open.is_empty() { break }
+                let frame = open.pop() ?? FlowFrame {}
+                p.i += 1
+                collect = frame.collect
+                if frame.is_global {
+                    p.db.add_global(list)
+                    list = move frame.list
+                    continue
+                }
+                let id = p.db.add_subgraph(frame.id, list, frame.title)
+                if frame.data is .Some(data) { p.db.describe(id, data, frame.data_place)? }
+                list = move frame.list
+                if collect { list.push(.Text(id)) }
+            }
+            .Semi | .Newline | .Space | .Eof => {
+                if collect { list.push(.Text(p.t.texts[p.i].clone())) }
+                p.i += 1
+            }
+            .Comment => p.i += 1
+            .Flow | .Global => {
+                p.i += 1
+                let frame = FlowFrame { is_global: kind is .Global }
+                if frame.is_global || p.at_separator() { p.separator()? } else { frame = p.agent_header()? }
+                frame.list = std.mem.take(mut list)
+                frame.collect = collect
+                open.push(move frame)
+                collect = true
+            }
+            _ => {
+                let item = if kind is .Connector { p.connector()? } else { p.statement(collect)? }
+                if collect { list.push(move item) }
+            }
+        }
+    }
+    if !open.is_empty() { fail p.wrong("'end'") }
+}
+
+priv fn parse_agentflow(source: str, config: Conf, title: str, max_edges: u64) -> FlowDb fails { Fault } {
+    let edits: Vec<Edit> = []
+    let src = source[..].clone()
+    // Mermaid drops spaces between a closing brace and the end of its line before parsing.
+    if source.contains("}") {
+        let pattern = rx("\\}[^\\S\\n]*\\n")
+        src = pattern.replace_all(source, "}\n")
+        if src != source { for m in pattern.find_all(source) { edits.push(Edit { from: m.start(), to: m.end(), len: 2 }) } }
+    }
+    let db = FlowDb { title: title.clone(), inherit_dir: config.get("flowchart").get("inheritDir").is_true(), max_edges, agent: true }
+    let p = FlowParser { source: src.clone(), edits, t: agent_tokens(src), db, agent: true }
+    while p.kind() is .Space | .Newline | .Comment { p.i += 1 }
+    p.expect(.Graph, "'SPACE', 'NEWLINE', 'COMMENT'")?
+    if p.eat(.NoDir) {
+        p.db.set_direction("TB")
+    } else {
+        let dir = p.expect(.Dir, "'NODIR'")?
+        if p.kind() is .Space {
+            while p.eat(.Space) {}
+            if !(p.kind() is .Newline) { fail p.wrong("'NEWLINE', 'SPACE'") }
+        } else if !(p.kind() is .Semi | .Newline | .Comment) {
+            fail p.wrong("'COMMENT', 'SEMI', 'NEWLINE', 'SPACE'")
+        }
+        p.i += 1
+        p.db.set_direction(dir)
+    }
+    p.agent_document()?
+    if !(p.kind() is .End) { fail p.wrong(AGENT_START) }
+    std.mem.take(mut p.db)
+}

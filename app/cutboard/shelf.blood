@@ -1,0 +1,100 @@
+/// What the Assets panel wants, done by the errands of `service`: nothing here waits for the web or the disk.
+namespace cutboard
+
+/// The errands of the panel that are on their way, by their numbers, and what the last search found.
+@derive(std.Default)
+struct Shelf {
+    listing: Option<u64> = .None
+    finding: Option<u64> = .None
+    /// With the number of the drawing that it is for.
+    inserting: Option<(u64, u32)> = .None
+    found: Vec<assets.Candidate> = []
+    query: str = ""
+    kind: assets.Kind = .Logo
+    /// `Host.assets_version` when the saved assets were last listed.
+    version: u64 = 0
+}
+
+fn Desk.serve_assets(mut d: Desk, door: service.Door) needs { std.sys.Fs, std.tasks.Tasks, platform.Sdl } {
+    for wish in d.chrome.take_asset_wishes() { d.grant(door, wish) }
+    for (errand, outcome) in move std.mem.take(mut d.host.outcomes) { d.take_outcome(errand, move outcome) }
+    if d.shelf.version != d.host.assets_version && d.shelf.listing.is_none() && d.chrome.shows_tab(.Assets) { d.list_assets(door) }
+}
+
+priv fn Desk.list_assets(mut d: Desk, door: service.Door) {
+    d.shelf.version = d.host.assets_version
+    if d.shelf.listing is .None { d.shelf.listing = .Some(d.host.run(door, .List)) }
+}
+
+priv fn Desk.grant(mut d: Desk, door: service.Door, wish: chrome.AssetWish) {
+    match wish {
+        .List => d.list_assets(door)
+        .Find { query, context, wants_images, research } => {
+            let kind: assets.Kind = if wants_images { .Image } else { .Logo }
+            d.shelf.query = query.clone()
+            d.shelf.kind = kind
+            d.shelf.found = []
+            d.shelf.finding = .Some(d.host.run(door, .Search(assets.Wanted { query: query.clone(), context: context.clone(), kind, research })))
+        }
+        .StopFinding => {
+            if std.mem.take(mut d.shelf.finding) is .Some(errand) { d.host.stop(errand) }
+            d.chrome.show_found([], [])
+        }
+        .InsertFound(i) => {
+            if i >= d.shelf.found.len() { return d.chrome.end_insertion("") }
+            let order: service.Order = .Import(import_of(d.shelf.found[i], d.shelf.kind, d.shelf.query))
+            d.shelf.inserting = .Some((d.host.run(door, move order), d.drawing))
+        }
+        .InsertSaved(id) => { d.shelf.inserting = .Some((d.host.run(door, .Fetch(id.clone())), d.drawing)) }
+    }
+}
+
+/// The parameters of `asset_import` for something that was found.
+priv fn import_of(c: assets.Candidate, kind: assets.Kind, query: str) -> std.json.Value {
+    let p = std.json.object()
+    for (name, text) in [
+        ("title", c.title.clone()), ("entity", c.entity.clone()), ("assetUrl", c.asset_url.clone()), ("sourcePageUrl", c.source_page_url.clone()), ("sourceKind", c.source_kind.clone()), ("rationale", c.rationale.clone())
+        ("license", c.license.clone() ?? ""), ("licenseUrl", c.license_url.clone() ?? ""), ("svgColor", c.svg_color.clone() ?? ""), ("kind", kind.name()), ("query", query.clone())
+    ] { if text != "" { p.push(name, .Str(text.clone())) } }
+    (move p).finish()
+}
+
+priv fn Desk.take_outcome(mut d: Desk, errand: u64, move outcome: std.Result<service.Outcome, service.Failure>) needs { std.sys.Fs, std.tasks.Tasks, platform.Sdl } {
+    if d.shelf.listing == .Some(errand) {
+        d.shelf.listing = .None
+        if outcome is .Ok(.Listed(saved)) {
+            d.chrome.show_saved([chrome.AssetCard { id: a.id.clone(), title: a.title.clone(), page: a.page.clone(), license: a.license.clone(), reason: a.reason.clone(), preview: a.preview.clone() } for a in saved])
+        }
+    } else if d.shelf.finding == .Some(errand) {
+        d.shelf.finding = .None
+        match move outcome {
+            .Ok(.Found(found)) => {
+                let cards: Vec<chrome.AssetCard> = []
+                for c in found.candidates {
+                    cards.push(chrome.AssetCard { id: "${cards.len()}", title: c.title.clone(), page: c.source_page_url.clone(), license: c.license.clone() ?? "", reason: c.rationale.clone(), preview: c.preview.clone() ?? [] })
+                }
+                d.chrome.show_found(move cards, found.warnings.clone())
+                d.shelf.found = found.candidates
+            }
+            .Err(why) => d.chrome.show_found([], [why.message.clone()])
+            _ => {}
+        }
+    } else if d.shelf.inserting is .Some((mine, drawing)) && mine == errand {
+        d.shelf.inserting = .None
+        let trouble = ""
+        match move outcome {
+            .Ok(.Ready(asset)) => {
+                // It stays among the saved ones when another drawing was opened meanwhile.
+                if drawing == d.drawing {
+                    let s = d.editor.state
+                    let middle = geo.pt(s.width / 2.0 / s.zoom - s.scroll_x, s.height / 2.0 / s.zoom - s.scroll_y)
+                    if (try d.host.place_asset(mut d.editor, move asset, middle, d.time.now())) is .Err(why) { trouble = why.message.clone() }
+                    d.due = .Some(d.time.now())
+                }
+            }
+            .Err(why) => { trouble = why.message.clone() }
+            _ => {}
+        }
+        d.chrome.end_insertion(trouble)
+    }
+}

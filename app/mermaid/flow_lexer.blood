@@ -1,0 +1,709 @@
+/// Flowchart tokens. Port of Pele's `diagrams/flowchart/lexer.ts`.
+namespace mermaid
+
+@derive(Copy, Eq)
+enum FlowToken {
+    End, Invalid, AccTitle, AccTitleValue, AccDescr, AccDescrValue, AccDescrMultilineValue, ShapeData, CallbackName, CallbackArgs, MdStr, Str
+    Style, Default, LinkStyle, Interpolate, ClassDef, Class, Href, Click, Graph, Subgraph, EndWord, LinkTarget, NoDir, Dir, DirectionTb
+    DirectionBt, DirectionRl, DirectionLr, DirectionTd, LinkId, Num, Brkt, StyleSeparator, Colon, Amp, Semi, Comma, Mult, Link, StartLink
+    EdgeText, EllipseEnd, Text, EllipseStart, StadiumEnd, StadiumStart, SubroutineEnd, SubroutineStart, VertexWithPropsStart, TagEnd
+    CylinderEnd, CylinderStart, DoubleCircleEnd, DoubleCircleStart, TrapEnd, InvTrapEnd, TrapStart, InvTrapStart, TagStart, Up, Sep, Down
+    NodeString, Minus, UnicodeText, Pipe, Pe, Ps, Sqe, Sqs, DiamondStop, DiamondStart, Newline, Space, Eof, Flow, Connector, Global, Comment
+}
+
+/// The name Mermaid's grammar gives the token, as its messages show it.
+fn FlowToken.name(t: FlowToken) -> str {
+    match t {
+        .End => "$$end"
+        .Invalid => "INVALID"
+        .AccTitle => "acc_title"
+        .AccTitleValue => "acc_title_value"
+        .AccDescr => "acc_descr"
+        .AccDescrValue => "acc_descr_value"
+        .AccDescrMultilineValue => "acc_descr_multiline_value"
+        .ShapeData => "SHAPE_DATA"
+        .CallbackName => "CALLBACKNAME"
+        .CallbackArgs => "CALLBACKARGS"
+        .MdStr => "MD_STR"
+        .Str => "STR"
+        .Style => "STYLE"
+        .Default => "DEFAULT"
+        .LinkStyle => "LINKSTYLE"
+        .Interpolate => "INTERPOLATE"
+        .ClassDef => "CLASSDEF"
+        .Class => "CLASS"
+        .Href => "HREF"
+        .Click => "CLICK"
+        .Graph => "GRAPH"
+        .Subgraph => "subgraph"
+        .EndWord => "end"
+        .LinkTarget => "LINK_TARGET"
+        .NoDir => "NODIR"
+        .Dir => "DIR"
+        .DirectionTb => "direction_tb"
+        .DirectionBt => "direction_bt"
+        .DirectionRl => "direction_rl"
+        .DirectionLr => "direction_lr"
+        .DirectionTd => "direction_td"
+        .LinkId => "LINK_ID"
+        .Num => "NUM"
+        .Brkt => "BRKT"
+        .StyleSeparator => "STYLE_SEPARATOR"
+        .Colon => "COLON"
+        .Amp => "AMP"
+        .Semi => "SEMI"
+        .Comma => "COMMA"
+        .Mult => "MULT"
+        .Link => "LINK"
+        .StartLink => "START_LINK"
+        .EdgeText => "EDGE_TEXT"
+        .EllipseEnd => "-)"
+        .Text => "TEXT"
+        .EllipseStart => "(-"
+        .StadiumEnd => "STADIUMEND"
+        .StadiumStart => "STADIUMSTART"
+        .SubroutineEnd => "SUBROUTINEEND"
+        .SubroutineStart => "SUBROUTINESTART"
+        .VertexWithPropsStart => "VERTEX_WITH_PROPS_START"
+        .TagEnd => "TAGEND"
+        .CylinderEnd => "CYLINDEREND"
+        .CylinderStart => "CYLINDERSTART"
+        .DoubleCircleEnd => "DOUBLECIRCLEEND"
+        .DoubleCircleStart => "DOUBLECIRCLESTART"
+        .TrapEnd => "TRAPEND"
+        .InvTrapEnd => "INVTRAPEND"
+        .TrapStart => "TRAPSTART"
+        .InvTrapStart => "INVTRAPSTART"
+        .TagStart => "TAGSTART"
+        .Up => "UP"
+        .Sep => "SEP"
+        .Down => "DOWN"
+        .NodeString => "NODE_STRING"
+        .Minus => "MINUS"
+        .UnicodeText => "UNICODE_TEXT"
+        .Pipe => "PIPE"
+        .Pe => "PE"
+        .Ps => "PS"
+        .Sqe => "SQE"
+        .Sqs => "SQS"
+        .DiamondStop => "DIAMOND_STOP"
+        .DiamondStart => "DIAMOND_START"
+        .Newline => "NEWLINE"
+        .Space => "SPACE"
+        .Eof => "EOF"
+        .Flow => "flow"
+        .Connector => "connector"
+        .Global => "global"
+        .Comment => "COMMENT"
+    }
+}
+
+@derive(Copy, Eq)
+enum FlowState {
+    Initial, Str, MdStr, AccTitle, AccDescr, AccDescrMultiline, Dir, Text, EllipseText, TrapText, EdgeText, ThickEdgeText, DottedEdgeText
+    Click, CallbackName, CallbackArgs, ShapeData, ShapeDataStr
+}
+
+/// Tokens a hand-written parser walks: their kinds, texts and places.
+@derive(Default)
+struct FlowTokens { kinds: Vec<FlowToken> = [], texts: Vec<str> = [], starts: Vec<u64> = [] }
+
+struct FlowLexer {
+    /// Whether the text is an agentflow.
+    agent: bool = false
+    out: FlowTokens = FlowTokens {}
+    stack: Vec<FlowState> = []
+    state: FlowState = .Initial
+    p: u64 = 0
+    first_graph: bool = true
+    direction_failed: u64 = 0
+    line_end: u64 = 0
+    run_end: u64 = 0
+    run_at: u64 = 0
+    /// The last run of white space looked past.
+    space_from: u64 = 0
+    space_to: u64 = 0
+    link: Rx
+    start_link: Rx
+    thick_link: Rx
+    thick_start: Rx
+    dotted_link: Rx
+    dotted_start: Rx
+    invisible_link: Rx
+}
+
+fn FlowLexer.emit(mut l: FlowLexer, src: str, kind: FlowToken, end: u64) {
+    l.out.kinds.push(kind)
+    l.out.texts.push(src[l.p..end].clone())
+    l.out.starts.push(l.p)
+    l.p = end
+}
+
+fn FlowLexer.push(mut l: FlowLexer, state: FlowState) {
+    l.stack.push(l.state)
+    l.state = state
+}
+
+fn FlowLexer.pop(mut l: FlowLexer) {
+    let n = l.stack.len()
+    if n == 0 { return }
+    l.state = l.stack[n - 1]
+    l.stack.truncate(n - 1)
+}
+
+fn FlowLexer.open(mut l: FlowLexer, src: str, state: FlowState, kind: FlowToken, len: u64) {
+    l.push(state)
+    l.emit(src, kind, l.p + len)
+}
+
+fn FlowLexer.close(mut l: FlowLexer, src: str, kind: FlowToken, len: u64) {
+    l.pop()
+    l.emit(src, kind, l.p + len)
+}
+
+/// The first place after any white space at `q`.
+fn FlowLexer.past_space(mut l: FlowLexer, src: str, q: u64) -> u64 {
+    if q >= l.space_from && q <= l.space_to && l.space_to > 0 { return l.space_to }
+    if !is_space(src, q) { return q }
+    l.space_from = q
+    l.space_to = skip_space(src, q)
+    l.space_to
+}
+
+/// The first character of a link that could start at `q`, past white space and one optional `x`, `o` or `<`.
+fn FlowLexer.link_char(mut l: FlowLexer, src: str, q: u64) -> u8 {
+    let j = l.past_space(src, q)
+    let d = at(src, j)
+    if d == 'x' || d == 'o' || d == '<' { at(src, j + 1) } else { d }
+}
+
+fn FlowLexer.quote(mut l: FlowLexer, src: str) {
+    let markdown = at(src, l.p + 1) == '`'
+    l.push(if markdown { .MdStr } else { .Str })
+    l.p += if markdown { 2 } else { 1 }
+}
+
+fn FlowLexer.invisible(mut l: FlowLexer, src: str) -> bool {
+    if at(src, l.past_space(src, l.p)) != '~' { return false }
+    let e = l.invisible_link.end_at(src, l.p)
+    if e < 0 { return false }
+    l.emit(src, .Link, e.to_u64())
+    true
+}
+
+fn FlowLexer.opener(mut l: FlowLexer, src: str, c: u8) -> bool {
+    let d = at(src, l.p + 1)
+    if c == '(' {
+        if d == '-' {
+            l.open(src, .EllipseText, .EllipseStart, 2)
+        } else if d == '[' {
+            l.open(src, .Text, .StadiumStart, 2)
+        } else if d == '(' && at(src, l.p + 2) == '(' {
+            l.open(src, .Text, .DoubleCircleStart, 3)
+        } else {
+            l.open(src, .Text, .Ps, 1)
+        }
+        return true
+    }
+    if c == '[' {
+        match d {
+            '[' => l.open(src, .Text, .SubroutineStart, 2)
+            '(' => l.open(src, .Text, .CylinderStart, 2)
+            '/' => l.open(src, .TrapText, .TrapStart, 2)
+            '\\' => l.open(src, .TrapText, .InvTrapStart, 2)
+            _ => l.open(src, .Text, .Sqs, 1)
+        }
+        return true
+    }
+    if c == '|' {
+        l.open(src, .Text, .Pipe, 1)
+        return true
+    }
+    if c == '{' {
+        l.open(src, .Text, .DiamondStart, 1)
+        return true
+    }
+    false
+}
+
+priv fn is_node_char(c: u8) -> bool { is_digit(c) || is_letter(c) || c < 128 && c > 32 && has_byte("!\"#$$%&'*+.`?\\_/", c) }
+
+fn FlowLexer.node_string(mut l: FlowLexer, src: str) -> bool {
+    let q = l.p
+    while q < src.len() {
+        let c = at(src, q)
+        if is_node_char(c) {
+            q += 1
+        } else if c == '-' && q + 1 < src.len() {
+            let d = at(src, q + 1)
+            if d == '>' || d == '-' || d == '.' { break }
+            q += 1
+        } else {
+            break
+        }
+    }
+    if q == l.p { return false }
+    l.emit(src, .NodeString, q)
+    true
+}
+
+fn FlowLexer.try_link(mut l: FlowLexer, src: str, c: u8) -> bool {
+    let d = l.link_char(src, l.p)
+    let p = l.p
+    let e: i64 = -1
+    if d == '-' {
+        e = l.link.end_at(src, p)
+        if e < 0 {
+            e = l.start_link.end_at(src, p)
+            if e >= 0 {
+                l.open(src, .EdgeText, .StartLink, e.to_u64() - p)
+                return true
+            }
+            e = l.dotted_link.end_at(src, p)
+        }
+        if e < 0 {
+            e = l.dotted_start.end_at(src, p)
+            if e >= 0 {
+                l.open(src, .DottedEdgeText, .StartLink, e.to_u64() - p)
+                return true
+            }
+        }
+    } else if d == '=' {
+        e = l.thick_link.end_at(src, p)
+        if e < 0 {
+            e = l.thick_start.end_at(src, p)
+            if e >= 0 {
+                l.open(src, .ThickEdgeText, .StartLink, e.to_u64() - p)
+                return true
+            }
+        }
+    } else if d == '.' {
+        e = l.dotted_link.end_at(src, p)
+    }
+    if e >= 0 {
+        l.emit(src, .Link, e.to_u64())
+        return true
+    }
+    c != '-' && c != '=' && c != '.' && l.invisible(src)
+}
+
+/// Whether `word` stands at the current place, not followed by a word character.
+fn FlowLexer.word(l: FlowLexer, src: str, word: str) -> bool { starts_at(src, word, l.p) && !is_word(at(src, l.p + word.len())) }
+
+/// Keywords, by their first letter.
+fn FlowLexer.keyword(mut l: FlowLexer, src: str, c: u8) -> bool {
+    let p = l.p
+    match c {
+        'a' => if starts_at(src, "acc", p) {
+            for (pattern, state, kind) in [("accTitle\\s*:\\s*", FlowState.AccTitle, FlowToken.AccTitle), ("accDescr\\s*:\\s*", FlowState.AccDescr, FlowToken.AccDescr)] {
+                let e = rx(pattern).end_at(src, p)
+                if e >= 0 {
+                    l.open(src, state, kind, e.to_u64() - p)
+                    return true
+                }
+            }
+            let e = rx("accDescr\\s*\\{\\s*").end_at(src, p)
+            if e >= 0 {
+                l.push(.AccDescrMultiline)
+                l.p = e.to_u64()
+                return true
+            }
+        }
+        '@' => if at(src, p + 1) == '{' {
+            l.push(.ShapeData)
+            l.emit(src, .ShapeData, p)
+            l.p += 2
+            return true
+        }
+        'c' => {
+            for (word, state) in [("call", FlowState.CallbackName), ("click", FlowState.Click)] {
+                if word == "click" {
+                    for (name, kind) in [("classDef", FlowToken.ClassDef), ("class", FlowToken.Class)] {
+                        if l.word(src, name) {
+                            l.emit(src, kind, p + name.len())
+                            return true
+                        }
+                    }
+                }
+                if starts_at(src, word, p) && is_space(src, p + word.len()) {
+                    l.push(state)
+                    l.p = skip_space(src, p + word.len())
+                    return true
+                }
+            }
+        }
+        's' | 'f' | 'g' => {
+            for name in ["swimlane-beta", "flowchart-elk", "flowchart", "graph"] {
+                if !l.word(src, name) { continue }
+                if l.first_graph {
+                    l.first_graph = false
+                    l.push(.Dir)
+                }
+                l.emit(src, .Graph, p + name.len())
+                return true
+            }
+            for (name, kind) in [("style", FlowToken.Style), ("subgraph", FlowToken.Subgraph)] {
+                if l.word(src, name) {
+                    l.emit(src, kind, p + name.len())
+                    return true
+                }
+            }
+        }
+        'd' | 'l' | 'i' | '_' => {
+            for (name, kind) in [("default", FlowToken.Default), ("linkStyle", .LinkStyle), ("interpolate", .Interpolate), ("_self", .LinkTarget),
+                                 ("_blank", .LinkTarget), ("_parent", .LinkTarget), ("_top", .LinkTarget)] {
+                if l.word(src, name) {
+                    l.emit(src, kind, p + name.len())
+                    return true
+                }
+            }
+        }
+        'h' => if starts_at(src, "href", p) && is_space(src, p + 4) {
+            l.emit(src, .Href, p + 4 + space_len(src, p + 4))
+            return true
+        }
+        'e' => if l.word(src, "end") {
+            l.emit(src, .EndWord, skip_space(src, p + 3))
+            return true
+        }
+        _ => {}
+    }
+    false
+}
+
+/// A `direction` statement, which takes its whole line from any place before the word on.
+fn FlowLexer.direction(mut l: FlowLexer, src: str) -> bool {
+    if l.p < l.direction_failed { return false }
+    let next = index_of(src, "direction", l.p)
+    if next < 0 {
+        l.direction_failed = src.len() + 1
+        return false
+    }
+    let line_end = l.p
+    while line_end < src.len() && !is_line_end(src, line_end) { line_end += char_len(src, line_end) }
+    if next.to_u64() < line_end {
+        for (name, kind) in [("TB", FlowToken.DirectionTb), ("BT", .DirectionBt), ("RL", .DirectionRl), ("LR", .DirectionLr), ("TD", .DirectionTd)] {
+            let e = rx(".*direction\\s+$name[^\\n]*").end_at(src, l.p)
+            if e >= 0 {
+                l.emit(src, kind, e.to_u64())
+                return true
+            }
+        }
+    }
+    // No direction statement starts anywhere in the rest of this line either.
+    l.direction_failed = line_end
+    false
+}
+
+/// A link id: a run without spaces up to its last `@` that isn't followed by `{` or `"`.
+fn FlowLexer.link_id(mut l: FlowLexer, src: str, c: u8) -> bool {
+    if c == '"' || is_space(src, l.p) { return false }
+    if l.p >= l.run_end {
+        let q = l.p
+        while q < src.len() && at(src, q) != '"' && !is_space(src, q) { q += char_len(src, q) }
+        l.run_end = q
+        l.run_at = 0
+        for k in l.p..q {
+            if at(src, k) == '@' && k + 1 < src.len() && at(src, k + 1) != '{' && at(src, k + 1) != '"' { l.run_at = k }
+        }
+    }
+    if l.run_at <= l.p { return false }
+    l.emit(src, .LinkId, l.run_at + 1)
+    true
+}
+
+fn FlowLexer.initial(mut l: FlowLexer, src: str, c: u8) -> bool {
+    if c == '"' {
+        l.quote(src)
+        return true
+    }
+    if l.keyword(src, c) || l.direction(src) || l.link_id(src, c) { return true }
+    let p = l.p
+    let d = at(src, p + 1)
+    if is_digit(c) {
+        let q = p + 1
+        while is_digit(at(src, q)) { q += 1 }
+        l.emit(src, .Num, q)
+        return true
+    }
+    match c {
+        '#' => l.emit(src, .Brkt, p + 1)
+        ':' => if starts_at(src, ":::", p) { l.emit(src, .StyleSeparator, p + 3) } else { l.emit(src, .Colon, p + 1) }
+        '&' => l.emit(src, .Amp, p + 1)
+        ';' => l.emit(src, .Semi, p + 1)
+        ',' => l.emit(src, .Comma, p + 1)
+        '*' => l.emit(src, .Mult, p + 1)
+        '^' => l.emit(src, .Up, p + 1)
+        '>' => l.open(src, .Text, .TagEnd, 1)
+        'x' | 'o' | '.' => return l.try_link(src, c) || l.node_string(src)
+        '=' => return l.try_link(src, c)
+        '<' => if !l.try_link(src, c) { l.emit(src, .TagStart, p + 1) }
+        '-' => if !l.try_link(src, c) && !l.node_string(src) { l.emit(src, .Minus, p + 1) }
+        '~' => return l.invisible(src)
+        '(' | '|' | '{' => return l.opener(src, c)
+        '[' => if d == '|' { l.emit(src, .VertexWithPropsStart, p + 2) } else { return l.opener(src, c) }
+        '\\' => if d == '|' { l.emit(src, .Sep, p + 2) } else { return l.node_string(src) }
+        'v' => if !is_word(d) { l.emit(src, .Down, p + 1) } else { return l.node_string(src) }
+        _ => {
+            if is_space(src, p) {
+                if l.try_link(src, c) { return true }
+                let e = p
+                while at(src, e) == '\n' || at(src, e) == '\r' && at(src, e + 1) == '\n' { e += if at(src, e) == '\n' { 1 } else { 2 } }
+                if e > p {
+                    l.emit(src, .Newline, e)
+                    return true
+                }
+                while is_space(src, e) && at(src, e) != '\n' && at(src, e) != '\r' { e += space_len(src, e) }
+                if e == p { return false }
+                l.emit(src, .Space, e)
+                return true
+            }
+            if c < 128 { return l.node_string(src) }
+            if !is_unicode_letter(cell(src, p).c) { return false }
+            l.emit(src, .UnicodeText, p + char_len(src, p))
+        }
+    }
+    true
+}
+
+fn FlowLexer.link_end_at(l: FlowLexer, src: str, q: u64) -> i64 {
+    match l.state {
+        .EdgeText => l.link.end_at(src, q)
+        .ThickEdgeText => l.thick_link.end_at(src, q)
+        _ => l.dotted_link.end_at(src, q)
+    }
+}
+
+/// The text on an edge, up to the rest of its arrow, which starts with `a` or `b`.
+fn FlowLexer.edge_text(mut l: FlowLexer, src: str, c: u8, a: u8, b: u8) -> bool {
+    if c == '"' {
+        l.quote(src)
+        return true
+    }
+    let d = l.link_char(src, l.p)
+    if d == a || d == b {
+        let e = l.link_end_at(src, l.p)
+        if e >= 0 {
+            l.close(src, .Link, e.to_u64() - l.p)
+            return true
+        }
+    }
+    if c == a && (a != '-' || at(src, l.p + 1) == '-') { return false }
+    let q = l.p + char_len(src, l.p)
+    while q < src.len() {
+        let ch = at(src, q)
+        if ch == '"' { break }
+        if ch == a {
+            if a != '-' || at(src, q + 1) == '-' { break }
+        } else if ch == 'x' || ch == 'o' || ch == '<' || ch == b || is_space(src, q) {
+            let e = l.link_char(src, q)
+            if (e == a || e == b) && l.link_end_at(src, q) >= 0 { break }
+        }
+        q += char_len(src, q)
+    }
+    l.emit(src, .EdgeText, q)
+    true
+}
+
+/// The text up to the first of the bytes in `stops`, at least one character.
+fn FlowLexer.emit_until(mut l: FlowLexer, src: str, kind: FlowToken, stops: str) {
+    let q = l.p + char_len(src, l.p)
+    while q < src.len() && !has_byte(stops, at(src, q)) { q += char_len(src, q) }
+    l.emit(src, kind, q)
+}
+
+fn FlowLexer.node_text(mut l: FlowLexer, src: str, c: u8) -> bool {
+    let d = at(src, l.p + 1)
+    match c {
+        '"' => l.quote(src)
+        '(' | '[' | '{' => return l.opener(src, c)
+        ']' => if d == ')' { l.close(src, .StadiumEnd, 2) } else if d == ']' { l.close(src, .SubroutineEnd, 2) } else { l.close(src, .Sqe, 1) }
+        ')' => if d == ']' {
+            l.close(src, .CylinderEnd, 2)
+        } else if d == ')' && at(src, l.p + 2) == ')' {
+            l.close(src, .DoubleCircleEnd, 3)
+        } else {
+            l.close(src, .Pe, 1)
+        }
+        '|' => l.close(src, .Pipe, 1)
+        '}' => l.close(src, .DiamondStop, 1)
+        _ => if !((c == '~' || is_space(src, l.p)) && l.invisible(src)) { l.emit_until(src, .Text, "[](){}|\"") }
+    }
+    true
+}
+
+fn FlowLexer.ellipse_text(mut l: FlowLexer, src: str, c: u8) -> bool {
+    if c == '"' {
+        l.quote(src)
+        return true
+    }
+    if (c == '~' || is_space(src, l.p)) && l.invisible(src) { return true }
+    if (c == '-' || c == '/' || c == ')') && at(src, l.p + 1) == ')' {
+        l.close(src, .EllipseEnd, 2)
+        return true
+    }
+    if c == '(' || c == '[' || c == '{' { return l.opener(src, c) }
+    if c == ')' || c == ']' || c == '}' { return false }
+    let q = l.p + char_len(src, l.p)
+    while q < src.len() {
+        let ch = at(src, q)
+        if has_byte("\"()[]{}", ch) || (ch == '-' || ch == '/') && at(src, q + 1) == ')' { break }
+        if (ch == '~' || is_space(src, q)) && at(src, l.past_space(src, q)) == '~' && l.invisible_link.end_at(src, q) >= 0 { break }
+        q += char_len(src, q)
+    }
+    l.emit(src, .Text, q)
+    true
+}
+
+fn FlowLexer.trap_text(mut l: FlowLexer, src: str, c: u8) -> bool {
+    let d = at(src, l.p + 1)
+    if c == '"' {
+        l.quote(src)
+        return true
+    }
+    if (c == '~' || is_space(src, l.p)) && l.invisible(src) { return true }
+    match c {
+        '(' => if d == ']' { l.close(src, .TrapEnd, 2) } else { return l.opener(src, c) }
+        '[' | '{' => return l.opener(src, c)
+        '\\' => if d == ']' { l.close(src, .TrapEnd, 2) } else { l.emit(src, .Text, l.p + 1) }
+        '/' => if d == ']' { l.close(src, .InvTrapEnd, 2) } else { l.emit(src, .Text, l.p + 1) }
+        ']' | ')' => if d == ']' { l.close(src, .TrapEnd, 2) } else { return false }
+        '}' => return false
+        _ => if (c == '?' || c == '=') && d == ']' { l.close(src, .TrapEnd, 2) } else { l.emit_until(src, .Text, "\\[](){}/") }
+    }
+    true
+}
+
+fn FlowLexer.direction_or_shape(mut l: FlowLexer, src: str, c: u8) -> bool {
+    if c == '"' {
+        l.quote(src)
+        return true
+    }
+    for (pattern, kind) in [("(?:\\r?\\n)*\\s*\\n", FlowToken.NoDir), ("\\s*(?:LR|RL|TB|BT|TD|BR)\\b", .Dir), ("\\s*[<>^]", .Dir), ("\\s*v\\b", .Dir)] {
+        let e = rx(pattern).end_at(src, l.p)
+        if e >= 0 {
+            l.close(src, kind, e.to_u64() - l.p)
+            return true
+        }
+    }
+    l.invisible(src) || l.opener(src, c)
+}
+
+/// One step of any state but the first; false where no rule matches.
+fn FlowLexer.step(mut l: FlowLexer, src: str, c: u8) -> bool {
+    match l.state {
+        .Initial => return l.initial(src, c)
+        .Str => if c == '"' {
+            if at(src, l.p + 1) == '`' { l.quote(src) } else {
+                l.pop()
+                l.p += 1
+            }
+        } else {
+            l.emit(src, .Str, index_or_end(src, "\"", l.p))
+        }
+        .MdStr => if c == '`' {
+            if at(src, l.p + 1) != '"' { return false }
+            l.pop()
+            l.p += 2
+        } else if c == '"' {
+            l.quote(src)
+        } else {
+            l.emit_until(src, .MdStr, "`\"")
+        }
+        .AccTitle | .AccDescr => {
+            let kind: FlowToken = if l.state is .AccTitle { .AccTitleValue } else { .AccDescrValue }
+            l.close(src, kind, index_or_end(src, "\n", l.p) - l.p)
+        }
+        .AccDescrMultiline => if c == '}' {
+            l.pop()
+            l.p += 1
+        } else {
+            l.emit(src, .AccDescrMultilineValue, index_or_end(src, "}", l.p))
+        }
+        .Dir => return l.direction_or_shape(src, c)
+        .Text => return l.node_text(src, c)
+        .EllipseText => return l.ellipse_text(src, c)
+        .TrapText => return l.trap_text(src, c)
+        .EdgeText => return l.edge_text(src, c, '-', 0)
+        .ThickEdgeText => return l.edge_text(src, c, '=', 0)
+        .DottedEdgeText => return l.edge_text(src, c, '.', '-')
+        .Click => if c == '"' {
+            l.quote(src)
+        } else if is_space(src, l.p) {
+            l.pop()
+            l.p += space_len(src, l.p)
+        } else {
+            let q = l.p
+            while q < src.len() && !is_space(src, q) { q += char_len(src, q) }
+            l.emit(src, .Click, q)
+        }
+        .CallbackName => if c == '(' {
+            let e = rx("\\(\\s*\\)").end_at(src, l.p)
+            l.pop()
+            if e >= 0 {
+                l.p = e.to_u64()
+            } else {
+                l.push(.CallbackArgs)
+                l.p += 1
+            }
+        } else {
+            l.emit(src, .CallbackName, index_or_end(src, "(", l.p))
+        }
+        .CallbackArgs => if c == ')' {
+            l.pop()
+            l.p += 1
+        } else {
+            l.emit(src, .CallbackArgs, index_or_end(src, ")", l.p))
+        }
+        .ShapeData => if c == '"' {
+            l.open(src, .ShapeDataStr, .ShapeData, 1)
+        } else if c == '}' {
+            l.pop()
+            l.p += 1
+        } else if c == '^' {
+            return false
+        } else {
+            l.emit_until(src, .ShapeData, "}^\"")
+        }
+        .ShapeDataStr => if c == '"' {
+            l.close(src, .ShapeData, 1)
+        } else {
+            l.emit(src, .ShapeData, index_or_end(src, "\"", l.p))
+            let k = l.out.texts.len() - 1
+            let broken = rx("\\n\\s*").replace_all(l.out.texts[k], "<br/>")
+            l.out.texts[k] = move broken
+        }
+    }
+    true
+}
+
+priv fn flow_tokens(src: str) -> FlowTokens {
+    read_flow_tokens(src, FlowLexer {
+        link: rx("\\s*[xo<]?--+[-xo>]\\s*"), start_link: rx("\\s*[xo<]?--\\s*"), thick_link: rx("\\s*[xo<]?==+[=xo>]\\s*"),
+        thick_start: rx("\\s*[xo<]?==\\s*"), dotted_link: rx("\\s*[xo<]?-?\\.+-[xo>]?\\s*"), dotted_start: rx("\\s*[xo<]?-\\.\\s*"),
+        invisible_link: rx("\\s*~~~+\\s*"),
+    })
+}
+
+priv fn read_flow_tokens(src: str, move l: FlowLexer) -> FlowTokens {
+    while l.p < src.len() {
+        let c = at(src, l.p)
+        if !(if l.agent { l.agent_step(src, c) } else { l.step(src, c) }) {
+            l.emit(src, .Invalid, l.p)
+            return std.mem.take(mut l.out)
+        }
+    }
+    let last: Option<FlowToken> = match l.state {
+        .Initial => .Some(.Eof)
+        .AccTitle => .Some(.AccTitleValue)
+        .AccDescr => .Some(.AccDescrValue)
+        .AccDescrMultiline => .Some(.AccDescrMultilineValue)
+        .Click => .Some(.Click)
+        .CallbackName => .Some(.CallbackName)
+        .CallbackArgs => .Some(.CallbackArgs)
+        _ => .None
+    }
+    if last is .Some(kind) { l.emit(src, kind, src.len()) }
+    l.emit(src, .End, src.len())
+    std.mem.take(mut l.out)
+}

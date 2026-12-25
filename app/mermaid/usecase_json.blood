@@ -1,0 +1,336 @@
+/// The objects of `json` nodes, as rows of a table. Port of Pele's `diagrams/usecase/json.ts` and of `flattenJsonRows` in its `graph.ts`.
+/// What is wrong with a text is said in the words of V8, the engine of Chrome.
+namespace mermaid
+
+@derive(Copy)
+enum JsonKind { Scalar, List, Map }
+
+/// A value: what a scalar shows, or the values in it and, for an object, their keys in the order they were written.
+struct JsonNode { kind: JsonKind, text: str = "", keys: Vec<str> = [], kids: Vec<u64> = [] }
+
+/// A parsed text, its root first. `slip` is where the first character that isn't valid JSON is, or -1, and `why` what V8
+/// says of it; empty when it only names the character.
+struct JsonTree { nodes: Vec<JsonNode> = [], slip: i64 = -1, why: str = "" }
+
+/// `key` is blank on the second and later values of an array.
+struct JsonRow { key: str, value: str }
+
+struct JsonScan {
+    text: str
+    p: u64 = 0
+    tree: JsonTree
+    /// The objects and arrays that are open, and where in each of them its keys are.
+    open: Vec<u64> = []
+    places: Vec<Map<str, u64>> = []
+    key: str = ""
+}
+
+fn JsonScan.skip(mut s: JsonScan) { while at(s.text, s.p) is ' ' | '\t' | '\n' | '\r' { s.p += 1 } }
+
+/// Notes the first mistake.
+fn JsonScan.stop(mut s: JsonScan, offset: u64, why: str = "") -> bool {
+    s.tree.slip = offset.to_i64()
+    s.tree.why = why.clone()
+    false
+}
+
+fn JsonScan.add(mut s: JsonScan, kind: JsonKind, text: str) {
+    let id = s.tree.nodes.len()
+    s.tree.nodes.push(JsonNode { kind, text: text[..].clone() })
+    let n = s.open.len()
+    if n == 0 { return }
+    let holder = s.open[n - 1]
+    if !(s.tree.nodes[holder].kind is .Map) {
+        s.tree.nodes[holder].kids.push(id)
+        return
+    }
+    // A repeated key keeps its first place and takes its last value.
+    if s.places[n - 1].lookup(s.key) is .Some(k) {
+        s.tree.nodes[holder].kids[k] = id
+        return
+    }
+    s.places[n - 1].insert(s.key.clone(), s.tree.nodes[holder].keys.len())
+    s.tree.nodes[holder].keys.push(s.key.clone())
+    s.tree.nodes[holder].kids.push(id)
+}
+
+priv fn hex_number(text: str) -> u32 {
+    let b: [u8] = text
+    let out: u32 = 0
+    for c in b { out = out * 16 + (if is_digit(c) { c - '0' } else { (c | 32) - 'a' + 10 }).to_u32() }
+    out
+}
+
+priv fn is_hex_quad(text: str, from: u64) -> bool {
+    for k in 0..4 { if !is_hex(at(text, from + k)) { return false } }
+    true
+}
+
+/// Reads the string at the current place; none when it isn't valid.
+fn JsonScan.string(mut s: JsonScan) -> Option<str> {
+    s.p += 1
+    let out = ""
+    while s.p < s.text.len() {
+        let c = at(s.text, s.p)
+        if c == '"' {
+            s.p += 1
+            return .Some(out)
+        }
+        if c < 0x20 {
+            s.stop(s.p, "Bad control character in string literal")
+            return .None
+        }
+        if c != '\\' {
+            let n = char_len(s.text, s.p)
+            out.push(s.text[s.p..s.p + n])
+            s.p += n
+            continue
+        }
+        s.p += 2
+        match at(s.text, s.p - 1) {
+            '"' => out.push("\"")
+            '\\' => out.push("\\")
+            '/' => out.push("/")
+            'b' => out.push("\u{8}")
+            'f' => out.push("\u{c}")
+            'n' => out.push("\n")
+            'r' => out.push("\r")
+            't' => out.push("\t")
+            'u' => {
+                if !is_hex_quad(s.text, s.p) {
+                    while is_hex(at(s.text, s.p)) { s.p += 1 }
+                    s.stop(s.p, "Bad Unicode escape")
+                    return .None
+                }
+                let code = hex_number(s.text[s.p..s.p + 4])
+                s.p += 4
+                if code >= 0xd800 && code < 0xdc00 && at(s.text, s.p) == '\\' && at(s.text, s.p + 1) == 'u' && is_hex_quad(s.text, s.p + 2) {
+                    let low = hex_number(s.text[s.p + 2..s.p + 6])
+                    if low >= 0xdc00 && low < 0xe000 {
+                        code = 0x10000 + (code - 0xd800) * 0x400 + low - 0xdc00
+                        s.p += 6
+                    }
+                }
+                std.text.push_scalar(mut out, if code >= 0xd800 && code < 0xe000 { 0xfffd } else { code })
+            }
+            _ => {
+                s.stop(s.p - 1, "Bad escaped character")
+                return .None
+            }
+        }
+    }
+    s.stop(s.p, "Unterminated string")
+    .None
+}
+
+fn JsonScan.digits(mut s: JsonScan, why: str) -> bool {
+    if !is_digit(at(s.text, s.p)) { return s.stop(s.p, why) }
+    s.p = skip_digits(s.text, s.p)
+    true
+}
+
+fn JsonScan.number(mut s: JsonScan) -> bool {
+    let start = s.p
+    if at(s.text, s.p) == '-' { s.p += 1 }
+    if at(s.text, s.p) == '0' {
+        s.p += 1
+        if is_digit(at(s.text, s.p)) { return s.stop(s.p) }
+    } else if !s.digits("No number after minus sign") {
+        return false
+    }
+    if at(s.text, s.p) == '.' {
+        s.p += 1
+        if !s.digits("Unterminated fractional number") { return false }
+    }
+    if at(s.text, s.p) is 'e' | 'E' {
+        s.p += 1
+        if at(s.text, s.p) is '+' | '-' { s.p += 1 }
+        if !s.digits("Exponent part is missing a number") { return false }
+    }
+    s.add(.Scalar, number_text(to_number(s.text[start..s.p])))
+    true
+}
+
+fn JsonScan.literal(mut s: JsonScan, word: str) -> bool {
+    let b: [u8] = word
+    for k in 0..b.len() { if at(s.text, s.p + k) != b[k] { return s.stop(s.p + k) } }
+    s.p += b.len()
+    s.add(.Scalar, word)
+    true
+}
+
+/// Opens an object or an array; one that is empty is closed again.
+fn JsonScan.enter(mut s: JsonScan, kind: JsonKind, close: u8) -> bool {
+    s.add(kind, "")
+    s.p += 1
+    s.skip()
+    if at(s.text, s.p) == close {
+        s.p += 1
+        return false
+    }
+    s.open.push(s.tree.nodes.len() - 1)
+    s.places.push(Map.new())
+    true
+}
+
+/// Reads a key and its colon. `missing` is what to say when there is none.
+fn JsonScan.named(mut s: JsonScan, missing: str) -> bool {
+    if at(s.text, s.p) != '"' { return s.stop(s.p, missing) }
+    let key = s.string()
+    let .Some(name) = key else { return false }
+    s.key = name.clone()
+    s.skip()
+    if at(s.text, s.p) != ':' { return s.stop(s.p, "Expected ':' after property name") }
+    s.p += 1
+    true
+}
+
+/// Reads a value, or for an object or array its opening; `inside` says that its first value comes next.
+fn JsonScan.value(mut s: JsonScan, mut inside: bool) -> bool {
+    s.skip()
+    let c = at(s.text, s.p)
+    match c {
+        '{' => {
+            inside = s.enter(.Map, '}')
+            if inside { return s.named("Expected property name or '}'") }
+            true
+        }
+        '[' => {
+            inside = s.enter(.List, ']')
+            true
+        }
+        '"' => {
+            let text = s.string()
+            let .Some(shown) = text else { return false }
+            s.add(.Scalar, shown)
+            true
+        }
+        't' => s.literal("true")
+        'f' => s.literal("false")
+        'n' => s.literal("null")
+        _ => if c == '-' || is_digit(c) { s.number() } else { s.stop(s.p) }
+    }
+}
+
+priv const AFTER_END: str = "Unexpected non-whitespace character after"
+
+/// Reads JSON, keeping the order of keys. Nesting is kept on a stack of its own, so depth is limited by memory and not by the call stack.
+priv fn read_ordered_json(text: str) -> JsonTree {
+    let s = JsonScan { text: text[..].clone(), tree: JsonTree {} }
+    loop {
+        let inside = false
+        if !s.value(mut inside) { break }
+        if inside { continue }
+        let more = false
+        while !s.open.is_empty() {
+            let n = s.open.len()
+            let named = s.tree.nodes[s.open[n - 1]].kind is .Map
+            s.skip()
+            let c = at(s.text, s.p)
+            if c == ',' {
+                s.p += 1
+                s.skip()
+                more = !named || s.named("Expected double-quoted property name")
+                break
+            }
+            if c != (if named { '}' } else { ']' }) {
+                s.stop(s.p, if named { "Expected ',' or '}' after property value" } else { "Expected ',' or ']' after array element" })
+                break
+            }
+            s.p += 1
+            s.open.truncate(n - 1)
+            s.places.truncate(n - 1)
+        }
+        if more { continue }
+        if s.tree.slip < 0 {
+            s.skip()
+            if s.p < s.text.len() { s.stop(s.p, AFTER_END) }
+        }
+        break
+    }
+    s.tree.clone()
+}
+
+/// One row for each leaf, depth first in the order the keys were written.
+fn JsonTree.rows(t: JsonTree) -> Vec<JsonRow> {
+    let out: Vec<JsonRow> = []
+    let stack: Vec<(u64, str)> = [(0u64, "")]
+    while !stack.is_empty() {
+        let (id, path) = stack[stack.len() - 1].clone()
+        stack.truncate(stack.len() - 1)
+        let node = t.nodes[id]
+        let plain = node.kids.is_empty()
+        if node.kind is .Scalar || plain {
+            out.push(JsonRow { key: path.clone(), value: if node.kind is .Scalar { node.text.clone() } else if node.kind is .List { "[]" } else { "{}" } })
+            continue
+        }
+        if node.kind is .List {
+            plain = true
+            for kid in node.kids { if !(t.nodes[kid].kind is .Scalar) { plain = false } }
+            if plain {
+                for i in 0..node.kids.len() { out.push(JsonRow { key: if i == 0 { path.clone() } else { "" }, value: t.nodes[node.kids[i]].text.clone() }) }
+                continue
+            }
+        }
+        let i = node.kids.len()
+        while i > 0 {
+            i -= 1
+            let step = if node.kind is .List { "$path[$i]" } else if path.is_empty() { node.keys[i].clone() } else { "$path.${node.keys[i]}" }
+            stack.push((node.kids[i], step))
+        }
+    }
+    out
+}
+
+/// The UTF-16 units from `from` to `to`. Half of a pair can't be written.
+priv fn units_between(text: str, from: u64, to: u64) -> str {
+    let out = ""
+    let (at_byte, at_unit) = (0u64, 0u64)
+    while at_byte < text.len() && at_unit < to {
+        let n = char_len(text, at_byte)
+        let end = at_unit + (if n == 4 { 2 } else { 1 })
+        if end > from { out.push(if at_unit >= from && end <= to { text[at_byte..at_byte + n] } else { "\u{fffd}" }) }
+        at_byte += n
+        at_unit = end
+    }
+    out
+}
+
+/// How many characters V8 shows on either side of the one it does not take.
+priv const JSON_CONTEXT: u64 = 10
+
+/// What `JSON.parse` says in V8.
+fn JsonTree.complaint(t: JsonTree, text: str) -> str {
+    let slip = t.slip.to_u64()
+    let before = text[..slip].clone()
+    let place = units(before)
+    let lines = split(before.replace("\r\n", "\n").replace("\r", "\n"), "\n")
+    let spot = "JSON at position $place (line ${lines.len()} column ${units(lines[lines.len() - 1]) + 1})"
+    if t.why == AFTER_END { return "$AFTER_END $spot" }
+    if !t.why.is_empty() { return "${t.why} in $spot" }
+    if slip >= text.len() { return "Unexpected end of JSON input" }
+    let c = at(text, slip)
+    if c == '-' || is_digit(c) { return "Unexpected number in $spot" }
+    if c == '"' { return "Unexpected string in $spot" }
+    let all = units(text)
+    let from = if all > 2 * JSON_CONTEXT && place >= JSON_CONTEXT { place - JSON_CONTEXT } else { 0 }
+    let to = if all > 2 * JSON_CONTEXT && place + JSON_CONTEXT < all { place + JSON_CONTEXT } else { all }
+    let shown = "${if from > 0 { "..." } else { "" }}\"${units_between(text, from, to)}\"${if to < all { "..." } else { "" }}"
+    "Unexpected token '${units_between(text, place, place + 1)}', $shown is not valid JSON"
+}
+
+/// The rows of the object of a `json` node that starts at `origin` of the definition.
+priv fn json_rows(text: str, origin: u64) -> Vec<JsonRow> fails { Fault } {
+    let tree = read_ordered_json(text)
+    if tree.slip < 0 { return tree.rows() }
+    // Entity codes are put back, so that the message and the place match what was written.
+    let shown = written_codes(text)
+    let read = read_ordered_json(shown)
+    let message = if read.slip < 0 { tree.complaint(text) } else { read.complaint(shown) }
+    let slip = read.slip
+    let before = shown[..std.num.min<u64>(if slip < 0 { 0 } else { slip.to_u64() }, shown.len())].clone()
+    let lines = split(before, "\n")
+    let last = units(lines[lines.len() - 1])
+    let column = if lines.len() == 1 { written_column(origin, last) } else { "${last + 1}" }
+    fail plain_fault("Invalid JSON: $message (line ${written_line(origin, lines.len() - 1)}, column $column)")
+}

@@ -1,0 +1,588 @@
+/// JavaScript regular expressions over UTF-8 text: the grammars ported here are written with them, and leftmost
+/// first-alternative matching, lazy repeats and lookahead decide what they accept. Offsets are byte offsets.
+namespace mermaid
+
+@derive(Copy, Eq)
+enum RxOp { Char, Set, Any, Split, Jump, Save, Start, End, Word, NotWord, Mark, Moved, Ahead, NotAhead, Span, Back, Match }
+
+/// `Char` holds a code point in `a`; `Set` an index into `sets`; `Split` tries `a` before `b`; `Span` repeats set `a`
+/// between `min` and `max` times, longest first; `Back` takes what group `a` took.
+@derive(Copy)
+struct RxInst { op: RxOp, a: u32 = 0, b: u32 = 0, min: u32 = 0, max: u32 = 0 }
+
+@derive(Copy)
+struct RxRange { lo: u32, hi: u32 }
+
+struct RxSet { ranges: Vec<RxRange>, negated: bool }
+
+/// A compiled pattern. The flags are JavaScript's `i`, `m` and `s`.
+pub struct Rx {
+    priv code: Vec<RxInst>
+    priv sets: Vec<RxSet>
+    priv groups: u64
+    priv slots: u64
+    priv fold: bool
+    priv lines: bool
+    priv dot_all: bool
+}
+
+/// The offsets of the whole match and its groups; a group that took no part has none.
+pub struct Found { priv at: Vec<i64> }
+
+pub fn Found.start(m: Found) -> u64 { m.at[0].to_u64() }
+pub fn Found.end(m: Found) -> u64 { m.at[1].to_u64() }
+pub fn Found.has(m: Found, group: u64) -> bool { m.at[group * 2] >= 0 && m.at[group * 2 + 1] >= 0 }
+/// The text of a group, empty when it took no part.
+pub fn Found.text(m: Found, s: str, group: u64) -> str {
+    if !m.has(group) { return "" }
+    s[m.at[group * 2].to_u64()..m.at[group * 2 + 1].to_u64()].clone()
+}
+pub fn Found.group_start(m: Found, group: u64) -> u64 { m.at[group * 2].to_u64() }
+pub fn Found.group_end(m: Found, group: u64) -> u64 { m.at[group * 2 + 1].to_u64() }
+
+fn Found.expand(m: Found, s: str, with: str, mut out: str) {
+    let w: [u8] = with
+    let last: u64 = 0
+    for i in 0..w.len() {
+        if w[i] != '$' || i < last || !is_digit(at(w, i + 1)) { continue }
+        out.push(with[last..i])
+        out.push(m.text(s, (w[i + 1] - '0').to_u64()))
+        last = i + 2
+    }
+    out.push(with[last..])
+}
+
+const RX_MANY: u32 = 0xffff_ffff
+
+struct RxParser { chars: Vec<u32>, at: u64 = 0, groups: u64 = 1, marks: u64 = 0, sets: Vec<RxSet> = [] }
+
+priv fn space_ranges() -> Vec<RxRange> {
+    [RxRange { lo: 9, hi: 13 }, RxRange { lo: 32, hi: 32 }, RxRange { lo: 0xa0, hi: 0xa0 }, RxRange { lo: 0x1680, hi: 0x1680 },
+     RxRange { lo: 0x2000, hi: 0x200a }, RxRange { lo: 0x2028, hi: 0x2029 }, RxRange { lo: 0x202f, hi: 0x202f },
+     RxRange { lo: 0x205f, hi: 0x205f }, RxRange { lo: 0x3000, hi: 0x3000 }, RxRange { lo: 0xfeff, hi: 0xfeff }]
+}
+
+priv fn word_ranges() -> Vec<RxRange> {
+    [RxRange { lo: 48, hi: 57 }, RxRange { lo: 65, hi: 90 }, RxRange { lo: 95, hi: 95 }, RxRange { lo: 97, hi: 122 }]
+}
+
+/// The complement, for `\S` and its like inside a class. `ranges` are sorted and apart.
+priv fn complement(ranges: Vec<RxRange>) -> Vec<RxRange> {
+    let out: Vec<RxRange> = []
+    let next: u32 = 0
+    for r in ranges {
+        if r.lo > next { out.push(RxRange { lo: next, hi: r.lo - 1 }) }
+        next = r.hi + 1
+    }
+    out.push(RxRange { lo: next, hi: 0x10ffff })
+    out
+}
+
+priv fn escape_ranges(c: u32) -> Option<Vec<RxRange>> {
+    match c {
+        's' => .Some(space_ranges())
+        'S' => .Some(complement(space_ranges()))
+        'w' => .Some(word_ranges())
+        'W' => .Some(complement(word_ranges()))
+        'd' => .Some([RxRange { lo: 48, hi: 57 }])
+        'D' => .Some(complement([RxRange { lo: 48, hi: 57 }]))
+        _ => .None
+    }
+}
+
+fn RxParser.peek(p: RxParser) -> u32 { if p.at < p.chars.len() { p.chars[p.at] } else { 0 } }
+fn RxParser.done(p: RxParser) -> bool { p.at >= p.chars.len() }
+fn RxParser.next(mut p: RxParser) -> u32 {
+    p.at += 1
+    p.chars[p.at - 1]
+}
+fn RxParser.eat(mut p: RxParser, c: u32) -> bool {
+    if p.done() || p.chars[p.at] != c { return false }
+    p.at += 1
+    true
+}
+
+/// The character after a backslash that stands for one character.
+fn RxParser.escaped(mut p: RxParser) -> u32 {
+    let c = p.next()
+    match c {
+        'n' => 10
+        'r' => 13
+        't' => 9
+        'f' => 12
+        'v' => 11
+        '0' => 0
+        'x' => p.hex(2)
+        'u' => p.hex(4)
+        _ => c
+    }
+}
+
+fn RxParser.hex(mut p: RxParser, digits: u64) -> u32 {
+    let n: u32 = 0
+    for _ in 0..digits {
+        let c = p.next()
+        n = n * 16 + (if c <= '9' { c - '0' } else { (c | 32) - 'a' + 10 })
+    }
+    n
+}
+
+fn RxParser.set(mut p: RxParser) -> RxSet {
+    let negated = p.eat('^')
+    let ranges: Vec<RxRange> = []
+    while p.peek() != ']' {
+        let c = p.next()
+        if c == '\\' {
+            if escape_ranges(p.peek()) is .Some(extra) {
+                p.at += 1
+                for r in extra { ranges.push(r) }
+                continue
+            }
+            c = if p.eat('b') { 8 } else { p.escaped() }
+        }
+        let hi = c
+        if p.peek() == '-' && p.at + 1 < p.chars.len() && p.chars[p.at + 1] != ']' {
+            p.at += 1
+            hi = p.next()
+            if hi == '\\' { hi = p.escaped() }
+        }
+        ranges.push(RxRange { lo: c, hi })
+    }
+    p.at += 1
+    RxSet { ranges, negated }
+}
+
+/// Appends `code` moved to its new place: jump targets are absolute.
+priv fn emit(mut out: Vec<RxInst>, code: [RxInst], from: u64) {
+    let shift = out.len().to_u32() - from.to_u32()
+    for i in code {
+        let x = i
+        if i.op is .Split | .Ahead | .NotAhead {
+            x.a = i.a + shift
+            x.b = i.b + shift
+        } else if i.op is .Jump {
+            x.a = i.a + shift
+        }
+        out.push(x)
+    }
+}
+
+/// Fragments are compiled to start at 0 and moved into place by `emit`.
+fn RxParser.alternation(mut p: RxParser) -> Vec<RxInst> {
+    let first = p.sequence()
+    if !p.eat('|') { return first }
+    let rest = p.alternation()
+    let out: Vec<RxInst> = [RxInst { op: .Split, a: 1, b: first.len().to_u32() + 2 }]
+    emit(mut out, first, 0)
+    out.push(RxInst { op: .Jump, a: (first.len() + rest.len()).to_u32() + 2 })
+    emit(mut out, rest, 0)
+    out
+}
+
+fn RxParser.sequence(mut p: RxParser) -> Vec<RxInst> {
+    let out: Vec<RxInst> = []
+    while !p.done() && p.peek() != '|' && p.peek() != ')' {
+        let atom = p.atom()
+        emit(mut out, p.repeated(move atom), 0)
+    }
+    out
+}
+
+fn RxParser.atom(mut p: RxParser) -> Vec<RxInst> {
+    let c = p.next()
+    match c {
+        '^' => [RxInst { op: .Start }]
+        '$' => [RxInst { op: .End }]
+        '.' => [RxInst { op: .Any }]
+        '[' => {
+            let set = p.set()
+            p.sets.push(move set)
+            [RxInst { op: .Set, a: p.sets.len().to_u32() - 1 }]
+        }
+        '(' => p.group()
+        '\\' => {
+            if p.eat('b') { return [RxInst { op: .Word }] }
+            if p.eat('B') { return [RxInst { op: .NotWord }] }
+            if escape_ranges(p.peek()) is .Some(ranges) {
+                p.at += 1
+                p.sets.push(RxSet { ranges: ranges.clone(), negated: false })
+                return [RxInst { op: .Set, a: p.sets.len().to_u32() - 1 }]
+            }
+            if p.peek() >= '1' && p.peek() <= '9' { return [RxInst { op: .Back, a: p.next() - '0' }] }
+            [RxInst { op: .Char, a: p.escaped() }]
+        }
+        _ => [RxInst { op: .Char, a: c }]
+    }
+}
+
+fn RxParser.group(mut p: RxParser) -> Vec<RxInst> {
+    let out: Vec<RxInst> = []
+    if p.eat('?') {
+        let kind = p.next()
+        let body = p.alternation()
+        p.at += 1
+        if kind == ':' { return body }
+        out.push(RxInst { op: if kind == '=' { .Ahead } else { .NotAhead }, a: 1, b: body.len().to_u32() + 2 })
+        emit(mut out, body, 0)
+        out.push(RxInst { op: .Match })
+        return out
+    }
+    let index = p.groups.to_u32()
+    p.groups += 1
+    out.push(RxInst { op: .Save, a: index * 2 })
+    let body = p.alternation()
+    p.at += 1
+    emit(mut out, body, 0)
+    out.push(RxInst { op: .Save, a: index * 2 + 1 })
+    out
+}
+
+fn RxParser.number(mut p: RxParser) -> u32 {
+    let n: u32 = 0
+    while p.peek() >= '0' && p.peek() <= '9' { n = n * 10 + p.next() - '0' }
+    n
+}
+
+fn RxParser.repeated(mut p: RxParser, move atom: Vec<RxInst>) -> Vec<RxInst> {
+    let min: u32 = 0
+    let max: u32 = RX_MANY
+    let c = p.peek()
+    if c == '+' {
+        min = 1
+    } else if c == '?' {
+        max = 1
+    } else if c == '{' && p.at + 1 < p.chars.len() && p.chars[p.at + 1] >= '0' && p.chars[p.at + 1] <= '9' {
+        p.at += 1
+        min = p.number()
+        max = min
+        if p.eat(',') { max = if p.peek() == '}' { RX_MANY } else { p.number() } }
+    } else if c != '*' {
+        return atom
+    }
+    p.at += 1
+    let lazy = p.eat('?')
+    if !lazy && atom.len() == 1 && atom[0].op is .Char | .Set | .Any {
+        let one = atom[0]
+        if one.op is .Char {
+            p.sets.push(RxSet { ranges: [RxRange { lo: one.a, hi: one.a }], negated: false })
+            one.a = p.sets.len().to_u32() - 1
+        } else if one.op is .Any {
+            one.a = RX_MANY
+        }
+        return [RxInst { op: .Span, a: one.a, min, max }]
+    }
+    let out: Vec<RxInst> = []
+    for _ in 0..min { emit(mut out, atom, 0) }
+    let size = atom.len().to_u32()
+    if max == RX_MANY {
+        // An iteration that matches nothing is refused, which ends the loop.
+        let mark = p.marks.to_u32()
+        p.marks += 1
+        let top = out.len().to_u32()
+        out.push(if lazy { RxInst { op: .Split, a: top + size + 4, b: top + 1 } } else { RxInst { op: .Split, a: top + 1, b: top + size + 4 } })
+        out.push(RxInst { op: .Mark, a: mark })
+        emit(mut out, atom, 0)
+        out.push(RxInst { op: .Moved, a: mark })
+        out.push(RxInst { op: .Jump, a: top })
+        return out
+    }
+    let end = out.len().to_u32() + (max - min) * (size + 1)
+    for _ in min..max {
+        let top = out.len().to_u32()
+        out.push(if lazy { RxInst { op: .Split, a: end, b: top + 1 } } else { RxInst { op: .Split, a: top + 1, b: end } })
+        emit(mut out, atom, 0)
+    }
+    out
+}
+
+pub fn rx(pattern: str, flags: str = "") -> Rx {
+    let chars: Vec<u32> = []
+    let at: u64 = 0
+    while at < pattern.len() {
+        let c = pattern.decode_char(at)
+        let code: u32 = c.c
+        chars.push(code)
+        at += c.len
+    }
+    let p = RxParser { chars }
+    let code = p.alternation()
+    assert p.done()
+    code.push(RxInst { op: .Match })
+    let groups = p.groups
+    let first_mark = (groups * 2).to_u32()
+    for i in mut code { if i.op is .Mark | .Moved { i.a += first_mark } }
+    let slots = groups * 2 + p.marks
+    Rx { code, sets: move p.sets, groups, slots, fold: flags.contains("i"), lines: flags.contains("m"), dot_all: flags.contains("s") }
+}
+
+@derive(Copy)
+struct RxCell { c: u32, len: u64 }
+
+/// The character at `at`; the caller has checked there is one.
+@inline
+priv fn cell(b: [u8], at: u64) -> RxCell {
+    let c = b[at].to_u32()
+    if c < 0x80 { return RxCell { c, len: 1 } }
+    if c < 0xe0 { return RxCell { c: (c & 31) << 6 | b[at + 1].to_u32() & 63, len: 2 } }
+    if c < 0xf0 { return RxCell { c: (c & 15) << 12 | (b[at + 1].to_u32() & 63) << 6 | b[at + 2].to_u32() & 63, len: 3 } }
+    RxCell { c: (c & 7) << 18 | (b[at + 1].to_u32() & 63) << 12 | (b[at + 2].to_u32() & 63) << 6 | b[at + 3].to_u32() & 63, len: 4 }
+}
+
+fn RxSet.has(s: RxSet, c: u32) -> bool {
+    for r in s.ranges { if c >= r.lo && c <= r.hi { return !s.negated } }
+    s.negated
+}
+
+priv fn fold_case(c: u32) -> u32 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// Whether the class (or `.`, given as `RX_MANY`) takes `c`.
+@inline
+fn Rx.takes(r: Rx, set: u32, c: u32) -> bool {
+    if set == RX_MANY { return r.dot_all || !(c == 10 || c == 13 || c == 0x2028 || c == 0x2029) }
+    if r.sets[set.to_u64()].has(c) { return true }
+    if !r.fold { return false }
+    if c >= 'a' && c <= 'z' { return r.sets[set.to_u64()].has(c - 32) }
+    c >= 'A' && c <= 'Z' && r.sets[set.to_u64()].has(c + 32)
+}
+
+priv fn line_end_at(b: [u8], at: u64) -> bool {
+    let c = b[at]
+    c == 10 || c == 13 || c == 0xe2 && b[at + 1] == 0x80 && (b[at + 2] == 0xa8 || b[at + 2] == 0xa9)
+}
+
+priv fn line_end_before(b: [u8], at: u64) -> bool {
+    b[at - 1] == 10 || b[at - 1] == 13 || at >= 3 && b[at - 3] == 0xe2 && line_end_at(b, at - 3)
+}
+
+priv fn word_byte(b: [u8], at: u64) -> bool { at < b.len() && is_word(b[at]) }
+
+@derive(Copy, Eq)
+enum RxBack { Branch, Undo, Shrink }
+
+/// `Branch` resumes at `pc` and `pos`; `Undo` gives slot `pc` its value back; `Shrink` resumes a `Span` one shorter.
+@derive(Copy)
+struct RxFrame { kind: RxBack, pc: u64, pos: i64, floor: u64 = 0 }
+
+/// Runs from `pc` at `pos`, filling `slots`; the end of the match, or -1.
+fn Rx.run(r: Rx, b: [u8], from: u64, begin: u64, mut slots: Vec<i64>) -> i64 {
+    let stack: Vec<RxFrame> = []
+    let pc = from
+    let pos = begin
+    let n = b.len()
+    while true {
+        let i = r.code[pc]
+        let ok = true
+        match i.op {
+            .Char => {
+                ok = pos < n
+                if ok {
+                    let x = cell(b, pos)
+                    ok = x.c == i.a || r.fold && fold_case(x.c) == fold_case(i.a)
+                    pos += x.len
+                }
+                pc += 1
+            }
+            .Set => {
+                ok = pos < n
+                if ok {
+                    let x = cell(b, pos)
+                    ok = r.takes(i.a, x.c)
+                    pos += x.len
+                }
+                pc += 1
+            }
+            .Any => {
+                ok = pos < n
+                if ok {
+                    let x = cell(b, pos)
+                    ok = r.takes(RX_MANY, x.c)
+                    pos += x.len
+                }
+                pc += 1
+            }
+            .Span => {
+                let count: u32 = 0
+                let floor = pos
+                while pos < n && count < i.max {
+                    let x = cell(b, pos)
+                    if !r.takes(i.a, x.c) { break }
+                    pos += x.len
+                    count += 1
+                    if count == i.min { floor = pos }
+                }
+                ok = count >= i.min
+                pc += 1
+                if ok && pos > floor { stack.push(RxFrame { kind: .Shrink, pc, pos: pos.to_i64(), floor }) }
+            }
+            .Back => {
+                let k = i.a.to_u64() * 2
+                if slots[k] >= 0 && slots[k + 1] >= 0 {
+                    let word = b[slots[k].to_u64()..slots[k + 1].to_u64()]
+                    ok = pos + word.len() <= n && b[pos..pos + word.len()] == word
+                    if ok { pos += word.len() }
+                }
+                pc += 1
+            }
+            .Split => {
+                stack.push(RxFrame { kind: .Branch, pc: i.b.to_u64(), pos: pos.to_i64() })
+                pc = i.a.to_u64()
+            }
+            .Jump => pc = i.a.to_u64()
+            .Save | .Mark => {
+                stack.push(RxFrame { kind: .Undo, pc: i.a.to_u64(), pos: slots[i.a.to_u64()] })
+                slots[i.a.to_u64()] = pos.to_i64()
+                pc += 1
+            }
+            .Moved => {
+                ok = slots[i.a.to_u64()] != pos.to_i64()
+                pc += 1
+            }
+            .Start => {
+                ok = pos == 0 || r.lines && line_end_before(b, pos)
+                pc += 1
+            }
+            .End => {
+                ok = pos == n || r.lines && line_end_at(b, pos)
+                pc += 1
+            }
+            .Word | .NotWord => {
+                let edge = (pos > 0 && word_byte(b, pos - 1)) != word_byte(b, pos)
+                ok = edge == (i.op is .Word)
+                pc += 1
+            }
+            .Ahead | .NotAhead => {
+                let before = slots.clone()
+                let hit = r.run(b, i.a.to_u64(), pos, mut slots) >= 0
+                ok = hit == (i.op is .Ahead)
+                if i.op is .Ahead && hit {
+                    for k in 0..slots.len() {
+                        if slots[k] != before[k] { stack.push(RxFrame { kind: .Undo, pc: k, pos: before[k] }) }
+                    }
+                } else {
+                    slots = move before
+                }
+                pc = i.b.to_u64()
+            }
+            .Match => return pos.to_i64()
+        }
+        while !ok {
+            let last = stack.len()
+            if last == 0 { return -1 }
+            let f = stack[last - 1]
+            if f.kind is .Undo {
+                slots[f.pc] = f.pos
+                stack.truncate(last - 1)
+                continue
+            }
+            ok = true
+            pc = f.pc
+            if f.kind is .Branch {
+                pos = f.pos.to_u64()
+                stack.truncate(last - 1)
+                continue
+            }
+            pos = f.pos.to_u64() - 1
+            while b[pos] & 0xc0 == 0x80 { pos -= 1 }
+            if pos <= f.floor { stack.truncate(last - 1) } else { stack[last - 1].pos = pos.to_i64() }
+        }
+    }
+    -1
+}
+
+fn Rx.slots_for(r: Rx) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(r.slots)
+    for _ in 0..r.slots { out.push(-1) }
+    out
+}
+
+/// A match that starts exactly at `at`, as with the sticky flag.
+pub fn Rx.match_at(r: Rx, s: str, at: u64) -> Option<Found> {
+    let slots = r.slots_for()
+    let end = r.run(s, 0, at, mut slots)
+    if end < 0 { return .None }
+    slots[0] = at.to_i64()
+    slots[1] = end
+    .Some(Found { at: slots })
+}
+
+/// Where a match that starts exactly at `at` ends, or -1.
+pub fn Rx.end_at(r: Rx, s: str, at: u64) -> i64 {
+    let slots = r.slots_for()
+    r.run(s, 0, at, mut slots)
+}
+
+/// The first match at or after `from`.
+pub fn Rx.find(r: Rx, s: str, from: u64 = 0) -> Option<Found> {
+    let b: [u8] = s
+    let slots = r.slots_for()
+    let only = if r.code[0].op is .Char && !r.fold && r.code[0].a < 0x80 { r.code[0].a.to_i64() } else { -1 }
+    let at = from
+    while at <= b.len() {
+        if only >= 0 {
+            while at < b.len() && b[at].to_i64() != only { at += 1 }
+            if at == b.len() { return .None }
+        }
+        let end = r.run(b, 0, at, mut slots)
+        if end >= 0 {
+            slots[0] = at.to_i64()
+            slots[1] = end
+            return .Some(Found { at: slots })
+        }
+        if r.code[0].op is .Start && !r.lines { return .None }
+        at += if at < b.len() { cell(b, at).len } else { 1 }
+    }
+    .None
+}
+
+pub fn Rx.test(r: Rx, s: str) -> bool { r.find(s) is .Some(_) }
+
+/// Every match, as `matchAll` finds them.
+pub fn Rx.find_all(r: Rx, s: str) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let at: u64 = 0
+    while at <= s.len() {
+        let m = r.find(s, at)
+        let .Some(f) = m else { break }
+        let end = f.end()
+        at = if end == f.start() { end + (if end < s.len() { cell(s, end).len } else { 1 }) } else { end }
+        out.push(f)
+    }
+    out
+}
+
+/// `s.replace(r, with)` for a global pattern and a replacement that may name groups, as `$1`.
+pub fn Rx.replace_all(r: Rx, s: str, with: str) -> str {
+    let found = r.find_all(s)
+    if found.is_empty() { return s[..].clone() }
+    let out = ""
+    let last: u64 = 0
+    for m in found {
+        out.push(s[last..m.start()])
+        m.expand(s, with, mut out)
+        last = m.end()
+    }
+    out.push(s[last..])
+    out
+}
+
+/// `s.replace(r, with)` for a pattern without the global flag.
+pub fn Rx.replace_first(r: Rx, s: str, with: str) -> str {
+    let m = r.find(s)
+    let .Some(f) = m else { return s[..].clone() }
+    let out = s[..f.start()].clone()
+    f.expand(s, with, mut out)
+    out.push(s[f.end()..])
+    out
+}
+
+/// `s.split(r)` for a pattern without groups that never matches nothing.
+pub fn Rx.split(r: Rx, s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let last: u64 = 0
+    for m in r.find_all(s) {
+        out.push(s[last..m.start()].clone())
+        last = m.end()
+    }
+    out.push(s[last..].clone())
+    out
+}

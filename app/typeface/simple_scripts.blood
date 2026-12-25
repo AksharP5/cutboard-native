@@ -1,0 +1,154 @@
+/// Hebrew, Thai, Lao and Hangul. Ports of `hb-ot-shaper-hebrew.cc`, `-thai.cc` and `-hangul.cc`.
+namespace typeface
+
+priv fn reorder_hebrew_marks(mut b: Buffer, start: u64, end: u64) {
+    for i in start + 2..end {
+        let vowel = b.glyphs[i - 2].ccc
+        let point = b.glyphs[i - 1].ccc
+        let below = b.glyphs[i].ccc
+        if (vowel == 20 || vowel == 21) && (point == 22 || point == 23) && (below == 25 || below == 220) {
+            b.merge_clusters(i - 1, i + 1)
+            b.glyphs.swap(i - 1, i)
+            return
+        }
+    }
+}
+
+/// Fonts that can't place marks get the ready-made pointed letters.
+priv fn hebrew_compose(a: u32, b: u32, has_marks: bool) -> u32 {
+    let composed = compose_pair(a, b)
+    if composed != 0 || has_marks { return composed }
+    match b {
+        0x05B4 => if a == 0x05D9 { 0xFB1D } else { 0 }
+        0x05B7 => if a == 0x05F2 { 0xFB1F } else if a == 0x05D0 { 0xFB2E } else { 0 }
+        0x05B8 => if a == 0x05D0 { 0xFB2F } else { 0 }
+        0x05B9 => if a == 0x05D5 { 0xFB4B } else { 0 }
+        0x05BC => {
+            if a == 0xFB2A { return 0xFB2C }
+            if a == 0xFB2B { return 0xFB2D }
+            // Het, final mem, final nun, ayin and final tsadi have no form with a dagesh.
+            if a < 0x05D0 || a > 0x05EA || a is 0x05D7 | 0x05DD | 0x05DF | 0x05E2 | 0x05E5 { 0 } else { 0xFB30 + a - 0x05D0 }
+        }
+        0x05BF => match a {
+            0x05D1 => 0xFB4C
+            0x05DB => 0xFB4D
+            0x05E4 => 0xFB4E
+            _ => 0
+        }
+        0x05C1 => if a == 0x05E9 { 0xFB2A } else if a == 0xFB49 { 0xFB2C } else { 0 }
+        0x05C2 => if a == 0x05E9 { 0xFB2B } else if a == 0xFB49 { 0xFB2D } else { 0 }
+        _ => 0
+    }
+}
+
+priv fn is_above_thai_base(cp: u32) -> bool {
+    let c = cp & ~128u32
+    c >= 0x0E34 && c <= 0x0E37 || c >= 0x0E47 && c <= 0x0E4E || c == 0x0E31 || c == 0x0E3B
+}
+
+/// Splits SARA AM into its circle and its vowel, with the circle under any tone mark.
+priv fn split_sara_am(mut b: Buffer) {
+    let i: u64 = 0
+    while i < b.glyphs.len() {
+        let g = b.glyphs[i]
+        if g.cp & ~128u32 != 0x0E33 {
+            i += 1
+            continue
+        }
+        b.glyphs[i] = make_glyph(g.cp - 1, g.cluster)
+        put_at(mut b.glyphs, i, make_glyph(g.cp - 0x0E33 + 0x0E4D, g.cluster))
+        let start = i
+        while start > 0 && is_above_thai_base(b.glyphs[start - 1].cp) { start -= 1 }
+        if start < i {
+            b.merge_clusters(start, i + 2)
+            b.shift(i, start)
+        }
+        if start > 0 { b.merge_clusters(start - 1, i + 2) }
+        i += 2
+    }
+}
+
+priv const JAMO_L: u32 = 16
+priv const JAMO_V: u32 = 32
+priv const JAMO_T: u32 = 64
+
+priv fn push_hangul_features(mut features: Vec<Feature>) {
+    features.push(Feature { tag: tag(b"ljmo"), mask: JAMO_L, stage: 1 })
+    features.push(Feature { tag: tag(b"vjmo"), mask: JAMO_V, stage: 1 })
+    features.push(Feature { tag: tag(b"tjmo"), mask: JAMO_T, stage: 1 })
+}
+
+priv fn is_leading_jamo(cp: u32) -> bool { cp >= 0x1100 && cp <= 0x115F || cp >= 0xA960 && cp <= 0xA97C }
+priv fn is_vowel_jamo(cp: u32) -> bool { cp >= 0x1160 && cp <= 0x11A7 || cp >= 0xD7B0 && cp <= 0xD7C6 }
+priv fn is_trailing_jamo(cp: u32) -> bool { cp >= 0x11A8 && cp <= 0x11FF || cp >= 0xD7CB && cp <= 0xD7FB }
+
+/// Joins jamo into the syllables the font has, and marks the ones left over so the font can shape them.
+priv fn arrange_jamo(d: [u8], mut f: Face, mut b: Buffer) {
+    let i: u64 = 0
+    while i + 1 < b.glyphs.len() {
+        let first = b.glyphs[i].cp
+        let composed = compose_pair(first, b.glyphs[i + 1].cp)
+        if (is_leading_jamo(first) || first >= HANGUL_S) && composed >= HANGUL_S && f.cached_glyph(d, composed) != 0 {
+            b.glyphs[i].cp = composed
+            drop_at(mut b.glyphs, i + 1)
+            continue
+        }
+        i += 1
+    }
+    i = 0
+    while i < b.glyphs.len() {
+        let g = b.glyphs[i]
+        if g.cp >= HANGUL_S && g.cp < HANGUL_S + 11172 && f.cached_glyph(d, g.cp) == 0 {
+            let parts: Vec<u32> = []
+            push_decomposed(mut parts, g.cp)
+            if parts.all({ cp => f.glyph(d, cp) != 0 }) {
+                b.glyphs[i].cp = parts[0]
+                for j in 1..parts.len() { put_at(mut b.glyphs, i + j, Glyph { cp: parts[j], ..g }) }
+            }
+        }
+        i += 1
+    }
+    place_tone_marks(d, mut f, mut b)
+    for i in 0..b.glyphs.len() {
+        let cp = b.glyphs[i].cp
+        if is_leading_jamo(cp) {
+            b.glyphs[i].mask = b.glyphs[i].mask | JAMO_L
+        } else if is_vowel_jamo(cp) || is_trailing_jamo(cp) {
+            b.glyphs[i].mask = b.glyphs[i].mask | (if is_vowel_jamo(cp) { JAMO_V } else { JAMO_T })
+            if i > 0 { b.merge_clusters(i - 1, i + 1) }
+        }
+    }
+}
+
+/// Puts Middle Korean tone marks before their syllable, or on a dotted circle when there is none.
+priv fn place_tone_marks(d: [u8], mut f: Face, mut b: Buffer) {
+    let start: u64 = 0
+    let has_syllable = false
+    let i: u64 = 0
+    while i < b.glyphs.len() {
+        let cp = b.glyphs[i].cp
+        if cp == 0x302E || cp == 0x302F {
+            let id = f.cached_glyph(d, cp)
+            let has_width = id == 0 || f.advance(d, id) != 0
+            if has_syllable {
+                if has_width {
+                    b.merge_clusters(start, i + 1)
+                    b.shift(i, start)
+                }
+            } else if f.cached_glyph(d, 0x25CC) != 0 {
+                let circle = make_glyph(0x25CC, b.glyphs[i].cluster)
+                put_at(mut b.glyphs, if has_width { i + 1 } else { i }, circle)
+                i += 1
+            }
+            has_syllable = false
+            i += 1
+            continue
+        }
+        let joins = has_syllable && (is_vowel_jamo(cp) || is_trailing_jamo(cp))
+        if !joins {
+            start = i
+            has_syllable = is_leading_jamo(cp) || cp >= HANGUL_S && cp < HANGUL_S + 11172
+        }
+        i += 1
+    }
+}

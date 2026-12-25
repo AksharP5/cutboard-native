@@ -1,0 +1,430 @@
+/// Glyph substitution (GSUB). Every function works at one position and answers where to go on, or `NO_MATCH` when
+/// nothing applied there.
+namespace typeface
+
+priv const MAX_NESTING: u32 = 64
+
+/// Runs one lookup over the whole run.
+priv fn substitute(d: [u8], f: Face, mut b: Buffer, use_: Lookup) {
+    if use_.at == 0 { return }
+    let at: u64 = 0
+    if be16(d, use_.at) == 8 || be16(d, use_.at) == 7 && be16(d, use_.at + off16(d, use_.at + 6) + 2) == 8 {
+        let left = b.glyphs.len()
+        while left > 0 {
+            left -= 1
+            if may_start(d, f, b, use_, left) { let _ = substitute_at(d, f, mut b, use_, left, 0) }
+        }
+        return
+    }
+    while at < b.glyphs.len() {
+        let next = if may_start(d, f, b, use_, at) { substitute_at(d, f, mut b, use_, at, 0) } else { NO_MATCH }
+        at = if next == NO_MATCH { at + 1 } else { next }
+    }
+}
+
+@inline
+priv fn may_start(d: [u8], f: Face, b: Buffer, use_: Lookup, at: u64) -> bool {
+    let g = b.glyphs[at]
+    g.mask & use_.mask != 0 && use_.digest.meets(Digest.of(g.id)) && is_seen(d, f, g, use_.props)
+}
+
+priv fn substitute_at(d: [u8], f: Face, mut b: Buffer, use_: Lookup, at: u64, depth: u32) -> u64 {
+    let ty = be16(d, use_.at)
+    for i in 0..off16(d, use_.at + 4) {
+        if !b.may_go_on() { return NO_MATCH }
+        let sub = use_.at + off16(d, use_.at + 6 + 2 * i)
+        let kind = ty
+        if ty == 7 {
+            kind = be16(d, sub + 2)
+            sub += off32(d, sub + 4)
+        }
+        let next = match kind {
+            1 => single_substitution(d, f, mut b, sub, at)
+            2 => multiple_substitution(d, f, mut b, sub, at)
+            3 => alternate_substitution(d, f, mut b, sub, at)
+            4 => ligature_substitution(d, f, mut b, use_, sub, at)
+            5 => apply_context(d, f, mut b, use_, sub, at, depth, false)
+            6 => apply_chain(d, f, mut b, use_, sub, at, depth, false)
+            8 => reverse_substitution(d, f, mut b, use_, sub, at)
+            _ => NO_MATCH
+        }
+        if next != NO_MATCH { return next }
+    }
+    NO_MATCH
+}
+
+/// Puts `glyph` at `at`, reading its class from the font or keeping the old one when the font has none.
+priv fn replace_glyph(d: [u8], f: Face, mut b: Buffer, at: u64, glyph: u32, class: u32, flags: u32) {
+    b.glyphs[at].id = glyph
+    // Only the last of ligating and splitting counts.
+    let kept = if flags == IS_LIGATED { b.glyphs[at].flags & ~IS_MULTIPLIED } else { b.glyphs[at].flags }
+    b.glyphs[at].flags = kept | IS_SUBSTITUTED | flags
+    if f.has_glyph_classes(d) {
+        b.glyphs[at].props = glyph_props(d, f, glyph)
+    } else if class != 0 {
+        b.glyphs[at].props = class
+    }
+}
+
+priv fn single_substitution(d: [u8], f: Face, mut b: Buffer, sub: u64, at: u64) -> u64 {
+    let glyph = b.glyphs[at].id
+    let index = coverage(d, sub + off16(d, sub + 2), glyph)
+    if index == NOT_COVERED { return NO_MATCH }
+    if be16(d, sub) == 1 {
+        replace_glyph(d, f, mut b, at, (glyph + be16(d, sub + 4)) & 0xFFFF, 0, 0)
+    } else {
+        if index >= be16(d, sub + 4) { return NO_MATCH }
+        replace_glyph(d, f, mut b, at, be16(d, sub + 6 + 2 * index.to_u64()), 0, 0)
+    }
+    at + 1
+}
+
+priv fn multiple_substitution(d: [u8], f: Face, mut b: Buffer, sub: u64, at: u64) -> u64 {
+    let index = coverage(d, sub + off16(d, sub + 2), b.glyphs[at].id)
+    if index >= be16(d, sub + 4) { return NO_MATCH }
+    let sequence = sub + off16(d, sub + 6 + 2 * index.to_u64())
+    let count = off16(d, sequence)
+    if count == 0 {
+        // The character's cluster passes to its neighbour, so that no text is left without a glyph.
+        if at + 1 < b.glyphs.len() {
+            b.merge_clusters(at, at + 2)
+        } else if at > 0 {
+            b.merge_clusters(at - 1, at + 1)
+        }
+        drop_at(mut b.glyphs, at)
+        return at
+    }
+    if count == 1 {
+        replace_glyph(d, f, mut b, at, be16(d, sequence + 2), 0, 0)
+        return at + 1
+    }
+    if b.glyphs.len() + count > b.room { return NO_MATCH }
+    let class: u32 = if b.glyphs[at].props & CLASS_LIGATURE != 0 { CLASS_BASE } else { 0 }
+    let lig_id = b.glyphs[at].lig_id
+    let original = b.glyphs[at]
+    for i in 1..count { put_at(mut b.glyphs, at + i, original) }
+    for i in 0..count {
+        // Pieces of a glyph that is already part of a ligature keep pointing at it.
+        if lig_id == 0 { b.glyphs[at + i].set_component(0, i.to_u32()) }
+        replace_glyph(d, f, mut b, at + i, be16(d, sequence + 2 + 2 * i), class, IS_MULTIPLIED)
+    }
+    at + count
+}
+
+/// Alternates are chosen by a feature's value; the features a browser turns on by itself all pick the first.
+priv fn alternate_substitution(d: [u8], f: Face, mut b: Buffer, sub: u64, at: u64) -> u64 {
+    let index = coverage(d, sub + off16(d, sub + 2), b.glyphs[at].id)
+    if index >= be16(d, sub + 4) { return NO_MATCH }
+    let set = sub + off16(d, sub + 6 + 2 * index.to_u64())
+    if be16(d, set) == 0 { return NO_MATCH }
+    replace_glyph(d, f, mut b, at, be16(d, set + 2), 0, 0)
+    at + 1
+}
+
+priv fn ligature_substitution(d: [u8], f: Face, mut b: Buffer, use_: Lookup, sub: u64, at: u64) -> u64 {
+    let index = coverage(d, sub + off16(d, sub + 2), b.glyphs[at].id)
+    if index >= be16(d, sub + 4) { return NO_MATCH }
+    let set = sub + off16(d, sub + 6 + 2 * index.to_u64())
+    for i in 0..off16(d, set) {
+        if !b.may_go_on() { return NO_MATCH }
+        let ligature = set + off16(d, set + 2 + 2 * i)
+        let count = off16(d, ligature + 2)
+        if count == 0 { continue }
+        let saved = b.matched.len()
+        b.matched.push(at)
+        let last = match_sequence(d, f, mut b, use_, at, count - 1, ligature + 4, .Glyphs, 0, true, false, false, true)
+        if last == NO_MATCH || !can_ligate(b, saved) {
+            b.matched.truncate(saved)
+            continue
+        }
+        let next = ligate(d, f, mut b, saved, be16(d, ligature))
+        b.matched.truncate(saved)
+        return next
+    }
+    NO_MATCH
+}
+
+/// Marks only ligate when they sit on the same component of the same ligature.
+priv fn can_ligate(b: Buffer, saved: u64) -> bool {
+    let first = b.glyphs[b.matched[saved]]
+    for i in saved + 1..b.matched.len() {
+        let g = b.glyphs[b.matched[i]]
+        if first.lig_id != 0 && first.component() != 0 {
+            if first.lig_id != g.lig_id || first.component() != g.component() { return false }
+        } else if g.lig_id != 0 && g.component() != 0 && g.lig_id != first.lig_id {
+            return false
+        }
+    }
+    true
+}
+
+/// Replaces the glyphs recorded from `saved` on by one, renumbering the marks between and after them so each
+/// keeps its component.
+priv fn ligate(d: [u8], f: Face, mut b: Buffer, saved: u64, glyph: u32) -> u64 {
+    let count = b.matched.len() - saved
+    let start = b.matched[saved]
+    if count == 1 {
+        replace_glyph(d, f, mut b, start, glyph, 0, 0)
+        return start + 1
+    }
+    let end = b.matched[b.matched.len() - 1] + 1
+    b.merge_clusters(start, end)
+    let all_marks = true
+    let total: u32 = 0
+    for i in saved..b.matched.len() {
+        let g = b.glyphs[b.matched[i]]
+        total += g.component_count()
+        if i > saved && !g.is_mark() { all_marks = false }
+    }
+    let first = b.glyphs[start]
+    let is_mark_ligature = all_marks && first.is_mark()
+    let is_ligature = !(all_marks && (first.is_mark() || first.props & CLASS_BASE != 0))
+    let lig_id = if is_ligature { b.next_ligature() } else { 0 }
+    let last_id = first.lig_id
+    let last_count = first.component_count()
+    let so_far = last_count
+    if is_ligature {
+        b.glyphs[start].lig_id = lig_id
+        b.glyphs[start].lig_comp = total
+        b.glyphs[start].flags = (b.glyphs[start].flags | IS_LIGATURE_BASE) & ~IS_UNICODE_MARK
+    }
+    replace_glyph(d, f, mut b, start, glyph, if is_ligature { CLASS_LIGATURE } else { 0 }, IS_LIGATED)
+    let write = start + 1
+    let read = start + 1
+    for i in saved + 1..b.matched.len() {
+        while read < b.matched[i] {
+            b.glyphs[write] = b.glyphs[read]
+            if is_ligature {
+                let component = if b.glyphs[write].component() == 0 { last_count } else { b.glyphs[write].component() }
+                b.glyphs[write].set_component(lig_id, so_far - last_count + std.num.min(component, last_count))
+            }
+            write += 1
+            read += 1
+        }
+        last_id = b.glyphs[read].lig_id
+        last_count = b.glyphs[read].component_count()
+        so_far += last_count
+        read += 1
+    }
+    let next = write
+    while read < b.glyphs.len() {
+        b.glyphs[write] = b.glyphs[read]
+        write += 1
+        read += 1
+    }
+    b.glyphs.truncate(write)
+    if !is_mark_ligature && last_id != 0 {
+        for i in next..b.glyphs.len() {
+            let component = b.glyphs[i].component()
+            if b.glyphs[i].lig_id != last_id || component == 0 { break }
+            b.glyphs[i].set_component(lig_id, so_far - last_count + std.num.min(component, last_count))
+        }
+    }
+    next
+}
+
+priv fn reverse_substitution(d: [u8], f: Face, mut b: Buffer, use_: Lookup, sub: u64, at: u64) -> u64 {
+    let index = coverage(d, sub + off16(d, sub + 2), b.glyphs[at].id)
+    if index == NOT_COVERED { return NO_MATCH }
+    let before = off16(d, sub + 4)
+    let ahead = sub + 6 + 2 * before
+    let after = off16(d, ahead)
+    let glyphs = ahead + 2 + 2 * after
+    if index >= be16(d, glyphs) { return NO_MATCH }
+    if match_sequence(d, f, mut b, use_, at, before, sub + 6, .Coverages, sub, false, true, false, false) == NO_MATCH {
+        return NO_MATCH
+    }
+    if match_sequence(d, f, mut b, use_, at, after, ahead + 2, .Coverages, sub, true, true, false, false) == NO_MATCH {
+        return NO_MATCH
+    }
+    replace_glyph(d, f, mut b, at, be16(d, glyphs + 2 + 2 * index.to_u64()), 0, 0)
+    at + 1
+}
+
+/// Contextual lookups (GSUB 5, GPOS 7).
+priv fn apply_context(
+    d: [u8], f: Face, mut b: Buffer, use_: Lookup, sub: u64, at: u64, depth: u32, is_gpos: bool,
+) -> u64 {
+    let format = be16(d, sub)
+    if format == 3 {
+        let count = off16(d, sub + 2)
+        if count == 0 || !covers(d, sub + off16(d, sub + 6), b.glyphs[at].id) { return NO_MATCH }
+        let records = sub + 6 + 2 * count
+        return apply_rule(d, f, mut b, use_, at, depth, is_gpos, Rule {
+            kind: .Coverages, input: sub + 8, input_count: count, input_base: sub, records, record_count: off16(d, sub + 4),
+        })
+    }
+    let index = coverage(d, sub + off16(d, sub + 2), b.glyphs[at].id)
+    if index == NOT_COVERED { return NO_MATCH }
+    let classes = sub + off16(d, sub + 4)
+    let list = if format == 1 { sub + 4 } else { sub + 6 }
+    if format == 2 { index = class_of(d, classes, b.glyphs[at].id) }
+    if index >= be16(d, list) { return NO_MATCH }
+    let set_offset = off16(d, list + 2 + 2 * index.to_u64())
+    if set_offset == 0 { return NO_MATCH }
+    let set = sub + set_offset
+    for i in 0..off16(d, set) {
+        if !b.may_go_on() { return NO_MATCH }
+        let rule = set + off16(d, set + 2 + 2 * i)
+        let count = off16(d, rule)
+        if count == 0 { continue }
+        let next = apply_rule(d, f, mut b, use_, at, depth, is_gpos, Rule {
+            kind: if format == 1 { .Glyphs } else { .Classes }
+            input: rule + 4
+            input_count: count
+            input_base: classes
+            records: rule + 4 + 2 * (count - 1)
+            record_count: off16(d, rule + 2)
+        })
+        if next != NO_MATCH { return next }
+    }
+    NO_MATCH
+}
+
+/// Chained contextual lookups (GSUB 6, GPOS 8).
+priv fn apply_chain(
+    d: [u8], f: Face, mut b: Buffer, use_: Lookup, sub: u64, at: u64, depth: u32, is_gpos: bool,
+) -> u64 {
+    let format = be16(d, sub)
+    if format == 3 {
+        let before_count = off16(d, sub + 2)
+        let input = sub + 4 + 2 * before_count
+        let input_count = off16(d, input)
+        if input_count == 0 || !covers(d, sub + off16(d, input + 2), b.glyphs[at].id) { return NO_MATCH }
+        let after = input + 2 + 2 * input_count
+        let after_count = off16(d, after)
+        let records = after + 2 + 2 * after_count
+        return apply_rule(d, f, mut b, use_, at, depth, is_gpos, Rule {
+            kind: .Coverages, before: sub + 4, before_count, before_base: sub, input: input + 4, input_count, input_base: sub
+            after: after + 2, after_count, after_base: sub, records: records + 2, record_count: off16(d, records)
+        })
+    }
+    let index = coverage(d, sub + off16(d, sub + 2), b.glyphs[at].id)
+    if index == NOT_COVERED { return NO_MATCH }
+    let input_classes = sub + off16(d, sub + 6)
+    let list = if format == 1 { sub + 4 } else { sub + 10 }
+    if format == 2 { index = class_of(d, input_classes, b.glyphs[at].id) }
+    if index >= be16(d, list) { return NO_MATCH }
+    let set_offset = off16(d, list + 2 + 2 * index.to_u64())
+    if set_offset == 0 { return NO_MATCH }
+    let set = sub + set_offset
+    for i in 0..off16(d, set) {
+        if !b.may_go_on() { return NO_MATCH }
+        let rule = set + off16(d, set + 2 + 2 * i)
+        let before_count = off16(d, rule)
+        let input = rule + 2 + 2 * before_count
+        let input_count = off16(d, input)
+        if input_count == 0 { continue }
+        let after = input + 2 + 2 * (input_count - 1)
+        let after_count = off16(d, after)
+        let records = after + 2 + 2 * after_count
+        let next = apply_rule(d, f, mut b, use_, at, depth, is_gpos, Rule {
+            kind: if format == 1 { .Glyphs } else { .Classes }
+            before: rule + 2
+            before_count
+            before_base: sub + off16(d, sub + 4)
+            input: input + 2
+            input_count
+            input_base: input_classes
+            after: after + 2
+            after_count
+            after_base: sub + off16(d, sub + 8)
+            records: records + 2
+            record_count: off16(d, records)
+        })
+        if next != NO_MATCH { return next }
+    }
+    NO_MATCH
+}
+
+/// One contextual rule: the glyphs before, in and after the match, and the lookups to run inside it.
+@derive(Copy)
+priv struct Rule {
+    kind: SequenceKind
+    before: u64 = 0
+    before_count: u64 = 0
+    before_base: u64 = 0
+    /// The input sequence without its first glyph, which the caller has matched.
+    input: u64
+    input_count: u64
+    input_base: u64
+    after: u64 = 0
+    after_count: u64 = 0
+    after_base: u64 = 0
+    records: u64
+    record_count: u64
+}
+
+priv fn apply_rule(
+    d: [u8], f: Face, mut b: Buffer, use_: Lookup, at: u64, depth: u32, is_gpos: bool, rule: Rule,
+) -> u64 {
+    let saved = b.matched.len()
+    b.matched.push(at)
+    let last = match_sequence(
+        d, f, mut b, use_, at, rule.input_count - 1, rule.input, rule.kind, rule.input_base, true, false, is_gpos, true,
+    )
+    let fits = last != NO_MATCH
+        && match_sequence(
+            d, f, mut b, use_, last, rule.after_count, rule.after, rule.kind, rule.after_base, true, true, is_gpos, false,
+        ) != NO_MATCH
+        && match_sequence(
+            d, f, mut b, use_, at, rule.before_count, rule.before, rule.kind, rule.before_base, false, true, is_gpos, false,
+        ) != NO_MATCH
+    if !fits {
+        b.matched.truncate(saved)
+        return NO_MATCH
+    }
+    let end = apply_nested(d, f, mut b, use_, saved, last + 1, depth, is_gpos, rule)
+    b.matched.truncate(saved)
+    end
+}
+
+/// Runs a rule's lookups, keeping the matched positions right as glyphs come and go.
+priv fn apply_nested(
+    d: [u8], f: Face, mut b: Buffer, use_: Lookup, saved: u64, match_end: u64, depth: u32, is_gpos: bool, rule: Rule,
+) -> u64 {
+    if depth >= MAX_NESTING { return match_end }
+    let table = if is_gpos { f.gpos.at } else { f.gsub.at }
+    let end = match_end
+    for i in 0..rule.record_count {
+        if !b.may_go_on() { return end }
+        let which = off16(d, rule.records + 4 * i)
+        let count = b.matched.len() - saved
+        if which >= count { continue }
+        let at = b.matched[saved + which]
+        let length = b.glyphs.len()
+        if at >= length { continue }
+        let nested = Lookup {
+            manual_zwj: use_.manual_zwj, manual_zwnj: use_.manual_zwnj, per_syllable: use_.per_syllable,
+            ..read_lookup(d, table, be16(d, rule.records + 4 * i + 2), use_.mask)
+        }
+        if nested.at == 0 || !is_seen(d, f, b.glyphs[at], nested.props) { continue }
+        let next = if is_gpos {
+            position_at(d, f, mut b, nested, at, depth + 1)
+        } else {
+            substitute_at(d, f, mut b, nested, at, depth + 1)
+        }
+        if next == NO_MATCH || b.glyphs.len() == length { continue }
+        if b.glyphs.len() > length {
+            let grown = b.glyphs.len() - length
+            end += grown
+            for j in saved + which + 1..b.matched.len() { b.matched[j] += grown }
+            for j in 1..grown + 1 { put_at(mut b.matched, saved + which + j, at + j) }
+        } else {
+            let lost = length - b.glyphs.len()
+            // Taking away more than was matched ahead ends the match where the lookup stood.
+            if end < lost + at {
+                lost = if end > at { end - at } else { 0 }
+                end = at
+            } else {
+                end -= lost
+            }
+            let removable = std.num.min(lost, b.matched.len() - saved - which - 1)
+            for _ in 0..removable { drop_at(mut b.matched, saved + which + 1) }
+            for j in saved + which + 1..b.matched.len() {
+                b.matched[j] = if b.matched[j] > lost { b.matched[j] - lost } else { 0 }
+            }
+        }
+    }
+    end
+}

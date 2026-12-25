@@ -1,0 +1,351 @@
+/// Positions, bounds and texts of what Pele drew. Port of the converter's `pele/svg.ts`; edge routes are in `routes.blood`.
+namespace mermaid
+
+/// A box: `x` and `y` are its top left corner.
+@derive(Copy, Eq)
+pub struct Area { pub x: f64, pub y: f64, pub width: f64, pub height: f64 }
+
+fn Area.center(a: Area) -> geo.Point { geo.Point { x: a.x + a.width / 2.0, y: a.y + a.height / 2.0 } }
+
+priv fn number_or_zero(text: str) -> f64 {
+    let x = to_number(text)
+    if x.is_nan() { 0.0 } else { x }
+}
+
+/// `getOffset`: the `translate()` transforms of an element and what it is in, up to `root`.
+fn Svg.offset(s: Svg, element: u64, root: u64 = 0) -> geo.Point {
+    let x = 0.0
+    let y = 0.0
+    let node = element
+    while node != NONE && node != root {
+        let transform = s.attr(node, "transform")
+        if transform.contains("translate(") {
+            if rx("translate\\(\\s*([^\\s,)]+)(?:[\\s,]+([^\\s,)]+))?\\s*\\)").find(transform) is .Some(m) {
+                x += number_or_zero(m.text(transform, 1))
+                y += number_or_zero(m.text(transform, 2))
+            }
+        }
+        node = s.nodes[node].parent
+    }
+    geo.Point { x, y }
+}
+
+/// `getRotatedAncestor`: the nearest element around this one (or itself) that is turned, and by how many degrees.
+fn Svg.rotated(s: Svg, element: u64) -> Option<(u64, f64)> {
+    let node = element
+    while node != NONE && node != 0 {
+        let transform = s.attr(node, "transform")
+        if rx("rotate\\(\\s*([^\\s,)]+)").find(transform) is .Some(m) {
+            let degrees = to_number(m.text(transform, 1))
+            if !degrees.is_nan() && degrees != 0.0 { return .Some((node, degrees)) }
+        }
+        node = s.nodes[node].parent
+    }
+    .None
+}
+
+@derive(Copy)
+struct Arc { rx: f64, ry: f64, rotation: f64, large: bool, sweep: bool }
+
+/// A drawing command with absolute points; `command` is its letter in upper case.
+struct Segment { command: u8, points: Vec<geo.Point>, arc: Option<Arc> = .None }
+
+fn Segment.last(g: Segment) -> geo.Point { g.points[g.points.len() - 1] }
+
+/// The commands and numbers of a path, in the converter's own reading: numbers without a sign or space between them run on.
+priv fn path_tokens(d: str) -> Vec<str> {
+    let b: [u8] = d
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if is_letter(b[i]) {
+            out.push(d[i..i + 1].clone())
+            i += 1
+            continue
+        }
+        let k = i
+        if b[k] == '-' { k += 1 }
+        let whole = k
+        while is_digit(at(b, k)) { k += 1 }
+        if k > whole {
+            if at(b, k) == '.' { k += 1 }
+            while is_digit(at(b, k)) { k += 1 }
+        } else if at(b, k) == '.' && is_digit(at(b, k + 1)) {
+            k += 1
+            while is_digit(at(b, k)) { k += 1 }
+        } else {
+            i += 1
+            continue
+        }
+        if at(b, k) | 32 == 'e' {
+            let e = k + 1
+            if at(b, e) == '-' || at(b, e) == '+' { e += 1 }
+            if is_digit(at(b, e)) {
+                k = e
+                while is_digit(at(b, k)) { k += 1 }
+            }
+        }
+        out.push(d[i..k].clone())
+        i = k
+    }
+    out
+}
+
+struct PathReader { tokens: Vec<str>, at: u64 = 0, current: geo.Point, relative: bool = false }
+
+fn PathReader.next(mut r: PathReader) -> f64 {
+    r.at += 1
+    if r.at > r.tokens.len() { std.f64.NAN } else { to_number(r.tokens[r.at - 1]) }
+}
+
+fn PathReader.point(mut r: PathReader) -> geo.Point {
+    let x = r.next()
+    let y = r.next()
+    if r.relative { geo.Point { x: r.current.x + x, y: r.current.y + y } } else { geo.Point { x, y } }
+}
+
+/// `parsePath`.
+priv fn parse_path(d: str) -> Vec<Segment> {
+    let r = PathReader { tokens: path_tokens(d), current: geo.Point { x: 0.0, y: 0.0 } }
+    let out: Vec<Segment> = []
+    let command: u8 = 0
+    let start = r.current
+    while r.at < r.tokens.len() {
+        let c = at(r.tokens[r.at], 0)
+        if is_letter(c) {
+            command = c
+            r.at += 1
+        } else if command == 0 || command | 32 == 'z' {
+            break
+        }
+        r.relative = command >= 'a'
+        let kind = command & 0xdf
+        let g = Segment { command: kind, points: [] }
+        match kind {
+            'M' | 'L' | 'T' => g.points.push(r.point())
+            'H' => {
+                let x = r.next()
+                g.points.push(geo.Point { x: if r.relative { r.current.x + x } else { x }, y: r.current.y })
+            }
+            'V' => {
+                let y = r.next()
+                g.points.push(geo.Point { x: r.current.x, y: if r.relative { r.current.y + y } else { y } })
+            }
+            'C' => for _ in 0..3 { g.points.push(r.point()) }
+            'S' | 'Q' => for _ in 0..2 { g.points.push(r.point()) }
+            'A' => {
+                let rx = r.next()
+                let ry = r.next()
+                let rotation = r.next()
+                let large = r.next() != 0.0
+                let sweep = r.next() != 0.0
+                g.arc = .Some(Arc { rx, ry, rotation, large, sweep })
+                g.points.push(r.point())
+            }
+            _ => g.points.push(start)
+        }
+        for p in g.points { if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) { return out } }
+        r.current = g.last()
+        if kind == 'M' {
+            start = r.current
+            command = if r.relative { 'l' } else { 'L' }
+        }
+        out.push(move g)
+    }
+    out
+}
+
+/// `unionBounds`.
+priv fn union_bounds(points: [geo.Point]) -> Option<Area> {
+    if points.is_empty() { return .None }
+    let x1 = std.f64.INFINITY
+    let y1 = std.f64.INFINITY
+    let x2 = std.f64.NEG_INFINITY
+    let y2 = std.f64.NEG_INFINITY
+    for p in points {
+        x1 = geo.js.min(x1, p.x)
+        y1 = geo.js.min(y1, p.y)
+        x2 = geo.js.max(x2, p.x)
+        y2 = geo.js.max(y2, p.y)
+    }
+    .Some(Area { x: x1, y: y1, width: x2 - x1, height: y2 - y1 })
+}
+
+const ARC_SAMPLES: u64 = 24
+
+/// `sampleArc`: points along an arc, which bulges past its ends.
+priv fn arc_points(start: geo.Point, end: geo.Point, arc: Arc) -> Vec<geo.Point> {
+    let out: Vec<geo.Point> = []
+    if arc.rx == 0.0 || arc.ry == 0.0 { return out }
+    let phi = arc.rotation * std.f64.PI / 180.0
+    let cos = geo.js.cos(phi)
+    let sin = geo.js.sin(phi)
+    let dx = (start.x - end.x) / 2.0
+    let dy = (start.y - end.y) / 2.0
+    let x1 = cos * dx + sin * dy
+    let y1 = -sin * dx + cos * dy
+    let lambda = x1 * x1 / (arc.rx * arc.rx) + y1 * y1 / (arc.ry * arc.ry)
+    let scale = geo.js.max(1.0, lambda.sqrt())
+    let rx = arc.rx.abs() * scale
+    let ry = arc.ry.abs() * scale
+    let inner = geo.js.max(0.0, (rx * rx * ry * ry - rx * rx * y1 * y1 - ry * ry * x1 * x1) / (rx * rx * y1 * y1 + ry * ry * x1 * x1))
+    let coefficient = (if arc.large != arc.sweep { 1.0 } else { -1.0 }) * inner.sqrt()
+    let cx1 = coefficient * rx * y1 / ry
+    let cy1 = -coefficient * ry * x1 / rx
+    let cx = cos * cx1 - sin * cy1 + (start.x + end.x) / 2.0
+    let cy = sin * cx1 + cos * cy1 + (start.y + end.y) / 2.0
+    let theta = geo.js.atan2((y1 - cy1) / ry, (x1 - cx1) / rx)
+    let delta = geo.js.atan2((-y1 - cy1) / ry, (-x1 - cx1) / rx) - theta
+    if arc.sweep && delta < 0.0 {
+        delta += std.f64.PI * 2.0
+    } else if !arc.sweep && delta > 0.0 {
+        delta -= std.f64.PI * 2.0
+    }
+    for i in 0..ARC_SAMPLES + 1 {
+        let t = theta + delta * i.to_f64() / ARC_SAMPLES.to_f64()
+        out.push(geo.Point { x: cx + rx * cos * geo.js.cos(t) - ry * sin * geo.js.sin(t), y: cy + rx * sin * geo.js.cos(t) + ry * cos * geo.js.sin(t) })
+    }
+    out
+}
+
+/// `getShapeExtents`: points that bound a shape, before any transform.
+fn Svg.extents(s: Svg, element: u64) -> Vec<geo.Point> {
+    let out: Vec<geo.Point> = []
+    match s.tag(element) {
+        "rect" | "image" => {
+            let x = s.number(element, "x")
+            let y = s.number(element, "y")
+            out.push(geo.Point { x, y })
+            out.push(geo.Point { x: x + s.number(element, "width"), y: y + s.number(element, "height") })
+        }
+        "circle" | "ellipse" => {
+            let cx = s.number(element, "cx")
+            let cy = s.number(element, "cy")
+            let round = s.has(element, "r")
+            let rx = s.number(element, if round { "r" } else { "rx" })
+            let ry = s.number(element, if round { "r" } else { "ry" })
+            out.push(geo.Point { x: cx - rx, y: cy - ry })
+            out.push(geo.Point { x: cx + rx, y: cy + ry })
+        }
+        "polygon" | "polyline" => {
+            let coords: Vec<f64> = []
+            for word in rx("[\\s,]+").split(s.attr(element, "points")) { if !word.is_empty() { coords.push(to_number(word)) } }
+            for i in 0..coords.len() / 2 { out.push(geo.Point { x: coords[2 * i], y: coords[2 * i + 1] }) }
+        }
+        "path" => {
+            let current = geo.Point { x: 0.0, y: 0.0 }
+            for g in parse_path(s.attr(element, "d")) {
+                let start = current
+                current = g.last()
+                if g.arc is .Some(arc) { for p in arc_points(start, current, arc) { out.push(p) } }
+                for p in g.points { out.push(p) }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+const SHAPE_TAGS: str = "rect, circle, ellipse, polygon, polyline, path, image"
+
+/// `getShapeBounds`: bounds of a shape, or of the shapes in a group, texts left out.
+fn Svg.bounds(s: Svg, group: u64) -> Option<Area> {
+    if group == NONE { return .None }
+    let shapes: Vec<u64> = if contains_text(split(SHAPE_TAGS, ", "), s.tag(group)) { [group] } else { s.all(group, SHAPE_TAGS) }
+    let points: Vec<geo.Point> = []
+    for element in shapes {
+        let offset = s.offset(element)
+        for p in s.extents(element) { points.push(geo.Point { x: p.x + offset.x, y: p.y + offset.y }) }
+    }
+    union_bounds(points)
+}
+
+/// `getFontSize`: as set on an element or what it is in.
+fn Svg.font_size(s: Svg, element: u64) -> f64 {
+    let node = element
+    while node != NONE && node != 0 {
+        let size = s.number(node, "font-size")
+        if size != 0.0 { return size }
+        node = s.nodes[node].parent
+    }
+    s.size
+}
+
+/// `getTextLines`: the lines Pele broke a text into; a line starts at each `tspan` with a position.
+fn Svg.text_lines(s: Svg, text: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if text == NONE { return out }
+    let spans = s.all(text, "tspan")
+    if spans.is_empty() { return [s.text(text)] }
+    for span in spans {
+        if s.has(span, "y") || out.is_empty() { out.push("") }
+        out[out.len() - 1].push(s.text(span))
+    }
+    out
+}
+
+/// Text on the canvas, in the box Excalidraw gives it.
+pub struct DrawnText {
+    pub text: str
+    pub x: f64
+    pub y: f64
+    pub height: f64
+    pub font_size: f64
+    pub align: model.TextAlign
+    /// The color a style gave it, empty for none.
+    pub color: str = ""
+    pub angle: f64 = 0.0
+    pub width: Option<f64> = .None
+    pub id: str = ""
+    pub group: str = ""
+}
+
+/// `getTextBlock` and `toText`: where Pele drew a text, in the coordinates of `root`.
+fn Svg.text_block(s: Svg, text: u64, root: u64 = 0) -> DrawnText {
+    let offset = s.offset(text, root)
+    let size = s.font_size(text)
+    let anchor_x = 0.0
+    let top = std.f64.INFINITY
+    let bottom = std.f64.NEG_INFINITY
+    let placed: Vec<u64> = [text]
+    for span in s.all(text, "tspan") { placed.push(span) }
+    for node in placed {
+        if !s.has(node, "y") { continue }
+        if top == std.f64.INFINITY { anchor_x = s.number(node, "x") }
+        let y = s.number(node, "y")
+        top = geo.js.min(top, y)
+        bottom = geo.js.max(bottom, y)
+    }
+    let lines = s.text_lines(text)
+    let middle = if top == std.f64.INFINITY { 0.0 } else { (top + bottom) / 2.0 - 0.35 * size }
+    let height = lines.len().to_f64() * size * 1.25
+    let align: model.TextAlign = match s.attr(text, "text-anchor") {
+        "middle" => .Center
+        "end" => .Right
+        _ => .Left
+    }
+    DrawnText { text: join(lines, "\n"), x: anchor_x + offset.x, y: middle - height / 2.0 + offset.y, height, font_size: size, align, color: s.style_color(text, "fill") }
+}
+
+/// `getStyleValue`: a property of an element's inline style, empty when it isn't set.
+fn Svg.style(s: Svg, element: u64, property: str) -> str {
+    for d in css_declarations(s.attr(element, "style")) { if d.prop == property { return d.value.clone() } }
+    ""
+}
+
+/// `getStyleColor`: a color from an inline style that Excalidraw can use.
+fn Svg.style_color(s: Svg, element: u64, property: str) -> str {
+    let value = s.style(element, property)
+    if !value.is_empty() && is_usable_color(value) { value } else { "" }
+}
+
+/// `withPeleLineBreaks`: a label's text, broken where Pele wrapped it.
+fn Svg.wrapped_text(s: Svg, text: str, label: u64) -> str {
+    let lines = s.text_lines(label)
+    let spaces = rx("\\s+")
+    if lines.len() > split(text, "\n").len() && trim(spaces.replace_all(join(lines, " "), " ")) == trim(spaces.replace_all(text, " ")) {
+        join(lines, "\n")
+    } else {
+        text[..].clone()
+    }
+}

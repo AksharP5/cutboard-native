@@ -1,0 +1,102 @@
+/// Growing and walking flowcharts with Cmd or Ctrl, Alt and the arrow keys. Port of `App.flowchart.ts`.
+namespace editor
+
+pub struct Flowchart {
+    /// Its `pending_nodes` are shown until the release of the key adds them. They are not in the scene.
+    pub creator: shape.FlowChartCreator
+    /// Alt went from node to node, which its release makes one step of undo.
+    priv is_exploring: bool = false
+}
+
+pub fn Flowchart.new() -> Flowchart { Flowchart { creator: std.Default.default() } }
+
+/// `isCreatingChart`: nodes are shown that the release of the key will add.
+pub fn Flowchart.is_creating(f: Flowchart) -> bool { f.creator.is_creating_chart }
+
+/// `handleKeyEvent`, for presses and releases. `true` when the key was used up.
+pub fn flowchart_key(mut e: Editor, key: Key) -> bool {
+    if !key.down { return flowchart_key_up(mut e, key.mods) }
+    if key.key == "Escape" && e.flowchart.is_creating() {
+        let _ = e.flowchart.creator.finish()
+        return true
+    }
+    let direction: shape.LinkDirection = match key.key {
+        "ArrowUp" => .Up
+        "ArrowDown" => .Down
+        "ArrowRight" => .Right
+        "ArrowLeft" => .Left
+        _ => return false
+    }
+    let selected = e.selection()
+    if key.mods.command() && !key.mods.shift {
+        if selected.len() == 1 && e.scene.elements[selected[0]].is_flowchart_node() {
+            e.flowchart.creator.create_nodes(mut e.scene, selected[0], e.state, direction)
+        }
+        if e.flowchart.creator.pending_nodes.len() > 0 {
+            let b = geo.Bounds.EMPTY
+            for x in e.flowchart.creator.pending_nodes { b = b.union(shape.get_element_bounds(x, e.scene)) }
+            reveal_if_hidden(mut e, b)
+        }
+        return true
+    }
+    if !key.mods.alt || selected.len() != 1 { return false }
+    if shape.explore_flowchart(e.scene, selected[0], direction) is .Some(next) {
+        e.flowchart.is_exploring = true
+        select_and_reveal(mut e, next)
+    }
+    true
+}
+
+/// Letting go of a modifier ends what it did.
+priv fn flowchart_key_up(mut e: Editor, mods: Mods) -> bool {
+    let has_explored = !mods.alt && e.flowchart.is_exploring
+    if has_explored { e.flowchart.is_exploring = false }
+    if mods.command() || !e.flowchart.is_creating() {
+        if has_explored { e.store.schedule_capture() }
+        return has_explored
+    }
+    let nodes = e.flowchart.creator.finish()
+    let first: Option<str> = if nodes.is_empty() { .None } else { .Some(nodes[0].id.clone()) }
+    insert_new_elements(mut e, move nodes)
+    if e.find(first) is .Some(i) { select_and_reveal(mut e, i) }
+    e.store.schedule_capture()
+    true
+}
+
+/// `insertNewElements`: on top, or among the children of their frame.
+priv fn insert_new_elements(mut e: Editor, move elements: Vec<model.Element>) {
+    let chunk: Vec<model.Element> = []
+    for x in move elements {
+        if chunk.len() > 0 { if chunk[0].frame_id != x.frame_id { insert_chunk(mut e, std.mem.take(mut chunk)) } }
+        chunk.push(move x)
+    }
+    if chunk.len() > 0 { insert_chunk(mut e, move chunk) }
+}
+
+priv fn insert_chunk(mut e: Editor, move chunk: Vec<model.Element>) {
+    let index: Option<u64> = .None
+    if chunk[0].frame_id is .Some(id) {
+        let all = [i for i in 0..e.scene.elements.len()]
+        index = shape.get_frame_children_insertion_index(e.scene, all, id)
+    }
+    e.scene.insert_elements_at_index(move chunk, index)
+}
+
+priv fn select_and_reveal(mut e: Editor, i: u64) {
+    e.state.selected_element_ids.clear()
+    e.state.selected_element_ids.insert(e.scene.elements[i].id.clone())
+    reveal_if_hidden(mut e, shape.get_element_bounds(e.scene.elements[i], e.scene))
+}
+
+/// `revealIfHidden`: brings the box into the part of the canvas that no panel covers, unless it is there.
+priv fn reveal_if_hidden(mut e: Editor, b: geo.Bounds) {
+    let s = e.state
+    let i = e.ui_offsets()
+    let top_left = s.to_scene(s.offset_left + i.left, s.offset_top + i.top)
+    let bottom_right = s.to_scene(s.offset_left + s.width - i.right, s.offset_top + s.height - i.bottom)
+    if b.x1 >= top_left.x && b.y1 >= top_left.y && b.x2 <= bottom_right.x && b.y2 <= bottom_right.y { return }
+    e.set_viewport(SetViewport { target: .Area(b), fit: .ScaleDown, animation: .Some(300.0), offsets: i })
+}
+
+/// `clear`.
+pub fn flowchart_clear(mut e: Editor) { e.flowchart = Flowchart.new() }

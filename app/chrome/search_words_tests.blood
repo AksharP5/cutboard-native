@@ -1,0 +1,27 @@
+/// How what is typed is compared with names, against upstream (`oracle/chrome-search.ts`).
+namespace chrome
+
+test "searching finds what upstream finds" { provide { std.sys.SystemFs } {
+    let source = std.sys.Fs.read_text("app/chrome/fixtures/search.json")?
+    let all = std.json.Cursor.new(source)
+    let off = ""
+    let plain = all.field("plain")?
+    while plain.next_elem()? is .Some(c) {
+        let text = c.index(0)?.as_str()?
+        let expected = c.index(1)?.as_str()?
+        if deburr(text) != expected { off.push("\n'$text' is '${deburr(text)}' and not '$expected'") }
+    }
+    let compared: u64 = 0
+    let matches = all.field("matches")?
+    while matches.next_elem()? is .Some(c) {
+        let pattern = c.field("pattern")?.as_str()?
+        let text = c.field("text")?.as_str()?
+        let expected = c.field("score")?.as_str()?
+        let score = fuzzy_score(pattern, text)
+        let ours = if score is .Some(n) { if n == std.f64.INFINITY { "Infinity" } else { "${n.to_u64()}" } } else { "none" }
+        if ours != expected { off.push("\n'$pattern' in '$text' is $ours and not $expected") }
+        compared += 1
+    }
+    assert off == ""
+    assert compared > 300
+} }

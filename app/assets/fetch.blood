@@ -1,0 +1,57 @@
+/// Downloads from public addresses only, whatever a page or an agent says: neither the first address nor one it is
+/// sent on to may be on this computer or in its network.
+namespace assets
+
+pub const LARGEST_ASSET: u64 = 20 * 1024 * 1024
+priv const PATIENCE: http.ClientTimeout = http.ClientTimeout { total_ms: 20_000 }
+priv const MOST_REDIRECTS: u64 = 5
+
+/// `url` is where the bytes came from in the end.
+pub struct Fetched { pub bytes: Vec<u8>, pub url: str }
+
+/// Relies on its `http.Client` to refuse names that lead to private addresses, as `http.ClientFetch` does.
+pub fn fetch_public(address: str, accept: str = "image/*", most: u64 = LARGEST_ASSET) -> Fetched needs { http.Client } fails { Refusal } {
+    let url = parse_public(address)?
+    for _ in 0..MOST_REDIRECTS + 1 {
+        let text = http.url_text(url)
+        let request = http.ClientRequest.get(text).with_timeout(PATIENCE).with_max_response_bytes(most).with_header("Accept", accept) catch { _ => fail refusal("DOWNLOAD_FAILED", "The request can't be sent.") }
+        let answer = try http.Client.execute(request)
+        let response = match move answer {
+            .Ok(r) => move r
+            .Err(why) => fail download_problem(why, most)
+        }
+        if http.is_redirect(response.status) {
+            let to = response.headers.get("location") ?? break
+            let next = http.resolve_location(url, to) catch { _ => fail not_public() }
+            url = parse_public(http.url_text(next))?
+            continue
+        }
+        if response.status < 200 || response.status >= 300 { fail refusal(if response.status == 404 { "NOT_FOUND" } else { "DOWNLOAD_FAILED" }, "Asset source returned HTTP ${response.status}.") }
+        return Fetched { bytes: move response.body, url: text }
+    }
+    fail refusal("DOWNLOAD_FAILED", "Asset URL redirected too many times.")
+}
+
+priv fn not_public() -> Refusal { refusal("PRIVATE_ADDRESS", "Asset URLs must use public HTTP or HTTPS services.") }
+priv fn is_private() -> Refusal { refusal("PRIVATE_ADDRESS", "Private asset URLs are not allowed.") }
+
+priv fn parse_public(address: str) -> http.Url fails { Refusal } {
+    let url = http.parse_url(address) catch { _ => fail not_public() }
+    let host = url.host.lower()
+    if host == "localhost" || host.ends_with(".localhost") || url.port != 80 && url.port != 443 && url.port != 0 { fail not_public() }
+    let literal = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host }
+    if http.is_private(literal) { fail is_private() }
+    url
+}
+
+priv fn download_problem(why: http.ClientError, most: u64) -> Refusal {
+    match why {
+        .Response { kind: .BodyTooLarge { .. }, .. } => refusal("DOWNLOAD_FAILED", "Asset response exceeds $most bytes.")
+        .Request { kind: .Cancelled, .. } => refusal("CANCELLED", "The download was cancelled.")
+        .Request { kind: .Timeout { .. }, .. } => refusal("DOWNLOAD_FAILED", "The source did not answer in time.")
+        _ => {
+            let text = "$why"
+            if text.contains("private address") { is_private() } else { refusal("DOWNLOAD_FAILED", text) }
+        }
+    }
+}

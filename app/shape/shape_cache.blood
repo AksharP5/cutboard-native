@@ -1,0 +1,144 @@
+/// `ShapeCache` of `element/src/shape.ts`. Upstream hands the shape of a moved element on to its new version
+/// (`inherit`); here `shape_key` recognises that nothing drawn changed.
+namespace shape
+
+/// A running 64-bit hash of what a drawing depends on.
+pub struct KeyHash { pub state: u64 = 0x51_7c_c1_b7_27_22_0a_95 }
+
+@inline
+pub fn KeyHash.word(mut h: KeyHash, x: u64) { h.state = std.hash.wymix(h.state ^ x, 0x9e37_79b9_7f4a_7c15) }
+@inline
+pub fn KeyHash.num(mut h: KeyHash, x: f64) { h.word(x.to_bits()) }
+@inline
+pub fn KeyHash.flag(mut h: KeyHash, x: bool) { h.word(if x { 1 } else { 2 }) }
+pub fn KeyHash.text(mut h: KeyHash, x: str) {
+    h.word(x.len())
+    h.word(std.hash.wyhash(x, h.state))
+}
+
+priv fn arrowhead_number(head: Option<model.Arrowhead>) -> u64 {
+    let .Some(a) = head else { return 0 }
+    match a {
+        .Arrow => 1
+        .Bar => 2
+        .Circle => 3
+        .CircleOutline => 4
+        .Triangle => 5
+        .TriangleOutline => 6
+        .Diamond => 7
+        .DiamondOutline => 8
+        .CardinalityOne => 9
+        .CardinalityMany => 10
+        .CardinalityOneOrMany => 11
+        .CardinalityExactlyOne => 12
+        .CardinalityZeroOrOne => 13
+        .CardinalityZeroOrMany => 14
+    }
+}
+
+/// A 64-bit hash of all that `generate_element_shape` reads: it stays the same while an element is only moved,
+/// rotated, regrouped or given another opacity.
+pub fn shape_key(e: model.Element, style: ShapeStyle) -> u64 {
+    let h = KeyHash {}
+    h.word(match e.ty {
+        .Rectangle => 1
+        .Iframe => 2
+        .Embeddable => 3
+        .Diamond => 4
+        .Ellipse => 5
+        .Line => 6
+        .Arrow => 7
+        .Freedraw => 8
+        .StickyNote | .Image | .Text | .Frame | .MagicFrame | .Selection => return 0
+    })
+    h.num(e.width)
+    h.num(e.height)
+    h.text(e.stroke_color)
+    h.text(e.background_color)
+    h.word(match e.fill_style {
+        .Hachure => 1
+        .CrossHatch => 2
+        .Solid => 3
+        .Zigzag => 4
+    })
+    h.word(match e.stroke_style {
+        .Solid => 1
+        .Dashed => 2
+        .Dotted => 3
+    })
+    h.num(e.stroke_width)
+    h.num(e.roughness)
+    h.word(e.seed.to_u64())
+    if e.roundness is .Some(r) {
+        h.word(r.ty.to_u64() + 1)
+        h.num(r.value ?? -1.0)
+    } else {
+        h.word(0)
+    }
+    h.flag(style.is_dark)
+    if e.is_iframe_like() {
+        h.flag(style.is_exporting)
+        h.flag(style.is_embed_valid)
+    }
+    if ellipse_wedge(e) is .Some(arc) {
+        h.num(arc.start)
+        h.num(arc.sweep)
+    }
+    for p in e.points {
+        h.num(p.x)
+        h.num(p.y)
+    }
+    if e.ty is .Arrow {
+        h.flag(e.elbowed)
+        h.word(arrowhead_number(e.start_arrowhead))
+        h.word(arrowhead_number(e.end_arrowhead))
+        h.text(style.background)
+    }
+    if e.ty is .Freedraw {
+        h.flag(e.simulate_pressure)
+        h.flag(e.stroke_variability is .Constant)
+        h.num(e.streamline)
+        for p in e.pressures { h.num(p) }
+    }
+    h.state
+}
+
+priv struct CachedShape { version: u64, nonce: u32, is_dark: bool, key: u64, shape: ElementShape }
+
+/// Shapes by element id. An entry is looked at again when the element's version changes, and replaced when what is
+/// drawn did. Call `clear` after the canvas background or the validity of embeds changes, as upstream does.
+pub struct ShapeCache { priv by_id: Map<str, u64> = Map.new(), priv entries: Vec<CachedShape> = [] }
+
+pub fn ShapeCache.new() -> ShapeCache { ShapeCache {} }
+/// `ShapeCache.destroy`.
+pub fn ShapeCache.clear(mut c: ShapeCache) {
+    c.by_id.clear()
+    c.entries.clear()
+}
+
+/// `ShapeCache.generateElementShape`: the number to `get` the element's shape by, until the next `clear`. Exports
+/// start fresh and don't use the cache.
+pub fn ShapeCache.update(mut c: ShapeCache, e: model.Element, style: ShapeStyle) -> u64 {
+    let .Some(i) = c.by_id.lookup(e.id) else {
+        let i = c.entries.len()
+        c.by_id.insert(e.id.clone(), i)
+        c.entries.push(cached_shape(e, style, shape_key(e, style)))
+        return i
+    }
+    let was = c.entries.get_view(i) ?? return i
+    if was.version == e.version && was.nonce == e.version_nonce && was.is_dark == style.is_dark { return i }
+    let key = shape_key(e, style)
+    if was.key == key {
+        c.entries[i].version = e.version
+        c.entries[i].nonce = e.version_nonce
+        return i
+    }
+    c.entries[i] = cached_shape(e, style, key)
+    i
+}
+
+pub fn ShapeCache.get(c: ShapeCache, i: u64) -> view ElementShape { c.entries[i].shape }
+
+priv fn cached_shape(e: model.Element, style: ShapeStyle, key: u64) -> CachedShape {
+    CachedShape { version: e.version, nonce: e.version_nonce, is_dark: style.is_dark, key, shape: generate_element_shape(e, style) }
+}

@@ -1,0 +1,256 @@
+/// Pulling the sides of a pie slice: the one it ends at sets how much of the ellipse it is, and the one it starts at
+/// turns it. Port of `App.ellipseArc.ts` and `ellipseArcSide.ts`.
+namespace editor
+
+/// What arcs are shown and stepped in (`ellipseArcUnit.ts`).
+@derive(Copy, Eq, Show) pub enum ArcUnit { Percent, Degrees }
+
+@derive(Copy, Eq, Show) pub enum ArcSide { Start, End }
+
+/// A change to an arc in progress, such as one drag.
+@derive(std.Default)
+pub struct ArcChange {
+    /// The elements bound to the ellipse as they were when the change began. Its arrows are bound from there each time,
+    /// so that they are back where they started if the arc is.
+    pub originals: Vec<model.Element> = []
+    /// The size of the ellipse before its label grew it, and after. A whole ellipse has its label inside and may grow
+    /// for it; that does not last once the same change makes it a slice again.
+    priv growth: Option<(geo.Size, geo.Size)> = .None
+}
+
+pub struct EllipseArcTool {
+    /// `draggedSide`: a side follows the pointer.
+    pub is_dragging: bool = false
+    /// The ellipse and side being dragged. `render` shows a dragged sweep next to the slice.
+    pub element: str = ""
+    pub side: ArcSide = .End
+    /// The stats panel sets it.
+    pub unit: ArcUnit = .Percent
+    priv arc: model.EllipseArc = model.EllipseArc { start: 0.0, sweep: 0.0 }
+    /// How far the side has been turned, counted on around the centre to tell a full turn from none.
+    priv turned: f64 = 0.0
+    priv last_angle: f64 = 0.0
+    priv cursor: Cursor = .Auto
+    priv device: model.PointerType = .Mouse
+    priv last_pointer: geo.Point = geo.pt(0.0, 0.0)
+    priv change: ArcChange = ArcChange {}
+}
+
+/// How far from the centre a side can be grabbed: the sides meet there, and a small move is a large turn.
+priv const SIDE_INNER_MARGIN: f64 = 4.0
+/// How far apart the sides have to be to be told apart: at the ellipse, on screen, or else by the angle between them.
+priv const SIDES_APART_DISTANCE: f64 = 24.0
+priv const SIDES_APART_ANGLE: f64 = std.f64.PI / 6.0
+/// The least of a slice that dragging its side leaves.
+priv const MIN_DRAGGED_SWEEP: f64 = std.f64.PI / 180.0
+priv const ROTATE_CURSOR_STEP: f64 = 5.0
+priv const PIE_SLICE_SWEEP: f64 = 0.35 * std.f64.PI * 2.0
+
+/// `setArc`: sets the arc of an ellipse. Its label and the arrows bound to it follow.
+pub fn set_ellipse_arc(mut e: Editor, i: u64, arc: Option<model.EllipseArc>, mut change: ArcChange) {
+    let size = size_without_growth(e.scene.elements[i], change)
+    let _ = e.scene.mutate(i, model.ElementUpdate { arc: .Some(arc), width: .Some(size.width), height: .Some(size.height) })
+    if e.label_position(i) is .Some(label) { redraw_text(mut e, label, .Some(i)) }
+    let now = geo.Size { width: e.scene.elements[i].width, height: e.scene.elements[i].height }
+    change.growth = if now != size { .Some((size, now)) } else { .None }
+
+    let id = e.scene.elements[i].id.clone()
+    for original in change.originals {
+        let .Some(k) = e.find(.Some(original.id.clone())) else { continue }
+        if !(e.scene.elements[k].ty is .Arrow) || !(original.ty is .Arrow) { continue }
+        // Only the ends at this ellipse: the other may have changed for a reason of its own.
+        if binds_to(original.start_binding, id) && binds_to(e.scene.elements[k].start_binding, id) {
+            let _ = e.scene.mutate(k, model.ElementUpdate { start_binding: .Some(original.start_binding.clone()) })
+        }
+        if binds_to(original.end_binding, id) && binds_to(e.scene.elements[k].end_binding, id) {
+            let _ = e.scene.mutate(k, model.ElementUpdate { end_binding: .Some(original.end_binding.clone()) })
+        }
+    }
+    shape.reanchor_bindings_to_outline(mut e.scene, i, e.state.zoom, true)
+    let labels: Vec<u64> = []
+    shape.update_bindings(mut e.scene, i, e.state, Set.new(), mut labels)
+    shape.wrap_arrow_labels(mut e.scene, labels, mut e.fonts)
+}
+
+priv fn binds_to(binding: Option<model.Binding>, id: str) -> bool { if binding is .Some(b) { b.element_id == id } else { false } }
+
+/// `withoutLabelGrowth`: the size before the label grew the ellipse, unless something else has resized it since.
+priv fn size_without_growth(ellipse: model.Element, change: ArcChange) -> geo.Size {
+    let now = geo.Size { width: ellipse.width, height: ellipse.height }
+    if change.growth is .Some((from, to)) { if now == to { return from } }
+    now
+}
+
+/// `handleSidePointerDown`: `true` when a side was grabbed. The press then belongs to `drag_ellipse_arc_side` and `ellipse_arc_release`.
+pub fn ellipse_arc_pointer_down(mut e: Editor, selected: [u64], origin: geo.Point, event: Pointer) -> bool {
+    let .Some(side) = side_at(mut e, selected, origin, event.device) else { return false }
+    let x = e.scene.elements[selected[0]]
+    let change = ArcChange {}
+    for b in x.bound_elements ?? [] {
+        if e.scene.get(b.id) is .Some(bound) { change.originals.push(bound.to_owned()) }
+    }
+    let cursor = side_cursor(x, side)
+    e.ellipse_arc = EllipseArcTool {
+        is_dragging: true
+        element: x.id.clone()
+        side
+        unit: e.ellipse_arc.unit
+        arc: x.ellipse_arc()
+        last_angle: angle_at(x, geo.Size { width: x.width, height: x.height }, origin)
+        cursor: cursor.clone()
+        change: move change
+        device: event.device
+        last_pointer: geo.pt(event.x, event.y)
+    }
+    e.set_cursor(move cursor)
+    true
+}
+
+/// The release while `is_dragging`, or what makes up for a lost one: that says nothing of where the pointer is.
+pub fn ellipse_arc_release(mut e: Editor, at: Option<geo.Point>) {
+    let (device, last) = (e.ellipse_arc.device, e.ellipse_arc.last_pointer)
+    e.ellipse_arc = EllipseArcTool { unit: e.ellipse_arc.unit }
+    e.state.cursor_button = .Up
+    e.reset_cursor()
+    if device is .Mouse { e.refresh_hover_later(.Some(at ?? last)) }
+    e.store.schedule_capture()
+}
+
+/// A move while `is_dragging`.
+pub fn drag_ellipse_arc_side(mut e: Editor, event: Pointer) {
+    e.ellipse_arc.last_pointer = geo.pt(event.x, event.y)
+    let .Some(i) = e.scene.position(e.ellipse_arc.element) else { return }
+    if e.scene.elements[i].is_deleted || !(e.scene.elements[i].ty is .Ellipse) { return }
+    let turn = std.f64.TAU
+    let half = std.f64.PI
+    let arc = e.ellipse_arc.arc
+    let side = e.ellipse_arc.side
+    let size = size_without_growth(e.scene.elements[i], e.ellipse_arc.change)
+    let angle = angle_at(e.scene.elements[i], size, e.state.to_scene(event.x, event.y))
+    // The shorter way around from where the pointer last was.
+    let turned = e.ellipse_arc.turned + (((angle - e.ellipse_arc.last_angle + half) % turn + turn) % turn - half)
+    if side is .End {
+        // Past either end of what a sweep can be the slice stays at that end until the pointer is back at its side.
+        // From half a turn past it, the pointer is closer to where it would be had it gone around the other way.
+        let sweep = arc.sweep + turned
+        if sweep < -half { turned += turn } else if sweep > turn + half { turned -= turn }
+    }
+    e.ellipse_arc.last_angle = angle
+    e.ellipse_arc.turned = turned
+
+    let step = if e.ellipse_arc.unit is .Percent { 5.0 / 100.0 * turn } else { 15.0 / 360.0 * turn }
+    let next = match side {
+        .End => {
+            let sweep = snap_angle(arc.sweep + turned, step, event.mods.shift)
+            model.EllipseArc { start: arc.start, sweep: geo.js.min(geo.js.max(sweep, MIN_DRAGGED_SWEEP), turn) }
+        }
+        .Start => {
+            // Snapped as counted from 12 o'clock.
+            let start = snap_angle(arc.start + turned - model.DEFAULT_ELLIPSE_ARC_START, step, event.mods.shift)
+            model.EllipseArc { start: model.DEFAULT_ELLIPSE_ARC_START + start, sweep: arc.sweep }
+        }
+    }
+    let change = std.mem.take(mut e.ellipse_arc.change)
+    set_ellipse_arc(mut e, i, model.normalize_ellipse_arc(.Some(next)), mut change)
+    e.ellipse_arc.change = move change
+    let cursor = if e.scene.elements[i].is_ellipse_arc() { side_cursor(e.scene.elements[i], side) } else { e.ellipse_arc.cursor.clone() }
+    e.set_cursor(move cursor)
+}
+
+priv fn snap_angle(value: f64, step: f64, snaps: bool) -> f64 { if snaps { geo.js.round(value / step) * step } else { value } }
+
+/// `getSideCursorAt`.
+pub fn ellipse_arc_cursor_at(mut e: Editor, selected: [u64], p: geo.Point, device: model.PointerType) -> Option<Cursor> {
+    let .Some(side) = side_at(mut e, selected, p, device) else { return .None }
+    .Some(side_cursor(e.scene.elements[selected[0]], side))
+}
+
+/// `getSideAt`: the side of a slice, selected alone, that is dragged from the point.
+priv fn side_at(mut e: Editor, selected: [u64], p: geo.Point, device: model.PointerType) -> Option<ArcSide> {
+    if selected.len() != 1 { return .None }
+    let i = selected[0]
+    if !e.scene.elements[i].is_ellipse_arc() || e.scene.elements[i].locked || !(e.state.active_tool.ty is .Selection) || e.state.view_mode_enabled { return .None }
+    // Where a frame clips the slice there is nothing to drag, and the handles of the selection come first.
+    if e.is_clipped_by_frame_at(p, i) || e.get_transform_handle_at(selected, p, device).is_some() { return .None }
+    let zoom = e.state.zoom
+    let threshold = e.get_element_hit_threshold(i)
+    let x = e.scene.elements[i]
+    if get_ellipse_arc_side_at(p, x, zoom, threshold) is .Some(side) { return .Some(side) }
+    // A thin slice is all sides, so all of it drags its end.
+    let is_thin = x.ellipse_arc().sweep < std.f64.PI && are_sides_close(x, zoom)
+    if is_thin && shape.hit_element_itself(p, x, e.scene, threshold, .None, true) { .Some(.End) } else { .None }
+}
+
+/// The sides of a slice, each from the ellipse's centre to the ellipse.
+@derive(Copy) priv struct ArcSides { center: geo.Point, start: geo.Point, end: geo.Point }
+
+priv fn arc_sides(x: model.Element) -> ArcSides {
+    let arc = x.ellipse_arc()
+    ArcSides {
+        center: geo.pt(x.x + x.width / 2.0, x.y + x.height / 2.0)
+        start: x.ellipse_arc_point(arc.start)
+        end: x.ellipse_arc_point(arc.start + arc.sweep)
+    }
+}
+
+/// `areEllipseArcSidesClose`: the pointer could not be on the one side and not on the other. The angle is the one seen,
+/// which is not the sweep's on a flat ellipse.
+priv fn are_sides_close(x: model.Element, zoom: f64) -> bool {
+    let ArcSides { center, start, end } = arc_sides(x)
+    let a = start.sub(center)
+    let b = end.sub(center)
+    let angle = geo.js.atan2(a.x * b.y - a.y * b.x, a.x * b.x + a.y * b.y).abs()
+    angle < SIDES_APART_ANGLE && geo.point_distance(start, end) * zoom < SIDES_APART_DISTANCE
+}
+
+/// `getEllipseArcSideAt`: the closer of the sides within `reach`, which is what the slice itself is hit at.
+priv fn get_ellipse_arc_side_at(p: geo.Point, x: model.Element, zoom: f64, reach: f64) -> Option<ArcSide> {
+    let ArcSides { center, start, end } = arc_sides(x)
+    let margin = SIDE_INNER_MARGIN / zoom + reach
+    let to_end = distance_to_side(p, center, end, margin)
+    let to_start = if are_sides_close(x, zoom) { std.f64.INFINITY } else { distance_to_side(p, center, start, margin) }
+    if to_end <= reach && to_end <= to_start { return .Some(.End) }
+    if to_start <= reach { .Some(.Start) } else { .None }
+}
+
+priv fn distance_to_side(p: geo.Point, center: geo.Point, end: geo.Point, margin: f64) -> f64 {
+    let length = geo.point_distance(center, end)
+    let from = margin / length
+    if length == 0.0 || from >= 1.0 { return std.f64.INFINITY }
+    let near = geo.pt(center.x + (end.x - center.x) * from, center.y + (end.y - center.y) * from)
+    geo.distance_to_line_segment(p, geo.line_segment(near, end))
+}
+
+/// `getEllipseArcSideCursor`: a resize cursor across the end, and a rotate cursor at the start.
+priv fn side_cursor(x: model.Element, side: ArcSide) -> Cursor {
+    let ArcSides { center, start, end } = arc_sides(x)
+    if side is .Start {
+        let angle = geo.radians_to_degrees(geo.js.atan2(start.x - center.x, center.y - start.y))
+        return .Rotate { degrees: geo.js.round(angle / ROTATE_CURSOR_STEP) * ROTATE_CURSOR_STEP }
+    }
+    let across = geo.js.atan2(end.y - center.y, end.x - center.x) + std.f64.PI / 2.0
+    let index = geo.js.round(across / (std.f64.PI / 4.0)) % 4.0
+    if index < 0.0 { index += 4.0 }
+    if index == 0.0 { .EwResize } else if index == 1.0 { .NwseResize } else if index == 2.0 { .NsResize } else { .NeswResize }
+}
+
+/// `getEllipseArcAngleAt`: the angle on the ellipse of a side through the point. The ellipse counts as `size`.
+priv fn angle_at(x: model.Element, size: geo.Size, p: geo.Point) -> f64 {
+    let rx = size.width / 2.0
+    let ry = size.height / 2.0
+    let center = geo.pt(x.x + rx, x.y + ry)
+    let at = geo.point_rotate_rads(p, center, -x.angle)
+    geo.js.atan2((at.y - center.y) / (if ry == 0.0 { 1.0 } else { ry }), (at.x - center.x) / (if rx == 0.0 { 1.0 } else { rx }))
+}
+
+/// `actionConvertToPieSlice`, for the only selected element, if it is a whole ellipse.
+priv fn convert_to_pie_slice(mut e: Editor) -> ActionResult {
+    let selected = e.selection()
+    if selected.len() != 1 { return .Nothing }
+    let x = e.scene.elements[selected[0]]
+    if !(x.ty is .Ellipse) || x.is_ellipse_arc() || x.locked { return .Nothing }
+    // A whole ellipse may still know where it started when it was a slice before.
+    let arc = model.EllipseArc { start: x.ellipse_arc().start, sweep: PIE_SLICE_SWEEP }
+    set_ellipse_arc(mut e, selected[0], .Some(arc), mut ArcChange {})
+    .Done(.Immediately)
+}

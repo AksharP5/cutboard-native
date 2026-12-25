@@ -1,0 +1,247 @@
+/// What happens to a definition before its diagram's own parser reads it: front matter, directives, comments and entity
+/// codes. Port of Pele's `preprocess.ts`.
+namespace mermaid
+
+struct Preprocessed {
+    text: str
+    title: Option<str>
+    config: Conf
+    /// The text before its comment lines go, and the number of front matter lines before it.
+    with_comments: str
+    line_offset: u64
+    /// How the source became `with_comments`.
+    steps: Vec<Vec<Edit>>
+}
+
+struct FrontMatter { indent: str, body: str, len: u64 }
+
+const RE_COMMENT: str = "^\\s*%%(?!\\{)[^\\n]+\\n?"
+const RE_DIRECTIVE: str = "%{2}\\{\\s*(?:(\\w+)\\s*:|(\\w+))\\s*(?:(\\w+)|((?:(?!\\}%{2}).|\\r?\\n)*))?\\s*(?:\\}%{2})?"
+
+priv fn remove_all(text: str, pattern: Rx, mut steps: Vec<Vec<Edit>>) -> str {
+    let out = ""
+    let last: u64 = 0
+    let edits: Vec<Edit> = []
+    for m in pattern.find_all(text) {
+        out.push(text[last..m.start()])
+        last = m.end()
+        edits.push(Edit { from: m.start(), to: m.end(), len: 0 })
+    }
+    out.push(text[last..])
+    steps.push(move edits)
+    out
+}
+
+pub fn cleanup_comments(text: str, mut steps: Vec<Vec<Edit>>) -> str {
+    let out = if text.contains("%%") { remove_all(text, rx(RE_COMMENT, "gm"), mut steps) } else { text[..].clone() }
+    let skip = skip_space(out, 0)
+    steps.push([Edit { from: 0, to: skip, len: 0 }])
+    out[skip..].clone()
+}
+
+priv fn is_break(c: u8) -> bool { c == '\n' || c == '\r' }
+
+/// The end of a closing fence at `i`, which is a line break; -1 when none is there.
+priv fn closing_end(text: str, fence: str, i: u64) -> i64 {
+    if !is_break(at(text, i)) || !starts_at(text, fence, i + 1) { return -1 }
+    let last: i64 = -1
+    let j = i + 1 + fence.len()
+    while is_space(text, j) {
+        if is_break(at(text, j)) { last = j.to_i64() }
+        j += space_len(text, j)
+    }
+    last
+}
+
+/// A `---` fenced YAML block at the start of the text, found the way Mermaid's pattern does.
+priv fn match_front_matter(text: str) -> Option<FrontMatter> {
+    let cursor: u64 = 0
+    while is_space(text, cursor) && !is_break(at(text, cursor)) { cursor += space_len(text, cursor) }
+    if !starts_at(text, "---", cursor) { return .None }
+    let opening_ends: Vec<u64> = []
+    let i = cursor + 3
+    while is_space(text, i) {
+        if is_break(at(text, i)) { opening_ends.push(i) }
+        i += space_len(text, i)
+    }
+    if opening_ends.is_empty() { return .None }
+    let indent = text[..cursor].clone()
+    let fence = "$indent---"
+    let needle = "\n$fence"
+    let last_fence: i64 = -1
+    let k = last_index_of(text, needle)
+    while k > opening_ends[0].to_i64() {
+        if closing_end(text, fence, k.to_u64()) != -1 {
+            last_fence = k
+            break
+        }
+        k = last_index_of(text, needle, k.to_u64() - 1)
+    }
+    if last_fence == -1 { return .None }
+    let opening_end = opening_ends[0]
+    for c in opening_ends { if c.to_i64() < last_fence { opening_end = c } }
+    let body_start = opening_end + 1
+    let f = index_of(text, needle, body_start - 1)
+    while f != -1 && f <= last_fence {
+        if f >= body_start.to_i64() {
+            let end = closing_end(text, fence, f.to_u64())
+            if end != -1 { return .Some(FrontMatter { indent, body: text[body_start..f.to_u64()].clone(), len: end.to_u64() + 1 }) }
+        }
+        f = index_of(text, needle, f.to_u64() + 1)
+    }
+    .None
+}
+
+priv fn read_directives(text: str, mut config: Conf, mut steps: Vec<Vec<Edit>>) -> str {
+    if !text.contains("%%{") { return text[..].clone() }
+    let pattern = rx(RE_DIRECTIVE, "i")
+    let normalized = trim(text).replace("'", "\"")
+    for m in pattern.find_all(normalized) {
+        let kind = if m.has(1) { m.text(normalized, 1) } else { m.text(normalized, 2) }
+        if kind == "wrap" {
+            config.set("wrap", .Bool(true))
+        } else if kind == "init" || kind == "initialize" {
+            // A body that isn't JSON is ignored.
+            if parse_json(trim_view(m.text(normalized, 4))) is .Some(args) { merge(mut config, args) }
+        }
+    }
+    remove_all(text, pattern, mut steps)
+}
+
+/// Quotes attribute values with `'`, so that they don't end strings.
+priv fn requote_tags(text: str) -> str {
+    let last_close = if text.contains("<") { last_index_of(text, ">") } else { -1 }
+    if last_close <= 0 { return text[..].clone() }
+    let end = last_close.to_u64() + 1
+    let b: [u8] = text
+    let out = ""
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < end {
+        if b[i] != '<' || !is_word(at(b, i + 1)) {
+            i += 1
+            continue
+        }
+        let k = i + 1
+        while is_word(b[k]) { k += 1 }
+        let close = index_or_end(text, ">", k)
+        out.push(text[last..k])
+        out.push(rx("=\"([^\"]*)\"").replace_all(text[k..close].clone(), "='$$1'"))
+        last = close
+        i = close
+    }
+    out.push(text[last..])
+    out
+}
+
+priv fn preprocess(source: str) -> Preprocessed fails { Fault } {
+    let text = requote_tags(normalize_breaks(source))
+    let config = Conf.empty()
+    let title: Option<str> = .None
+    let line_offset: u64 = 0
+    let steps: Vec<Vec<Edit>> = []
+    let found: Option<FrontMatter> = if text.contains("---") { match_front_matter(text) } else { .None }
+    if move found is .Some(front) {
+        let body = front.body.clone()
+        if !front.indent.is_empty() {
+            let lines = split(front.body, "\n")
+            for i in 0..lines.len() { if lines[i].starts_with(front.indent) { lines[i] = lines[i][front.indent.len()..].clone() } }
+            body = join(lines, "\n")
+        }
+        let read = try parse_yaml(body)
+        match move read {
+            .Err(e) => fail plain_fault("Front matter is not valid YAML. ${e.message}")
+            .Ok(parsed) => if parsed.is_map() {
+                if parsed.get("title").truthy() { title = .Some(parsed.get("title").show()) }
+                if parsed.get("config").is_map() { merge(mut config, parsed.get("config")) }
+                if parsed.get("displayMode").truthy() {
+                    let gantt = if config.get("gantt").is_map() { config.get("gantt") } else { Conf.empty() }
+                    gantt.set("displayMode", .Text(parsed.get("displayMode").show()))
+                    config.set("gantt", move gantt)
+                }
+            }
+        }
+        let b: [u8] = text
+        for i in 0..front.len { if b[i] == '\n' { line_offset += 1 } }
+        text = text[front.len..].clone()
+        steps.push([Edit { from: 0, to: front.len, len: 0 }])
+    }
+    text = read_directives(text, mut config, mut steps)
+    let unused: Vec<Vec<Edit>> = []
+    Preprocessed { text: cleanup_comments(text, mut unused), title, config, with_comments: move text, line_offset, steps }
+}
+
+/// On a line where the keyword is followed by a colon, a `#` before any white space, and later a semicolon, the last
+/// semicolon goes, so that it isn't read as the end of an entity code.
+priv fn drop_color_semicolons(text: str, keyword: str, mut steps: Vec<Vec<Edit>>) -> str {
+    let edits: Vec<Edit> = []
+    let from = index_of(text, keyword)
+    let b: [u8] = text
+    let out = ""
+    let last: u64 = 0
+    while from != -1 {
+        let line_end = from.to_u64()
+        while line_end < b.len() && !is_line_end(b, line_end) { line_end += 1 }
+        let after_colon = false
+        let hash: i64 = -1
+        for j in from.to_u64() + keyword.len()..line_end {
+            if b[j] == ':' {
+                after_colon = true
+            } else if b[j] == '#' && after_colon {
+                hash = j.to_i64()
+                break
+            } else if is_space(b, j) {
+                after_colon = false
+            }
+        }
+        if hash != -1 {
+            let semi = last_index_of(text, ";", line_end - 1)
+            if semi > hash {
+                let s = semi.to_u64()
+                edits.push(Edit { from: s, to: s + 1, len: 0 })
+                out.push(text[last..s])
+                last = s + 1
+            }
+        }
+        from = if line_end >= b.len() { -1 } else { index_of(text, keyword, line_end + char_len(b, line_end)) }
+    }
+    steps.push(move edits)
+    out.push(text[last..])
+    out
+}
+
+/// Hides `#name;` entity codes behind placeholder characters, so that `#` and `;` survive parsing.
+priv fn encode_entities(source: str, mut steps: Vec<Vec<Edit>>) -> str {
+    if !source.contains("#") { return source[..].clone() }
+    let text = drop_color_semicolons(drop_color_semicolons(source, "style", mut steps), "classDef", mut steps)
+    let b: [u8] = text
+    let edits: Vec<Edit> = []
+    let out = ""
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '#' || !is_word(at(b, i + 1)) {
+            i += 1
+            continue
+        }
+        let k = i + 1
+        let digits = true
+        while is_word(at(b, k)) {
+            digits = digits && is_digit(b[k])
+            k += 1
+        }
+        if at(b, k) == ';' {
+            let lead: u64 = if digits { 7 } else { 5 }
+            edits.push(Edit { from: i, to: k + 1, len: lead + k - i - 1 + 4, lead })
+            out.push(text[last..i])
+            out.push(if digits { "ﬂ°°" } else { "ﬂ°" })
+            out.push(text[i + 1..k])
+            out.push("¶ß")
+            last = k + 1
+        }
+        i = k
+    }
+    steps.push(move edits)
+    out.push(text[last..])
+    out
+}

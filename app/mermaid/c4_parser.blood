@@ -1,0 +1,312 @@
+/// What a C4 diagram says, and reading its text. Port of Pele's `diagrams/c4/parser.ts` and `db.ts`.
+namespace mermaid
+
+/// A shape or a boundary. `kind` is a shape's, like `person` or `external_system_db`, or the word for a deployment node, and empty for other
+/// boundaries. `parent` is the boundary it is in.
+struct C4Element {
+    alias: str = ""
+    label: str = ""
+    kind: str = ""
+    parent: u64 = NONE
+    type: str = ""
+    descr: str = ""
+    techn: str = ""
+    sprite: str = ""
+    tags: str = ""
+    link: str = ""
+    fill: str = ""
+    color: str = ""
+    stroke: str = ""
+    shape: str = ""
+}
+
+/// `type` is `rel`, `birel` or `rel_b`. A relation has no ends when one of them was named by an argument like `$key="value"`.
+struct C4Rel {
+    type: str = ""
+    from: str = ""
+    to: str = ""
+    nameless: bool = false
+    label: str = ""
+    techn: str = ""
+    descr: str = ""
+    link: str = ""
+    color: str = ""
+    stroke: str = ""
+    offset_x: f64 = 0.0
+    offset_y: f64 = 0.0
+}
+
+/// An argument; one like `$key="value"` has a key.
+struct C4Attr { key: Option<str>, value: str }
+
+/// The first boundary is the unnamed one that holds everything. It isn't in `boundary_index`, so a boundary named `global` is one of its own.
+struct C4Db {
+    header: str = ""
+    heading: Heading = Heading {}
+    shapes: Vec<C4Element> = []
+    boundaries: Vec<C4Element> = [C4Element { alias: "global" }]
+    rels: Vec<C4Rel> = []
+    shapes_in_row: u64 = 4
+    boundaries_in_row: u64 = 2
+    shape_index: Map<str, u64>
+    boundary_index: Map<str, u64>
+    rel_index: Map<str, u64>
+    open: Vec<u64> = [0]
+}
+
+/// `parseInt`
+priv fn js_int(text: str) -> f64 {
+    let s = trim(text)
+    if rx("^[-+]?0[xX][0-9a-fA-F]+").find(s) is .Some(m) {
+        let value: f64 = 0.0
+        let digits = m.text(s, 0)
+        for i in index_of(digits, "0").to_u64() + 2..digits.len() { value = value * 16.0 + index_of(HEX_DIGITS, std.text.lower(digits[i..i + 1])).to_f64() }
+        return if s.starts_with("-") { -value } else { value }
+    }
+    if rx("^[-+]?\\d+").find(s) is .Some(m) { to_number(m.text(s, 0)) } else { std.f64.NAN }
+}
+
+/// Sets the field an argument names. Names of nothing that is drawn are passed over.
+fn C4Element.set(mut e: C4Element, field: str, value: str) {
+    match field {
+        "label" => e.label = value.clone()
+        "type" => e.type = value.clone()
+        "descr" => e.descr = value.clone()
+        "techn" => e.techn = value.clone()
+        "sprite" => e.sprite = value.clone()
+        "tags" => e.tags = value.clone()
+        "link" => e.link = value.clone()
+        "bgColor" => e.fill = value.clone()
+        "fontColor" => e.color = value.clone()
+        "borderColor" => e.stroke = value.clone()
+        "shape" => e.shape = value.clone()
+        _ => {}
+    }
+}
+
+fn C4Rel.set(mut r: C4Rel, field: str, value: str) {
+    match field {
+        "label" => r.label = value.clone()
+        "descr" => r.descr = value.clone()
+        "techn" => r.techn = value.clone()
+        "link" => r.link = value.clone()
+        "textColor" => r.color = value.clone()
+        "lineColor" => r.stroke = value.clone()
+        "offsetX" => r.offset_x = js_int(value)
+        "offsetY" => r.offset_y = js_int(value)
+        _ => {}
+    }
+}
+
+/// Arguments by position fill `fields` in order, which are of the argument `from` and those after it. One with a key fills the field it names,
+/// wherever it stands.
+fn C4Element.fill_in(mut e: C4Element, attrs: [C4Attr], from: u64, fields: [str]) {
+    for i in 0..fields.len() { if from + i < attrs.len() { e.set(attrs[from + i].key.clone() ?? fields[i], attrs[from + i].value) } }
+}
+
+fn C4Rel.fill_in(mut r: C4Rel, attrs: [C4Attr], from: u64, fields: [str]) {
+    for i in 0..fields.len() { if from + i < attrs.len() { r.set(attrs[from + i].key.clone() ?? fields[i], attrs[from + i].value) } }
+}
+
+/// The element that an alias names, new when there is none, with its label set again.
+priv fn c4_element(mut list: Vec<C4Element>, mut index: Map<str, u64>, attrs: [C4Attr]) -> u64 {
+    let alias = attrs[0].clone()
+    let i = if alias.key is .None { index.lookup(alias.value) ?? NONE } else { NONE }
+    if i == NONE {
+        i = list.len()
+        list.push(C4Element {})
+        if alias.key is .Some(key) {
+            list[i].set(key, alias.value)
+        } else {
+            list[i].alias = alias.value.clone()
+            index.insert(alias.value.clone(), i)
+        }
+    }
+    list[i].label = ""
+    list[i].fill_in(attrs, 1, ["label"])
+    i
+}
+
+fn C4Db.add_shape(mut db: C4Db, kind: str, attrs: [C4Attr], fields: [str]) {
+    let i = c4_element(mut db.shapes, mut db.shape_index, attrs)
+    db.shapes[i].fill_in(attrs, 2, fields)
+    db.shapes[i].kind = kind[..].clone()
+    db.shapes[i].parent = db.open[db.open.len() - 1]
+}
+
+/// Opens a boundary: what follows is in it until it is closed.
+fn C4Db.open_boundary(mut db: C4Db, kind: str, type: str, attrs: [C4Attr], fields: [str]) {
+    let i = c4_element(mut db.boundaries, mut db.boundary_index, attrs)
+    if attrs.len() < 3 { db.boundaries[i].type = type[..].clone() }
+    db.boundaries[i].fill_in(attrs, 2, fields)
+    if !kind.is_empty() { db.boundaries[i].kind = kind[..].clone() }
+    db.boundaries[i].parent = db.open[db.open.len() - 1]
+    db.open.push(i)
+}
+
+priv fn c4_pair(attrs: [C4Attr]) -> Option<str> { if attrs.len() > 1 && attrs[0].key is .None && attrs[1].key is .None { .Some("${attrs[0].value}\u{1}${attrs[1].value}") } else { .None } }
+
+fn C4Db.add_rel(mut db: C4Db, type: str, attrs: [C4Attr]) {
+    if attrs.len() < 3 { return }
+    let pair = c4_pair(attrs)
+    let i = if pair is .Some(key) { db.rel_index.lookup(key) ?? NONE } else { NONE }
+    if i == NONE {
+        i = db.rels.len()
+        let rel = C4Rel { nameless: pair is .None }
+        if attrs[0].key is .None { rel.from = attrs[0].value.clone() }
+        if attrs[1].key is .None { rel.to = attrs[1].value.clone() }
+        db.rels.push(rel)
+        if pair is .Some(key) { db.rel_index.insert(key.clone(), i) }
+    }
+    db.rels[i].type = type[..].clone()
+    db.rels[i].label = ""
+    db.rels[i].fill_in(attrs, 2, ["label", "techn", "descr", "sprite", "tags", "link"])
+}
+
+fn C4Db.update(mut db: C4Db, what: str, attrs: [C4Attr]) {
+    match what {
+        "element" => {
+            if attrs[0].key is .Some(_) { return }
+            let fields = ["bgColor", "fontColor", "borderColor", "shadowing", "shape", "sprite", "techn"]
+            if db.shape_index.lookup(attrs[0].value) is .Some(i) {
+                db.shapes[i].fill_in(attrs, 1, fields)
+            } else if db.boundary_index.lookup(attrs[0].value) is .Some(i) {
+                db.boundaries[i].fill_in(attrs, 1, fields)
+            }
+        }
+        "rel" => if c4_pair(attrs) is .Some(key) && db.rel_index.lookup(key) is .Some(i) { db.rels[i].fill_in(attrs, 2, ["textColor", "lineColor", "offsetX", "offsetY"]) }
+        _ => {
+            let shapes = js_int(attrs[0].value)
+            if shapes >= 1.0 { db.shapes_in_row = geo.js.min(shapes, 1000000000.0).to_u64() }
+            let boundaries = if attrs.len() > 1 { js_int(attrs[1].value) } else { 0.0 }
+            if boundaries >= 1.0 { db.boundaries_in_row = geo.js.min(boundaries, 1000000000.0).to_u64() }
+        }
+    }
+}
+
+fn MarkReader.c4_attributes(mut r: MarkReader) -> Vec<C4Attr> fails { Fault } {
+    let out: Vec<C4Attr> = []
+    loop {
+        match r.name() {
+            "STR" => out.push(C4Attr { key: .None, value: trim(r.next()) })
+            "ATTRIBUTE_EMPTY" => {
+                r.next()
+                out.push(C4Attr { key: .None, value: "" })
+            }
+            "STR_KEY" => {
+                let key = trim(r.next())
+                out.push(C4Attr { key: .Some(key), value: trim(r.take("STR_VALUE")?) })
+            }
+            _ => {
+                if out.is_empty() { fail r.wrong("'STR', 'STR_KEY', 'ATTRIBUTE', 'ATTRIBUTE_EMPTY'") }
+                return out
+            }
+        }
+    }
+}
+
+/// A title or a text for screen readers; false when there is none here. `accTitle:` sets the title that is drawn.
+fn MarkReader.c4_heading(mut r: MarkReader, mut h: Heading) -> bool fails { Fault } {
+    match r.name() {
+        "title" => h.title = r.next()[6..].clone()
+        "accDescription" => {
+            let text = r.next()
+            set_accessible_descr(mut h.acc, text[15..])
+        }
+        "acc_descr_multiline_value" => set_accessible_descr(mut h.acc, trim(r.next()))
+        "acc_title" => {
+            r.next()
+            h.title = trim(r.take("acc_title_value")?)
+        }
+        "acc_descr" => {
+            r.next()
+            set_accessible_descr(mut h.acc, trim(r.take("acc_descr_value")?))
+        }
+        _ => return false
+    }
+    true
+}
+
+/// A statement with arguments; true when it opens a boundary.
+fn MarkReader.c4_statement(mut r: MarkReader, mut db: C4Db) -> bool fails { Fault } {
+    let (_, group, made) = c4_word(r.next())
+    let attrs = r.c4_attributes()?
+    match group {
+        "system" => db.add_shape(made, attrs, ["descr", "sprite", "tags", "link"])
+        "container" => db.add_shape(made, attrs, ["techn", "descr", "sprite", "tags", "link"])
+        "rel" => {
+            if made == "index" { db.add_rel("rel", attrs[1..]) } else { db.add_rel(made, attrs) }
+        }
+        "style" => db.update(made, attrs)
+        _ => {
+            if group == "node" {
+                db.open_boundary(made, "node", attrs, ["type", "descr", "sprite", "tags", "link"])
+            } else {
+                let all: Vec<C4Attr> = []
+                for i in 0..attrs.len() {
+                    if i == 2 && !made.is_empty() { all.push(C4Attr { key: .None, value: made.clone() }) }
+                    all.push(attrs[i].clone())
+                }
+                if attrs.len() < 3 && !made.is_empty() { all.push(C4Attr { key: .None, value: made.clone() }) }
+                db.open_boundary("", if made == "CONTAINER" { "container" } else { "system" }, all, ["type", "tags", "link"])
+            }
+            if r.eat("LBRACE") {
+                r.take("NEWLINE")?
+            } else if r.eat("NEWLINE") {
+                r.take("LBRACE")?
+                r.eat("NEWLINE")
+            } else {
+                fail r.wrong("'NEWLINE', 'LBRACE'")
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// What may come next: a statement, one with arguments, a statement or the end, or a line break after a heading or a statement.
+@derive(Copy, Eq)
+enum C4Place { Item, Statement, ItemOrEnd, AfterHeading, AfterStatement }
+
+fn parse_c4(src: str, title: str) -> C4Db fails { Fault } {
+    let r = MarkReader { marks: read_c4_marks(src) }
+    let db = C4Db { header: r.marks[0].text.clone(), shape_index: Map.new(), boundary_index: Map.new(), rel_index: Map.new() }
+    db.heading.title = title[..].clone()
+    if !(r.name() is "C4_CONTEXT" | "C4_CONTAINER" | "C4_COMPONENT" | "C4_DYNAMIC" | "C4_DEPLOYMENT") {
+        fail r.wrong("'direction_tb', 'direction_bt', 'direction_rl', 'direction_lr', 'C4_CONTEXT', 'C4_CONTAINER', 'C4_COMPONENT', 'C4_DYNAMIC', 'C4_DEPLOYMENT'")
+    }
+    r.next()
+    r.take("NEWLINE")?
+    let place = C4Place.Item
+    loop {
+        let (token, group, _) = c4_word(r.text())
+        let is_statement = !group.is_empty() && group != "header" && token == r.name()
+        if place is .AfterHeading | .AfterStatement {
+            if r.eat("NEWLINE") {
+                place = .ItemOrEnd
+                continue
+            }
+            if place is .AfterHeading && is_statement {
+                place = .Statement
+                continue
+            }
+        } else if is_statement {
+            place = if r.c4_statement(mut db)? { .Statement } else { .AfterStatement }
+            continue
+        } else if place != .Statement && r.c4_heading(mut db.heading)? {
+            place = .AfterHeading
+            continue
+        } else if place != .ItemOrEnd {
+            fail r.wrong("'title', 'accDescription', 'acc_title', 'acc_descr', 'acc_descr_multiline_value', 'PERSON', 'REL'")
+        }
+        if db.open.len() > 1 {
+            if !r.eat("RBRACE") { fail r.wrong("'NEWLINE', 'RBRACE'") }
+            db.open.truncate(db.open.len() - 1)
+            place = .AfterStatement
+        } else {
+            if !r.eat("EOF") { fail r.wrong("'NEWLINE', 'EOF'") }
+            r.take("$$end")?
+            return db
+        }
+    }
+}

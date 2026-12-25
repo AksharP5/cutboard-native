@@ -1,0 +1,179 @@
+/// Where the shapes and boundaries of a C4 diagram go. Port of Pele's `diagrams/c4/layout.ts`.
+namespace mermaid
+
+const C4_SHAPE_W: f64 = 216.0
+const C4_SHAPE_MIN_H: f64 = 64.0
+const C4_PAD_X: f64 = 14.0
+const C4_PAD_Y: f64 = 12.0
+/// Room between two columns for the label of a line across them, clear of an arrowhead on either side.
+const C4_GAP_X: f64 = 120.0
+const C4_GAP_Y: f64 = 88.0
+/// Room for a line to run along the inside of a boundary, and what is left beside it.
+const C4_LANE: f64 = 20.0
+const C4_GROUP_PAD: f64 = 28.0
+const C4_GROUP_GAP: f64 = 48.0
+/// Where a boundary's heading starts, from its top left corner.
+const C4_HEAD_LEFT: f64 = 16.0
+const C4_HEAD_TOP: f64 = 10.0
+/// A person's head is 13 around the point 14 below the top, over a body that starts this far below it.
+const PERSON_HEAD: f64 = 26.0
+
+@derive(Copy, Eq)
+enum C4Form { Rect, Person, Cylinder, Queue }
+
+fn C4Form.shape(f: C4Form) -> str {
+    match f {
+        .Rect => "rect"
+        .Person => "person"
+        .Cylinder => "cyl"
+        .Queue => "h-cyl"
+    }
+}
+
+/// A shape or a boundary that is laid out: its top left corner and size, and what tells it from the others.
+@derive(Copy)
+struct C4Box { id: u64, x: f64, y: f64, w: f64, h: f64, form: C4Form }
+
+fn C4Box.cx(b: C4Box) -> f64 { b.x + b.w / 2.0 }
+fn C4Box.cy(b: C4Box) -> f64 { b.y + b.h / 2.0 }
+
+/// `labels` are the type, name, technology and description.
+struct C4Node { shape: u64, box: C4Box, labels: Vec<Label>, text_h: f64 }
+
+/// A boundary. `labels` are its name, type and description, which take `head` above what is in it. `head_x` is where they start.
+struct C4Group { boundary: u64, box: C4Box, kids: Vec<u64> = [], nodes: Vec<C4Node> = [], labels: Vec<Label>, head: f64, head_w: f64, head_x: f64 = C4_HEAD_LEFT }
+
+/// The form that a word in `$shape`, `$sprite` or `$tags` asks for.
+priv fn c4_named_form(word: str) -> Option<C4Form> {
+    match std.text.lower(word) {
+        "person" => .Some(.Person)
+        "box" | "rounded" | "component" => .Some(.Rect)
+        "cylinder" | "database" | "db" => .Some(.Cylinder)
+        "queue" | "pipe" => .Some(.Queue)
+        _ => .None
+    }
+}
+
+fn C4Element.form(e: C4Element) -> C4Form {
+    if c4_named_form(e.shape) is .Some(form) { return form }
+    if c4_named_form(e.sprite) is .Some(form) { return form }
+    for tag in split(e.tags, ",") { if c4_named_form(trim(tag)) is .Some(form) { return form } }
+    if e.kind.ends_with("person") { .Person } else if e.kind.ends_with("_db") { .Cylinder } else if e.kind.ends_with("_queue") { .Queue } else { .Rect }
+}
+
+/// A text in brackets, or nothing.
+priv fn in_brackets(text: str) -> str { if text.is_empty() { "" } else { "[$text]" } }
+
+priv fn measure_c4_shape(id: u64, shape: C4Element, face: Face, size: f64, small: f64) -> C4Node needs { Widths } {
+    let form = shape.form()
+    let cap_w: f64 = if form is .Queue { 36.0 } else { 0.0 }
+    let cap_h: f64 = if form is .Person { PERSON_HEAD } else if form is .Cylinder { 24.0 } else { 0.0 }
+    let inner = C4_SHAPE_W - 2.0 * C4_PAD_X - cap_w
+    let labels: Vec<Label> = [
+        layout_label("«${shape.kind.replace("_", " ")}»", false, face, small - 1.0, inner, 0), layout_label(shape.label, false, face, size, inner, STYLE_BOLD)
+        layout_label(in_brackets(shape.techn), false, face, small, inner, 0), layout_label(shape.descr, false, face, small, inner, 0)
+    ]
+    let text_w: f64 = 0.0
+    let text_h: f64 = if labels[3].height > 0.0 { 4.0 } else { 0.0 }
+    for label in labels {
+        text_w = geo.js.max(text_w, label.width)
+        text_h += label.height
+    }
+    let box = C4Box { id, x: 0.0, y: 0.0, w: geo.js.max(C4_SHAPE_W, text_w + 2.0 * C4_PAD_X + cap_w), h: geo.js.max(C4_SHAPE_MIN_H, text_h + 2.0 * C4_PAD_Y + cap_h), form }
+    C4Node { shape: id, box, labels, text_h }
+}
+
+/// Places boxes from left to right in rows of `per_row`, from (0, 0); the result is the size the rows take. Boxes are stretched to the height of their
+/// row if asked.
+priv fn c4_rows(mut boxes: Vec<C4Box>, per_row: u64, gap_x: f64, gap_y: f64, stretch: bool) -> (f64, f64) {
+    let width: f64 = 0.0
+    let y: f64 = 0.0
+    let from: u64 = 0
+    while from < boxes.len() {
+        let to = std.num.min(boxes.len(), from + per_row)
+        let x: f64 = 0.0
+        let row_h: f64 = 0.0
+        for i in from..to { row_h = geo.js.max(row_h, boxes[i].h) }
+        for i in from..to {
+            boxes[i].x = x
+            boxes[i].y = y
+            if stretch { boxes[i].h = row_h }
+            x += boxes[i].w + gap_x
+        }
+        width = geo.js.max(width, x - gap_x)
+        y += row_h + gap_y
+        from = to
+    }
+    (width, if boxes.is_empty() { 0.0 } else { y - gap_y })
+}
+
+/// Lays the boundaries out, those that are drawn, each after the one it is in. In each, its shapes are in rows and then the boundaries inside it, each
+/// sized around its own content. `kids` of the result are places in the result. The id of a boundary's box comes after those of the shapes.
+fn layout_c4(db: C4Db, face: Face, size: f64, small: f64) -> Vec<C4Group> needs { Widths } {
+    let groups: Vec<C4Group> = []
+    let inside: Vec<Vec<u64>> = std.Vec.filled(db.boundaries.len(), [])
+    for i in 0..db.boundaries.len() { if i > 0 && db.boundaries[i].parent != NONE { inside[db.boundaries[i].parent].push(i) } }
+    // A boundary that ends up inside itself can't be reached from the top.
+    let order: Vec<u64> = [0]
+    let at: u64 = 0
+    while at < order.len() {
+        let b = db.boundaries[order[at]]
+        let labels: Vec<Label> = []
+        if at > 0 {
+            labels.push(layout_label(b.label, false, face, size, 4000.0, STYLE_BOLD))
+            labels.push(layout_label(in_brackets(b.type), false, face, small, 4000.0, 0))
+            labels.push(layout_label(b.descr, false, face, small, 4000.0, 0))
+        }
+        let head: f64 = 0.0
+        let head_w: f64 = 0.0
+        for label in labels {
+            head += label.height
+            head_w = geo.js.max(head_w, label.width)
+        }
+        let kids: Vec<u64> = []
+        for kid in inside[order[at]] {
+            kids.push(order.len())
+            order.push(kid)
+        }
+        let box = C4Box { id: db.shapes.len() + order[at], x: 0.0, y: 0.0, w: 0.0, h: 0.0, form: .Rect }
+        groups.push(C4Group { boundary: order[at], box, kids, labels, head: if head > 0.0 { head + C4_HEAD_TOP + 6.0 + C4_LANE } else { C4_GROUP_PAD }, head_w })
+        at += 1
+    }
+    for i in 0..db.shapes.len() {
+        for g in 0..groups.len() { if groups[g].boundary == db.shapes[i].parent { groups[g].nodes.push(measure_c4_shape(i, db.shapes[i], face, size, small)) } }
+    }
+
+    let kids_top: Vec<f64> = std.Vec.filled(groups.len(), 0.0)
+    for k in 0..groups.len() {
+        let i = groups.len() - 1 - k
+        let boxes: Vec<C4Box> = []
+        for node in groups[i].nodes { boxes.push(node.box) }
+        let (grid_w, grid_h) = c4_rows(mut boxes, db.shapes_in_row, C4_GAP_X, C4_GAP_Y, true)
+        for n in 0..boxes.len() { groups[i].nodes[n].box = boxes[n] }
+        let kid_boxes: Vec<C4Box> = []
+        for kid in groups[i].kids { kid_boxes.push(groups[kid].box) }
+        let (kids_w, kids_h) = c4_rows(mut kid_boxes, db.boundaries_in_row, C4_GROUP_GAP, C4_GROUP_GAP, false)
+        for n in 0..kid_boxes.len() {
+            let kid = groups[i].kids[n]
+            groups[kid].box = kid_boxes[n]
+        }
+        let between = if grid_h > 0.0 && kids_h > 0.0 { C4_GROUP_GAP } else { 0.0 }
+        let frame = if i == 0 { 0.0 } else { C4_GROUP_PAD }
+        kids_top[i] = grid_h + between
+        groups[i].box.w = geo.js.max(geo.js.max(grid_w, kids_w), groups[i].head_w + 2.0 * C4_HEAD_LEFT - 2.0 * frame) + 2.0 * frame
+        groups[i].box.h = (if i == 0 { 0.0 } else { groups[i].head }) + grid_h + between + kids_h + frame
+    }
+    for i in 0..groups.len() {
+        let left = groups[i].box.x + (if i == 0 { 0.0 } else { C4_GROUP_PAD })
+        let top = groups[i].box.y + (if i == 0 { 0.0 } else { groups[i].head })
+        for n in 0..groups[i].nodes.len() {
+            groups[i].nodes[n].box.x += left
+            groups[i].nodes[n].box.y += top
+        }
+        for kid in groups[i].kids.clone() {
+            groups[kid].box.x += left
+            groups[kid].box.y += top + kids_top[i]
+        }
+    }
+    groups
+}

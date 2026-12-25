@@ -1,0 +1,75 @@
+/// The open and closed hand, which no system cursor set shared by all desktops has. The outlines are Tabler's `hand-stop` and `hand-grab` icons (MIT), which upstream uses for its hand tool.
+namespace platform
+
+priv const HAND_POINTS: u64 = 53
+
+priv const OPEN_HAND: [(f64, f64); 53] = [
+    (8.00, 13.00), (8.00, 5.50), (8.20, 4.75), (8.75, 4.20), (9.50, 4.00), (10.25, 4.20), (10.80, 4.75), (11.00, 5.50),
+    (11.00, 3.50), (11.20, 2.75), (11.75, 2.20), (12.50, 2.00), (13.25, 2.20), (13.80, 2.75), (14.00, 3.50), (14.00, 5.50),
+    (14.20, 4.75), (14.75, 4.20), (15.50, 4.00), (16.25, 4.20), (16.80, 4.75), (17.00, 5.50), (17.00, 7.50), (17.20, 6.75),
+    (17.75, 6.20), (18.50, 6.00), (19.25, 6.20), (19.80, 6.75), (20.00, 7.50), (20.00, 16.00), (19.80, 17.55), (19.20, 19.00),
+    (18.24, 20.24), (17.00, 21.20), (15.55, 21.80), (14.00, 22.00), (12.21, 22.00), (10.74, 21.82), (9.36, 21.28), (8.16, 20.43),
+    (7.20, 19.30), (7.00, 19.00), (6.62, 18.37), (5.94, 17.21), (4.98, 15.51), (3.71, 13.27), (3.52, 12.53), (3.72, 11.80),
+    (4.25, 11.25), (5.03, 10.99), (5.84, 11.09), (6.53, 11.53), (8.00, 13.00),
+]
+
+priv const CLOSED_HAND: [(f64, f64); 53] = [
+    (8.00, 11.00), (8.00, 7.50), (8.20, 6.75), (8.75, 6.20), (9.50, 6.00), (10.25, 6.20), (10.80, 6.75), (11.00, 7.50),
+    (11.00, 6.50), (11.20, 5.75), (11.75, 5.20), (12.50, 5.00), (13.25, 5.20), (13.80, 5.75), (14.00, 6.50), (14.00, 7.50),
+    (14.20, 6.75), (14.75, 6.20), (15.50, 6.00), (16.25, 6.20), (16.80, 6.75), (17.00, 7.50), (17.00, 9.50), (17.20, 8.75),
+    (17.75, 8.20), (18.50, 8.00), (19.25, 8.20), (19.80, 8.75), (20.00, 9.50), (20.00, 14.00), (19.80, 15.55), (19.20, 17.00),
+    (18.24, 18.24), (17.00, 19.20), (15.55, 19.80), (14.00, 20.00), (12.21, 20.00), (10.74, 19.82), (9.36, 19.28), (8.16, 18.43),
+    (7.20, 17.30), (7.00, 17.00), (6.62, 16.37), (5.94, 15.21), (4.98, 13.51), (3.71, 11.27), (3.52, 10.53), (3.72, 9.80),
+    (4.25, 9.25), (5.03, 8.99), (5.84, 9.09), (6.53, 9.53), (8.00, 11.00),
+]
+
+/// The gaps between fingers: x, top, bottom.
+priv const OPEN_GAPS: [(f64, f64, f64); 3] = [(11.0, 5.5, 12.0), (14.0, 5.5, 12.0), (17.0, 7.5, 12.0)]
+priv const CLOSED_GAPS: [(f64, f64, f64); 3] = [(11.0, 7.5, 10.0), (14.0, 7.5, 10.0), (17.0, 9.5, 10.0)]
+
+/// Logical size of the hand images; the hot spot is their centre.
+pub const HAND_SIZE: u32 = 24
+
+/// A white hand with a black outline, as straight-alpha RGBA, `HAND_SIZE * scale` pixels square.
+pub fn hand_image(closed: bool, scale: f64) -> Vec<u8> {
+    let outline: [(f64, f64)] = if closed { CLOSED_HAND } else { OPEN_HAND }
+    let gaps: [(f64, f64, f64)] = if closed { CLOSED_GAPS } else { OPEN_GAPS }
+    let side = (HAND_SIZE.to_f64() * scale).to_u64()
+    let out = Vec.with_capacity<u8>(side * side * 4)
+    let softness = 0.5 / scale
+    for row in 0..side {
+        for column in 0..side {
+            let x = (column.to_f64() + 0.5) / scale
+            let y = (row.to_f64() + 0.5) / scale
+            let inside = false
+            let distance = 1.0e9
+            for i in 1..HAND_POINTS {
+                let (x1, y1) = outline[i - 1]
+                let (x2, y2) = outline[i]
+                if (y1 > y) != (y2 > y) && x < (x2 - x1) * (y - y1) / (y2 - y1) + x1 { inside = !inside }
+                distance = std.f64.min(distance, segment_distance(x, y, x1, y1, x2, y2))
+            }
+            for (gx, top, bottom) in gaps { distance = std.f64.min(distance, segment_distance(x, y, gx, top, gx, bottom)) }
+            let ink = coverage(0.65 - distance, softness)
+            let alpha = if inside { 1.0 } else { ink }
+            let shade = if inside { (255.0 * (1.0 - ink) + 0.5).to_u8() } else { 0 }
+            out.push(shade)
+            out.push(shade)
+            out.push(shade)
+            out.push((255.0 * alpha + 0.5).to_u8())
+        }
+    }
+    out
+}
+
+priv fn coverage(depth: f64, softness: f64) -> f64 { std.num.clamp(depth / softness * 0.5 + 0.5, 0.0, 1.0) }
+
+priv fn segment_distance(x: f64, y: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    let dx = x2 - x1
+    let dy = y2 - y1
+    let length = dx * dx + dy * dy
+    let t = if length == 0.0 { 0.0 } else { std.num.clamp(((x - x1) * dx + (y - y1) * dy) / length, 0.0, 1.0) }
+    let ex = x - (x1 + dx * t)
+    let ey = y - (y1 + dy * t)
+    std.f64.sqrt(ex * ex + ey * ey)
+}

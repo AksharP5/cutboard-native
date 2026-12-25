@@ -1,0 +1,74 @@
+/// What the editor remembers from a press to its release. Port of `PointerDownState` (`excalidraw/types.ts`).
+namespace editor
+
+priv fn is_id(o: Option<str>, id: str) -> bool { if o is .Some(v) { v == id } else { false } }
+
+pub struct Press {
+    /// Where the pointer went down, in the scene.
+    pub origin: geo.Point = geo.Point.ZERO
+    pub origin_in_grid: geo.Point = geo.Point.ZERO
+    /// Cmd or Ctrl was held.
+    pub with_command: bool = false
+    /// The last place that counts for the gesture, in the scene.
+    pub last_coords: geo.Point = geo.Point.ZERO
+    /// The selection as it was when its handle was grabbed (`originalElements`).
+    pub originals: Option<shape.Originals> = .None
+    /// The selection as it was when the drag began.
+    pub dragging: Option<shape.ElementsDrag> = .None
+    pub snap: Option<shape.SnapSubject> = .None
+    pub resize: PressResize = PressResize {}
+    pub hit: PressHit = PressHit {}
+    pub drag: PressDrag = PressDrag {}
+    /// `boxSelection.hasOccurred`.
+    pub box_selected: bool = false
+    /// The event that started it, used when a lost release has to be made up for.
+    pub down: Pointer = Pointer {}
+    /// The time of the press, in milliseconds.
+    pub at: f64 = 0.0
+    /// Whether moves, releases and keys go to the press: not in view mode, unless the tool draws there too.
+    pub is_live: bool = false
+}
+
+pub struct PressResize {
+    pub handle: Option<shape.TransformHandle> = .None
+    pub is_resizing: bool = false
+    pub offset: geo.Point = geo.Point.ZERO
+    pub arrow_direction: shape.ResizeArrowDirection = .Origin
+    pub center: geo.Point = geo.Point.ZERO
+    /// Around the selection when the pointer went down.
+    pub bounds: geo.Bounds = geo.Bounds {}
+}
+
+/// Elements are named by id, since the scene may be reordered in between.
+pub struct PressHit {
+    /// The element the press is about.
+    pub element: Option<str> = .None
+    /// Everything unlocked under the pointer, lowest first.
+    pub all: Vec<str> = []
+    pub was_added_to_selection: bool = false
+    /// What an alt-click selects instead.
+    pub cycle_target: Option<str> = .None
+    pub has_been_duplicated: bool = false
+    /// List markers that duplicating advanced.
+    pub advanced_list_markers: Vec<MarkerAdvance> = []
+    /// The text whose editing handed the press over to a drag.
+    pub edited_text: Option<str> = .None
+    /// The label of an arrow was hit, not the arrow.
+    pub arrow_label: bool = false
+    /// A move pulled a new point out of the line itself, not from under its label.
+    pub pulled_midpoint: bool = false
+    /// The box around several selected elements was hit.
+    pub common_bounding_box: bool = false
+}
+
+pub struct PressDrag {
+    pub has_occurred: bool = false
+    /// From the selection's corner to the pointer.
+    pub offset: Option<geo.Point> = .None
+    pub origin: geo.Point = geo.Point.ZERO
+    pub last_offset: geo.Point = geo.Point.ZERO
+    /// Where each dragged element, label and child of a frame was when the drag began, by id.
+    pub starts: Map<str, geo.Point> = Map.new()
+    /// Set after a lasso selection until the pointer goes down again.
+    pub is_blocked: bool = false
+}

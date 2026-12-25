@@ -1,0 +1,277 @@
+/// Groups, locks and frames. Port of `actionGroup.tsx`, `actionSelectAll.ts`, `actionElementLock.ts` and
+/// `actionFrame.ts`.
+namespace editor
+
+pub fn action_group(mut e: Editor, move action: Action) -> ActionResult {
+    match action.name() {
+        .Group => group_selection(mut e)
+        .Ungroup => ungroup_selection(mut e)
+        .SelectAll => select_all(mut e)
+        .ToggleElementLock => toggle_lock(mut e)
+        .UnlockAllElements => unlock_all(mut e)
+        .SelectAllElementsInFrame => select_all_in_frame(mut e)
+        .RemoveAllElementsFromFrame => remove_all_from_frame(mut e)
+        .UpdateFrameRendering => {
+            e.state.frame_rendering.enabled = !e.state.frame_rendering.enabled
+            .Done(.Eventually)
+        }
+        .WrapSelectionInFrame => {
+            if frame_to_unwrap(mut e) is .Some(frame) { unwrap_frame(mut e, frame) } else { wrap_in_frame(mut e) }
+            .Done(.Immediately)
+        }
+        _ => .Unavailable
+    }
+}
+
+/// `newElementWith` for the element at this position, in place.
+pub fn Editor.update_element(mut e: Editor, i: u64, move update: model.ElementUpdate) {
+    let regroups = update.is_deleted.is_some() || update.frame_id.is_some() || update.container_id.is_some()
+    if !model.new_element_with(mut e.scene.elements[i], move update, mut e.scene.env) { return }
+    if regroups { e.scene.trigger_restructure() } else { e.scene.trigger_update() }
+}
+
+priv fn outermost_group(x: model.Element) -> Option<str> {
+    if x.group_ids.is_empty() { .None } else { .Some(x.group_ids[x.group_ids.len() - 1].clone()) }
+}
+
+pub fn Editor.ids_of(e: Editor, elements: [u64]) -> Set<str> {
+    let ids: Set<str> = Set.new()
+    for i in elements { ids.insert(e.scene.elements[i].id.clone()) }
+    ids
+}
+
+priv fn group_selection(mut e: Editor) -> ActionResult {
+    if !predicate(mut e, .Group) { return .Nothing }
+    let with_labels = e.selection(model.SelectionOptions { include_bound_text_element: true })
+    let selected = shape.get_root_elements(e.scene, with_labels)
+    if selected.len() < 2 { return .Done(.Eventually) }
+    if e.state.selected_group_ids.len() == 1 {
+        let is_grouped = false
+        for id in e.state.selected_group_ids.items_view() {
+            is_grouped = selected.all { i => shape.is_element_in_group(e.scene.elements[i], id) }
+        }
+        if is_grouped { return .Done(.Eventually) }
+    }
+
+    // What comes from several frames, or partly from none, can't stay in them as one group.
+    let first_frame = e.scene.elements[selected[0]].frame_id.clone()
+    if selected.any({ i => e.scene.elements[i].frame_id != first_frame }) {
+        let in_frames: Vec<u64> = []
+        shape.group_by_frame_likes(e.scene, selected).for_each { _, children => { for i in children { in_frames.push(i) } } }
+        shape.remove_elements_from_frame(mut e.scene, in_frames)
+    }
+
+    let id = e.scene.env.random_id()
+    for i in selected {
+        let group_ids = shape.add_to_group(e.scene.elements[i].group_ids, id, e.state.editing_group_id)
+        e.update_element(i, model.ElementUpdate { group_ids: .Some(move group_ids) })
+    }
+
+    // The group goes where its topmost element is, in the order its elements had.
+    let last = selected[0]
+    for i in selected { if i > last { last = i } }
+    let members = shape.get_elements_in_group(e.scene, id)
+    let order: Vec<u64> = [i for i in 0..last if !members.contains(i)]
+    for i in members { order.push(i) }
+    for i in last + 1..e.scene.elements.len() { order.push(i) }
+    let moved = e.ids_of(members)
+    model.permute(mut e.scene.elements, order)
+    model.sync_moved_indices(mut e.scene.elements, moved, mut e.scene.env)
+    e.scene.replace_all_elements(std.mem.take(mut e.scene.elements))
+
+    e.state.selected_group_ids.clear()
+    let live = [i for i in 0..e.scene.elements.len() if !e.scene.elements[i].is_deleted]
+    shape.select_group(id, e.scene, live, mut e.state.editing_group_id, mut e.state.selected_group_ids, mut e.state.selected_element_ids)
+    .Done(.Immediately)
+}
+
+priv fn ungroup_selection(mut e: Editor) -> ActionResult {
+    if e.state.selected_group_ids.is_empty() { return .Done(.Eventually) }
+    for i in 0..e.scene.elements.len() {
+        let group_ids = shape.remove_from_selected_groups(e.scene.elements[i].group_ids, e.state.selected_group_ids)
+        if group_ids.len() == e.scene.elements[i].group_ids.len() { continue }
+        e.update_element(i, model.ElementUpdate { group_ids: .Some(move group_ids) })
+    }
+
+    let frame_ids: Set<str> = Set.new()
+    for i in e.selection() {
+        if e.scene.elements[i].frame_id is .Some(id) { frame_ids.insert(id.clone()) }
+    }
+    let frames = [e.scene.elements[i].id.clone() for i in e.scene.frames() if frame_ids.contains(e.scene.elements[i].id)]
+    let next = select_groups_for_selected_elements(e.scene, e.state.selected_element_ids.clone(), e.state.editing_group_id.clone())
+    for id in frames {
+        let f = e.scene.position(id) ?? continue
+        let all = [i for i in 0..e.scene.elements.len()]
+        let inside = shape.get_elements_in_resizing_frame(e.scene, all, e.scene.elements[f], e.state.editing_group_id, mut e.bounds)
+        shape.replace_all_elements_in_frame(mut e.scene, inside, id)
+    }
+
+    for x in e.scene.elements {
+        if x.is_bound_to_container() { next.ids.remove(x.id) }
+    }
+    let Selection { ids, groups, editing_group } = move next
+    e.state.selected_element_ids = move ids
+    e.state.selected_group_ids = move groups
+    e.state.editing_group_id = move editing_group
+    .Done(.Immediately)
+}
+
+priv fn select_all(mut e: Editor) -> ActionResult {
+    if e.state.selected_linear_element is .Some(line) { if line.is_editing { return .Nothing } }
+    let ids: Set<str> = Set.new()
+    for x in e.scene.elements {
+        if !x.is_deleted && !x.is_bound_to_container() && !x.locked { ids.insert(x.id.clone()) }
+    }
+    let line: Option<model.LinearElementEditor> = .None
+    if ids.len() == 1 && e.scene.elements[0].is_linear() { line = .Some(model.LinearElementEditor.new(e.scene.elements[0])) }
+    let Selection { ids: selected, groups, editing_group } = select_groups_for_selected_elements(e.scene, move ids, .None)
+    e.state.selected_element_ids = move selected
+    e.state.selected_group_ids = move groups
+    e.state.editing_group_id = move editing_group
+    e.state.selected_linear_element = move line
+    .Done(.Immediately)
+}
+
+/// Locks the selection, holding several things together with a temporary group, or unlocks it and ends that group.
+priv fn toggle_lock(mut e: Editor) -> ActionResult {
+    let selected = e.selection(model.SelectionOptions { include_bound_text_element: true, include_elements_in_frames: true })
+    if selected.is_empty() { return .Nothing }
+    let locks = selected.all { i => !e.scene.elements[i].locked }
+    let is_group = selected.len() > 1 && shape.elements_are_in_same_group(e.scene, selected)
+    let outer_group = outermost_group(e.scene.elements[selected[0]])
+    let first_id = e.scene.elements[selected[0]].id.clone()
+    let held_together: Option<str> = if locks && selected.len() > 1 && !is_group { .Some(e.scene.env.random_id()) } else { .None }
+
+    for i in selected {
+        let group_ids = e.scene.elements[i].group_ids.clone()
+        if held_together is .Some(id) { group_ids.push(id.clone()) }
+        if !locks { group_ids.retain { id => !e.state.locked_multi_selections.contains(id) } }
+        e.update_element(i, model.ElementUpdate { locked: .Some(locks), group_ids: .Some(move group_ids) })
+    }
+
+    if !locks {
+        if is_group && outer_group is .Some(id) { e.state.locked_multi_selections.remove(id) }
+        e.state.active_locked_id = .None
+        select_unlocked(mut e, selected)
+        return .Done(.Immediately)
+    }
+    if held_together is .Some(id) { e.state.locked_multi_selections.insert(id.clone()) }
+    e.state.active_locked_id = if held_together.is_some() { move held_together } else if is_group { move outer_group } else { .Some(move first_id) }
+    e.state.selected_element_ids.clear()
+    e.state.selected_group_ids.clear()
+    e.state.selected_linear_element = .None
+    .Done(.Immediately)
+}
+
+priv fn unlock_all(mut e: Editor) -> ActionResult {
+    let locked = [i for i in 0..e.scene.elements.len() if e.scene.elements[i].locked]
+    for i in locked {
+        let group_ids = [id.clone() for id in e.scene.elements[i].group_ids if !e.state.locked_multi_selections.contains(id)]
+        e.update_element(i, model.ElementUpdate { locked: .Some(false), group_ids: .Some(move group_ids) })
+    }
+    locked.retain { i => !e.scene.elements[i].is_deleted }
+    e.state.locked_multi_selections.clear()
+    e.state.active_locked_id = .None
+    select_unlocked(mut e, locked)
+    .Done(.Immediately)
+}
+
+priv fn select_unlocked(mut e: Editor, elements: [u64]) {
+    e.state.selected_element_ids = e.ids_of(elements)
+    e.state.selected_group_ids = shape.select_groups_from_given_elements(e.scene, elements, e.state.editing_group_id)
+}
+
+priv fn selected_frame(mut e: Editor) -> Option<u64> {
+    let selected = e.selection()
+    if selected.is_empty() || !e.scene.elements[selected[0]].is_frame_like() { return .None }
+    .Some(selected[0])
+}
+
+priv fn select_all_in_frame(mut e: Editor) -> ActionResult {
+    let .Some(f) = selected_frame(mut e) else { return .Done(.Eventually) }
+    let children = model.get_frame_children(e.scene, e.scene.elements[f].id)
+    children.retain { i => !e.scene.elements[i].is_bound_to_container() }
+    e.state.selected_element_ids = e.ids_of(children)
+    .Done(.Immediately)
+}
+
+priv fn remove_all_from_frame(mut e: Editor) -> ActionResult {
+    let .Some(f) = selected_frame(mut e) else { return .Done(.Eventually) }
+    let id = e.scene.elements[f].id.clone()
+    shape.remove_all_elements_from_frame(mut e.scene, id)
+    e.state.selected_element_ids = e.ids_of([f])
+    .Done(.Immediately)
+}
+
+/// The selection an action leaves, with the editor of a lone line. `apply_selection` also sees to the link popup.
+pub fn Editor.set_selection(mut e: Editor, move next: Selection) {
+    let Selection { ids, groups, editing_group } = move next
+    e.state.selected_element_ids = move ids
+    e.state.selected_group_ids = move groups
+    e.state.editing_group_id = move editing_group
+    e.refresh_linear_element_editor()
+}
+
+/// `unwrapFrame`: removes the frame, keeping its children selected in its place.
+priv fn unwrap_frame(mut e: Editor, frame: u64) {
+    let id = e.scene.elements[frame].id.clone()
+    let children = model.get_frame_children(e.scene, id)
+    shape.remove_all_elements_from_frame(mut e.scene, id)
+    e.scene.mutate(frame, model.ElementUpdate { is_deleted: .Some(true) })
+    shape.fix_bindings_after_deletion(mut e.scene, [frame])
+    e.set_selection(selection_of(e.scene, children, .None, false))
+}
+
+priv const FRAME_PADDING: f64 = 16.0
+
+priv fn padded(b: geo.Bounds, padding: f64) -> model.Element {
+    model.Element { ty: .Frame, x: b.x1 - padding, y: b.y1 - padding, width: b.x2 - b.x1 + padding * 2.0, height: b.y2 - b.y1 + padding * 2.0 }
+}
+
+/// `wrapInFrame`: wraps the selection in a new frame, along with the deselected elements within it. An image that the
+/// rest is drawn on is framed edge to edge.
+priv fn wrap_in_frame(mut e: Editor) {
+    let selected = e.selection()
+    let around = shape.get_common_bounds(e.scene, selected)
+    let children = framed_with_selection(mut e, selected, around)
+    for i in selected { children.insert(i) }
+    let is_image_frame = selected.any { i =>
+        e.scene.elements[i].ty is .Image && shape.bounds_contain_bounds(shape.get_element_bounds(e.scene.elements[i], e.scene), around)
+    }
+    let framed = [i for i in 0..e.scene.elements.len() if children.contains(i)]
+    let shape_of_frame = if is_image_frame { padded(around, 0.0) } else { padded(shape.get_common_bounds(e.scene, framed), FRAME_PADDING) }
+    let frame = model.new_frame_element(move shape_of_frame, mut e.scene.env)
+    let id = frame.id.clone()
+
+    // Part of a group leaves the rest of it.
+    if e.state.editing_group_id is .Some(editing) {
+        for i in selected {
+            let at = e.scene.elements[i].group_ids.find_index({ g => g == editing }) ?? continue
+            let kept = e.scene.elements[i].group_ids[0..at].to_vec()
+            e.scene.mutate(i, model.ElementUpdate { group_ids: .Some(move kept) })
+        }
+    }
+
+    // Below its lowest child, so that it stays below what is on top of that.
+    let below = if framed.len() > 0 { framed[0] } else { e.scene.elements.len().saturating_sub(1) }
+    e.scene.insert_elements_at_index([move frame], .Some(below))
+    let moved_up = [i + 1 for i in framed]
+    shape.add_elements_to_frame(mut e.scene, moved_up, id)
+    let f = e.scene.position(id) ?? return
+    e.set_selection(selection_of(e.scene, [f], e.state.editing_group_id, false))
+}
+
+/// `getElementsFramedWithSelection`: what else drawing a frame around the padded selection would take in, if it
+/// overlaps the selection. Groups go in whole.
+priv fn framed_with_selection(mut e: Editor, selected: [u64], around: geo.Bounds) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    let live = [i for i in 0..e.scene.elements.len() if !e.scene.elements[i].is_deleted]
+    for i in shape.get_elements_in_new_frame(e.scene, live, padded(around, FRAME_PADDING), mut e.bounds) {
+        if e.is_selected(e.scene.elements[i].id) { continue }
+        let group: Vec<u64> = if outermost_group(e.scene.elements[i]) is .Some(id) { shape.get_elements_in_group(e.scene, id) } else { [i] }
+        if group.any({ j => shape.do_bounds_intersect(shape.get_element_bounds(e.scene.elements[j], e.scene), around) }) {
+            for j in group { out.insert(j) }
+        }
+    }
+    out
+}

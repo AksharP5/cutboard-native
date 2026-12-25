@@ -1,0 +1,132 @@
+/// Saving by itself while another thread waits for the disk.
+namespace service
+
+/// Goes on until something is to be written aside.
+fn Rig.next_draft(mut r: Rig) -> Draft needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    r.s.writes_aside = true
+    r.wait(3000.0)
+    r.s.drafts.pop() ?? fail failure("TEST", "nothing was to be written")
+}
+
+fn Rig.finish(mut r: Rig, d: Draft) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_draft(r.s.places, d)?
+    r.s.place_draft(r.e, d.aside, .None)
+}
+
+fn Rig.add(mut r: Rig, id: str) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio } fails { Failure } {
+    let _ = r.ask("create_elements", "{\"elements\":[${box_at(id)}]}")?
+}
+
+/// Names in the folder that are left of drafts.
+fn left_in(folder: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    [entry.name.clone() for entry in std.sys.Fs.list(folder)? if entry.name.ends_with(".part")].len()
+}
+
+test "the untitled drawing is saved from another thread, and changes made meanwhile come after" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            r.show(.None)?
+            let path = "${r.home}/data/Untitled.excalidraw"
+            r.add("a")?
+            let first = r.next_draft()?
+            assert read(path) == ""
+            r.add("b")?
+            r.wait(3000.0)
+            assert r.s.drafts.is_empty()
+            r.finish(first)?
+            assert read(path).contains("\"a\"") && !read(path).contains("\"b\"")
+            assert at(r.ask("get_state")?, "dirty") == "true"
+            let second = r.next_draft()?
+            r.finish(second)?
+            assert read(path).contains("\"b\"")
+            assert at(r.ask("get_state")?, "dirty") == "false"
+            assert left_in("${r.home}/data")? == 0
+        })?
+    }
+}
+
+test "a draft that comes late never replaces what was saved after it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            r.show(.None)?
+            let path = "${r.home}/data/Untitled.excalidraw"
+            r.add("a")?
+            let late = r.next_draft()?
+            r.add("b")?
+            let _ = r.ask("save")?
+            r.finish(late)?
+            assert read(path).contains("\"b\"")
+
+            r.add("c")?
+            let other = r.next_draft()?
+            std.sys.Fs.write(path, std.bytes.of_str(drawing(box_at("theirs"))))?
+            r.finish(other)?
+            assert read(path).contains("theirs")
+            assert at(r.ask("get_state")?, "conflict") == "true"
+            // What couldn't be saved is kept for the next start instead.
+            let kept = r.next_draft()?
+            r.finish(kept)?
+            let copies = std.sys.Fs.list("${r.home}/state/recovery")?
+            assert copies.len() == 1 && read("${r.home}/state/recovery/${copies[0].name}").contains("\"c\"")
+            assert left_in("${r.home}/data")? == 0
+        })?
+    }
+}
+
+test "a draft that could not be written says why, and leaves the file alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            r.show(.None)?
+            r.add("a")?
+            let draft = r.next_draft()?
+            r.s.place_draft(r.e, draft.aside, .Some("the disk is full"))
+            assert !std.sys.Fs.exists("${r.home}/data/Untitled.excalidraw")?
+            assert r.s.file.error is .Some(why) && why.contains("the disk is full")
+            assert at(r.ask("get_state")?, "dirty") == "true"
+        })?
+    }
+}
+
+test "what a process that died while it wrote has left is removed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            r.show(.None)?
+            r.add("a")?
+            write_draft(r.s.places, r.next_draft()?)?
+            assert left_in("${r.home}/data")? == 1
+            if move std.mem.replace<Option<Claim>>(mut r.claim, .None) is .Some(held) { held.release() }
+            r.s.file = DrawingFile {}
+            r.show(.None)?
+            assert left_in("${r.home}/data")? == 0
+        })?
+    }
+}
+
+test "work that was undone is not kept for the next start, and is again once it is redone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let path = "${r.home}/plan.excalidraw"
+            let copies = "${r.home}/state/recovery"
+            std.sys.Fs.write(path, std.bytes.of_str(drawing(box_at("a"))))?
+            r.show(.Some(path.clone()))?
+            r.add("b")?
+            let first = r.next_draft()?
+            r.finish(first)?
+            assert std.sys.Fs.list(copies.clone())?.len() == 1
+
+            let _ = r.ask("undo")?
+            r.wait(3000.0)
+            assert at(r.ask("get_state")?, "dirty") == "false"
+            assert std.sys.Fs.list(copies.clone())?.len() == 0
+
+            let _ = r.ask("redo")?
+            let again = r.next_draft()?
+            assert std.sys.Fs.list(copies.clone())?.len() == 0
+            // The drawing is left before the copy is in its place.
+            let _ = r.ask("undo")?
+            r.s.leave(mut r.e, r.now)
+            r.finish(again)?
+            assert std.sys.Fs.list(copies.clone())?.len() == 0
+        })?
+    }
+}

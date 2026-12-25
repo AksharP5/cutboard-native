@@ -1,0 +1,263 @@
+/// Keys, typing, input methods and the clipboard while a text is edited. Port of the `onkeydown`, `oninput` and
+/// `onpaste` of `wysiwyg/textWysiwyg.tsx`; what a browser's text area does by itself is in `widget.Field`.
+namespace editor
+
+/// Every key press comes here first while a text is edited. `true` when it was used up.
+pub fn text_editor_key(mut e: Editor, key: Key) -> bool {
+    if !e.text_editor.is_open { return false }
+    if key.composing || e.text_editor.field.preedit.is_some() { return true }
+    let command = key.mods.command()
+    let zoom: Option<ActionName> = .None
+    if !key.mods.shift { for name in [ActionName.ZoomIn, .ZoomOut, .ResetZoom] { if zoom.is_none() && key_test(mut e, name, key) { zoom = .Some(name) } } }
+    if zoom is .Some(name) {
+        let anchor: Option<geo.Point> = .Some(caret_zoom_anchor(e))
+        let _ = perform(mut e, if name is .ZoomIn { .ZoomIn { anchor } } else if name is .ZoomOut { .ZoomOut { anchor } } else { .ResetZoom { anchor } }, .Api)
+        return true
+    }
+    if is_text_auto_resize_shortcut(key) {
+        let is_free = if edited_text(e) is .Some(i) { is_free_text(e.scene.elements[i]) } else { false }
+        if is_free {
+            let _ = perform(mut e, .AutoResize { element: .Some(e.text_editor.id.clone()) }, .Keyboard)
+            return true
+        }
+    }
+    if key_test(mut e, .DecreaseFontSize, key) {
+        let _ = perform(mut e, .Do(.DecreaseFontSize), .Api)
+        return true
+    }
+    if key_test(mut e, .IncreaseFontSize, key) {
+        let _ = perform(mut e, .Do(.IncreaseFontSize), .Api)
+        return true
+    }
+    if key.key == "Escape" {
+        finish_text_edit(mut e, true)
+        return false
+    }
+    for name in [ActionName.SaveToActiveFile, .SaveFileToDisk] {
+        if !key_test(mut e, name, key) { continue }
+        finish_text_edit(mut e, false)
+        let _ = perform(mut e, .Do(name), .Keyboard)
+        return true
+    }
+    if key.key == "Enter" && command {
+        finish_text_edit(mut e, true)
+        return true
+    }
+    if key.key == "Tab" || (command && (key.code == "BracketLeft" || key.code == "BracketRight")) {
+        if key.mods.shift || key.code == "BracketLeft" { outdent(mut e.text_editor.field) } else { indent(mut e.text_editor.field) }
+        text_changed(mut e)
+        return true
+    }
+
+    let requests: Vec<widget.Request> = []
+    let is_taken = e.text_editor.field.take_key(widget_key(key), IS_DARWIN, mut requests)
+    for r in move requests { ask_clipboard(mut e, move r) }
+    if !is_taken { return false }
+    caret_moved(mut e)
+    true
+}
+
+priv fn widget_key(k: Key) -> widget.Key {
+    let m = k.mods
+    widget.Key { key: k.key.clone(), code: k.code.clone(), is_repeat: k.repeat, mods: widget.Mods { shift: m.shift, ctrl: m.ctrl, alt: m.alt, meta: m.meta } }
+}
+
+/// The field changed, or only its caret.
+priv fn caret_moved(mut e: Editor) {
+    e.text_editor.still = e.now
+    if e.text_editor.field.has_changed {
+        text_changed(mut e)
+        return
+    }
+    reveal_caret(mut e)
+}
+
+/// `oninput` and `onChange`.
+priv fn text_changed(mut e: Editor) {
+    e.text_editor.still = e.now
+    e.text_editor.follows_scene = false
+    e.text_editor.field.has_changed = false
+    let (text, _, _) = e.text_editor.field.shown()
+    write_edited_text(mut e, text, false)
+    if edited_text(e) is .Some(i) {
+        follow_bound_arrows(mut e, i)
+        place_edited_text(mut e)
+    }
+    reveal_caret(mut e)
+    follow_caret_from_under_panels(mut e)
+}
+
+/// Text typed or committed by an input method.
+pub fn text_editor_input(mut e: Editor, text: str) {
+    if !e.text_editor.is_open { return }
+    e.text_editor.field.write(plain_text(text))
+    text_changed(mut e)
+}
+
+/// What a text can hold: `normalizeText`, without the control characters no text area takes either.
+priv fn plain_text(text: str) -> str {
+    let out = ""
+    for c in typeface.normalize_text(text).chars() {
+        if c < 0x20 && c != '\n' || c == 0x7f { continue }
+        std.text.push_scalar(mut out, c)
+    }
+    out
+}
+
+pub fn text_editor_compose(mut e: Editor, composition: Composition) {
+    if !e.text_editor.is_open { return }
+    if composition.text == "" && e.text_editor.field.preedit.is_none() { return }
+    e.text_editor.field.compose(composition.text, composition.cursor, composition.selected)
+    text_changed(mut e)
+}
+
+/// The keyboard went to another window or came back. The edit goes on, but nobody is typing: changes to the text from
+/// outside are taken again.
+pub fn text_editor_focus(mut e: Editor, gained: bool) {
+    if !e.text_editor.is_open || gained { return }
+    e.text_editor.press = .None
+    keep_composition(mut e)
+    e.text_editor.follows_scene = true
+}
+
+/// What is being composed becomes text, as when the text area loses the keyboard.
+priv fn keep_composition(mut e: Editor) {
+    let .Some(p) = e.text_editor.field.preedit else { return }
+    let text = p.text.clone()
+    e.text_editor.field.write(text)
+    text_changed(mut e)
+}
+
+// The clipboard
+
+/// Whether the menu of the edited text can do that now: there is nothing to cut or copy without a selection.
+pub fn Editor.can_edit_text_by(e: Editor, name: ActionName) -> bool {
+    let (from, to) = e.text_editor.field.range()
+    from < to || !(name is .Cut | .Copy)
+}
+
+/// Carries out what was chosen in the menu of the edited text, as its keys do.
+pub fn Editor.edit_text_by(mut e: Editor, name: ActionName) {
+    let key = match name {
+        .Cut => "x"
+        .Copy => "c"
+        .Paste => "v"
+        _ => "a"
+    }
+    let _ = text_editor_key(mut e, Key { key, mods: Mods { ctrl: !IS_DARWIN, meta: IS_DARWIN } })
+}
+
+priv fn ask_clipboard(mut e: Editor, move r: widget.Request) {
+    let id = e.next_id()
+    e.text_editor.asked.push(id)
+    match move r {
+        .Copy(text) => e.request(.WriteClipboard { id, content: ClipboardContent { text: move text } })
+        .Paste => e.request(.ReadClipboard { id })
+        .PastePrimary => e.request(.ReadPrimary { id })
+    }
+}
+
+/// The clipboard answered. `true` when it was the editor of a text that had asked.
+pub fn text_editor_reply(mut e: Editor, reply: Reply) -> bool {
+    match reply {
+        .ClipboardWritten { id, .. } => is_asked(mut e, id)
+        .Clipboard { id, content } => {
+            if !is_asked(mut e, id) { return false }
+            if e.text_editor.is_open { text_editor_paste(mut e, content) }
+            true
+        }
+        .Failed { id, .. } => is_asked(mut e, id)
+        _ => false
+    }
+}
+
+priv fn is_asked(mut e: Editor, id: u32) -> bool {
+    let n = e.text_editor.asked.len()
+    e.text_editor.asked.retain { a => a != id }
+    e.text_editor.asked.len() < n
+}
+
+/// Pastes into the edited text. Of elements only their texts are pasted, and nothing when they have none.
+pub fn text_editor_paste(mut e: Editor, content: ClipboardContent) {
+    let words = content.text.clone()
+    if content.elements != "" { words = texts_of_elements(content.elements) ?? "" }
+    let clean = plain_text(words)
+    if clean == "" { return }
+    let (from, _) = e.text_editor.field.range()
+    e.text_editor.field.preedit = .None
+    e.text_editor.field.insert(clean, .None)
+    if words.contains("\t") {
+        // Upstream replaces tabs once they are pasted, and leaves the caret as far in as it was before that.
+        let units = model.utf16_units(words.replace("\r\n", "\n")).len()
+        let kept = std.utf16.utf16_to_utf8_lossy(model.utf16_units(clean)[0..units]).len()
+        e.text_editor.field.go(from + kept, false)
+        e.text_editor.field.note_edit()
+    }
+    text_changed(mut e)
+}
+
+/// `getTextFromElements` of our clipboard formats, `.None` if it is something else.
+priv fn texts_of_elements(json: str) -> Option<str> {
+    let .Ok(doc) = try std.json.Value.parse(json) else { return .None }
+    let format = (doc.get_view("type")?).as_str()?
+    if format != "excalidraw" && format != "excalidraw/clipboard" && format != "excalidraw-api/clipboard" { return .None }
+    let elements = doc.get_view("elements")?
+    if !elements.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0..elements.len() {
+        let x = elements.at_view(i)?
+        let ty = x.get_view("type")?
+        if (ty.as_str() ?? "") != "text" { continue }
+        let text = x.get_view("text")?
+        out.push(text.as_str()?)
+    }
+    .Some(std.text.join(out, "\n\n"))
+}
+
+// Indentation
+
+priv const TAB: str = "    "
+
+/// `getSelectedLinesStartIndices`: where the lines of the selection start, the last one first.
+priv fn selected_line_starts(f: widget.Field) -> Vec<u64> {
+    let (from, to) = f.range()
+    let bytes: [u8] = f.text
+    let first = from
+    while first > 0 && bytes[first - 1] != '\n' { first -= 1 }
+    let starts: Vec<u64> = [first]
+    for i in first..to { if bytes[i] == '\n' { starts.push(i + 1) } }
+    starts.reverse()
+    starts
+}
+
+priv fn indent(mut f: widget.Field) {
+    let (from, to) = f.range()
+    let starts = selected_line_starts(f)
+    f.remember(.None)
+    for at in starts { f.text = "${f.text[0..at]}${TAB}${f.text[at..]}" }
+    f.anchor = from + TAB.len()
+    f.go(to + TAB.len() * starts.len(), true)
+    f.note_edit()
+}
+
+/// Takes up to four spaces off the start of each line.
+priv fn outdent(mut f: widget.Field) {
+    let (from, to) = f.range()
+    // The first line that loses some, and how many do.
+    let first: Option<u64> = .None
+    let count: u64 = 0
+    for at in selected_line_starts(f) {
+        let spaces: u64 = 0
+        while spaces < TAB.len() && at + spaces < f.text.len() && f.text.byte(at + spaces) == ' ' { spaces += 1 }
+        if spaces == 0 { continue }
+        if count == 0 { f.remember(.None) }
+        f.text = "${f.text[0..at]}${f.text[at + spaces..]}"
+        first = .Some(at)
+        count += 1
+    }
+    let .Some(line) = first else { return }
+    f.anchor = if from > line { std.num.max(from.saturating_sub(TAB.len()), line) } else { from }
+    let end = std.num.max(f.anchor, to.saturating_sub(TAB.len() * count))
+    f.go(end, true)
+    f.note_edit()
+}

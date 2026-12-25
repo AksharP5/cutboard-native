@@ -1,0 +1,26 @@
+# Removes what install.ps1 installed. Drawings and settings stay.
+$ErrorActionPreference = 'Stop'
+$at = $PSScriptRoot
+if ((Split-Path $at -Leaf) -eq 'Cutboard' -or (Test-Path "$at\cutboard.exe")) { } else { throw "$at is not a Cutboard installation" }
+Get-Process cutboard -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$at\*" } | ForEach-Object { throw 'Close Cutboard first' }
+
+$classes = 'HKCU:\Software\Classes'
+foreach ($type in @('.excalidraw', 'Cutboard.Drawing'), @('.excalidrawlib', 'Cutboard.Library')) {
+    $extension, $id = $type
+    Remove-Item -Recurse -Force "$classes\$id" -ErrorAction SilentlyContinue
+    if (Test-Path "$classes\$extension\OpenWithProgids") { Remove-ItemProperty "$classes\$extension\OpenWithProgids" $id -ErrorAction SilentlyContinue }
+    if ((Get-ItemProperty "$classes\$extension" -ErrorAction SilentlyContinue).'(default)' -eq $id) { Set-ItemProperty "$classes\$extension" '(default)' '' }
+}
+if ((Get-ItemProperty "$classes\cutboard-native\shell\open\command" -ErrorAction SilentlyContinue).'(default)' -like "*$at*") { Remove-Item -Recurse -Force "$classes\cutboard-native" }
+Remove-Item "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Cutboard.lnk" -ErrorAction SilentlyContinue
+$environment = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+$path = $environment.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+$environment.SetValue('Path', (($path -split ';' | Where-Object { $_ -and $_ -ne $at }) -join ';'), 'ExpandString')
+$environment.Close()
+Remove-Item -Recurse -Force 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Cutboard' -ErrorAction SilentlyContinue
+foreach ($part in 'cutboard.exe', 'cutboard.com', 'SDL3.dll', 'icon.ico', 'assets', 'licenses') {
+    if (Test-Path "$at\$part") { Remove-Item -Recurse -Force "$at\$part" }
+}
+Remove-Item -Force "$at\uninstall.ps1"
+if (-not (Get-ChildItem $at)) { Set-Location $env:TEMP; Remove-Item $at }
+Write-Host 'Removed Cutboard. Your drawings were not touched.'

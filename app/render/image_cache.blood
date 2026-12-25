@@ -1,0 +1,70 @@
+/// `ImageCache` of `excalidraw/scene`: the decoded pictures of a document's files, by file id.
+namespace render
+
+/// A decoded file. Crops and sizes are in natural pixels; the stored picture may have more or fewer than those.
+@derive(Copy)
+pub struct Picture {
+    /// What is drawn in light and in dark mode.
+    pub light: PictureId
+    pub dark: PictureId
+    pub width: f64
+    pub height: f64
+    /// Differs for every picture ever put in, unlike a `PictureId`, which is used again.
+    pub serial: u64
+}
+
+@derive(Copy, Eq)
+pub enum PictureId {
+    /// In `ImageCache.store`.
+    Pixels(u32)
+    /// In `ImageCache.drawings`.
+    Drawing(u32)
+}
+
+/// Decoded pictures and the store they are drawn from. A file that isn't here yet is drawn as a placeholder.
+pub struct ImageCache {
+    pub store: raster.ImageStore = raster.ImageStore.new()
+    pub drawings: raster.ListStore = raster.ListStore.new()
+    priv by_file: Map<str, Picture> = Map.new()
+    priv next_serial: u64 = 1
+    emojis: typeface.ColorGlyphs = typeface.ColorGlyphs.new()
+}
+
+pub fn ImageCache.new() -> ImageCache { ImageCache {} }
+pub fn ImageCache.get(c: ImageCache, file_id: str) -> Option<Picture> { c.by_file.lookup(file_id) }
+pub fn ImageCache.has(c: ImageCache, file_id: str) -> bool { c.by_file.contains(file_id) }
+
+/// Changes whenever a picture is put in.
+pub fn ImageCache.epoch(c: ImageCache) -> u64 { c.next_serial }
+
+/// Puts in what `decode_image` made of a file, in place of what was there.
+pub fn ImageCache.insert(mut c: ImageCache, file_id: str, move picture: DecodedImage) {
+    c.remove(file_id)
+    let width = picture.width
+    let height = picture.height
+    let (light, dark): (PictureId, PictureId) = match picture.look {
+        .Photo(pixels) => {
+            let id = c.store.insert(pixels)
+            (.Pixels(id), .Pixels(id))
+        }
+        .Baked { light, dark } => (.Pixels(c.store.insert(light)), .Pixels(c.store.insert(dark)))
+        .Drawing { light, dark } => (.Drawing(c.drawings.insert(light)), .Drawing(c.drawings.insert(dark)))
+    }
+    c.by_file.insert(file_id.clone(), Picture { light, dark, width, height, serial: c.next_serial })
+    c.next_serial += 1
+}
+
+pub fn ImageCache.remove(mut c: ImageCache, file_id: str) {
+    let .Some(old) = c.by_file.lookup(file_id) else { return }
+    match old.light {
+        .Pixels(id) => {
+            c.store.remove(id)
+            if old.dark is .Pixels(dark) { if dark != id { c.store.remove(dark) } }
+        }
+        .Drawing(id) => {
+            c.drawings.remove(id)
+            if old.dark is .Drawing(dark) { c.drawings.remove(dark) }
+        }
+    }
+    let _ = c.by_file.remove(file_id)
+}

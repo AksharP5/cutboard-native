@@ -1,0 +1,383 @@
+/// Brings the interface to every state in which upstream's was captured, by the same presses and keys, and compares
+/// where all controls and words are. `scripts/chrome-screens.ts` writes the fixture.
+///
+/// `CHROME_STATE=<name>` runs one state. `CHROME_PICTURES=<folder>` also writes each as a PAM image, light and dark, and
+/// all differences.
+namespace chrome
+
+priv const SHIFT_CTRL: editor.Mods = editor.Mods { shift: true, ctrl: true }
+
+/// Draws a small rectangle where narrow windows have room for one.
+priv fn Stage.box(mut s: Stage, x: f64 = 200.0, y: f64 = 250.0) { s.draw("r", x, y, x + 120.0, y + 80.0) }
+
+/// A diagonal, for lines and arrows in narrow windows.
+priv fn Stage.slope(mut s: Stage, key: str, x: f64 = 300.0) { s.draw(key, x, 300.0, x + 100.0, 380.0) }
+
+priv fn Stage.write(mut s: Stage, x: f64 = 600.0, words: str = "Hello there") {
+    s.key("t")
+    s.click_at(x, 400.0)
+    s.type_text(words)
+    s.key("Escape")
+}
+
+priv fn Stage.three(mut s: Stage) {
+    s.draw("r")
+    s.draw("o", 850.0, 350.0, 950.0, 450.0)
+    s.draw("d", 600.0, 520.0, 700.0, 620.0)
+    s.key("a", CTRL)
+}
+
+fn Stage.scribble(mut s: Stage) {
+    s.key("p")
+    s.point(.Move, 600.0, 400.0)
+    s.point(.Down, 600.0, 400.0)
+    for i in 0..40 {
+        s.send(.Pointer(editor.Pointer { phase: .Move, x: 600.0 + i.to_f64() * 5.0, y: 400.0 + geo.js.sin(i.to_f64() / 4.0) * 40.0, buttons: 1, pressure: 0.5 }))
+    }
+    s.point(.Up, 795.0, 400.0)
+    s.key("a", CTRL)
+    s.key("v")
+    s.key("a", CTRL)
+}
+
+priv const TOOL_KEYS: [(str, str); 14] = [
+    ("rectangle", "r"), ("diamond", "d"), ("ellipse", "o"), ("arrow", "a"), ("line", "l"), ("draw", "p"), ("text", "t"), ("sticky", "n"), ("eraser", "e"), ("frame", "f"), ("laser", "k"), ("hand", "h")
+    ("image-none", "v"), ("bucket", "b")
+]
+
+priv const RIGHT: Press = Press { button: .Right }
+const MIDDLE: Press = Press { button: .Middle }
+
+/// The buttons of the narrow styles by their place in the column, or in the row on phones.
+fn Stage.nth(mut s: Stage, i: u64) {
+    if s.c.parts.device.is_phone() { s.click_at(30.0 + 38.0 * i.to_f64(), 764.0) } else { s.click_at(40.0, 96.0 + 48.0 * i.to_f64()) }
+}
+
+priv fn Stage.play_full(mut s: Stage, state: str) -> bool needs { std.test.Asserts } fails { NoControl } {
+    if state.starts_with("tool-") {
+        for (tool, key) in TOOL_KEYS {
+            if tool == state[5..] {
+                s.key(key)
+                if tool == "eraser" { s.point(.Move, 700.0, 400.0) }
+                return true
+            }
+        }
+    }
+    match state {
+        "welcome" => ()
+        "main-menu" => s.click(.Button, "Menu")?
+        "more-tools" => s.click(.Button, "More tools")?
+        "zoom-menu" => s.click(.Button, "Zoom: 100%")?
+        "minimap" => {
+            s.draw("r")
+            s.click(.Button, "Minimap")?
+        }
+        "stats" => {
+            s.draw("r")
+            s.key("/", ALT)
+        }
+        "stats-empty" => s.key("/", ALT)
+        "stats-ellipse" => {
+            s.draw("o")
+            s.key("/", ALT)
+        }
+        "stats-multi" => {
+            s.draw("r")
+            s.draw("o", 300.0, 350.0, 400.0, 470.0)
+            s.key("a", CTRL)
+            s.key("/", ALT)
+        }
+        "stats-grid" => {
+            s.draw("r")
+            s.key("'", CTRL)
+            s.key("/", ALT)
+        }
+        "unlock-popup" => {
+            s.draw("r")
+            s.key("l", SHIFT_CTRL)
+        }
+        "frame-name" => {
+            s.draw("f")
+            s.click_at(615.0, 338.0)
+            s.click_at(615.0, 338.0, Press { clicks: 2 })
+        }
+        "cursor-hint" => {
+            s.point(.Move, 700.0, 400.0)
+            s.key("a")
+        }
+        "scroll-back" => {
+            s.draw("r")
+            s.send(.Wheel(editor.Wheel { x: 700.0, y: 600.0, dy: 4000.0 }))
+        }
+        "link-info" => {
+            s.draw("r")
+            s.key("k", CTRL)
+            s.type_text("example.com")
+            s.key("Enter")
+        }
+        "web-embed-tool" => {
+            s.click(.Button, "More tools")?
+            s.click(.MenuItem, "Web Embed")?
+        }
+        "tooltip-rectangle" => {
+            let at = s.place(.Button, "Rectangle")?
+            s.point(.Move, at.x, at.y)
+            s.wait(900.0)
+        }
+        "context-canvas" => s.click_at(700.0, 600.0, RIGHT)
+        "context-rect" => {
+            s.draw("r")
+            s.click_at(602.0, 400.0, RIGHT)
+        }
+        "context-text" => {
+            s.write()
+            s.click_at(630.0, 400.0, RIGHT)
+        }
+        "context-multi" => {
+            s.three()
+            s.click_at(602.0, 400.0, RIGHT)
+        }
+        "context-arrow" => {
+            s.draw("a")
+            s.click_at(700.0, 410.0, RIGHT)
+        }
+        "stroke-picker" => {
+            s.draw("r")
+            s.click(.Button, "Stroke")?
+        }
+        "background-picker" => {
+            s.draw("r")
+            s.click(.Button, "Background")?
+        }
+        "fill-styles" => {
+            s.draw("r")
+            s.click(.Radio, "#a5d8ff")?
+        }
+        "tool-lock" => {
+            s.click(.Button, "Keep selected tool active after drawing")?
+            s.key("r")
+        }
+        "sel-diamond" => s.draw("d")
+        "sel-ellipse" => s.draw("o")
+        "sel-arrow" => s.draw("a")
+        "sel-line" => s.draw("l")
+        "sel-draw" => s.scribble()
+        "sel-text" => s.write()
+        "sel-sticky" => {
+            s.draw("n")
+            s.type_text("Buy milk")
+            s.key("Escape")
+        }
+        "sel-frame" => s.draw("f")
+        "sel-multi" => s.three()
+        "sel-label" => {
+            s.draw("r")
+            s.key("Enter")
+            s.type_text("Label")
+            s.key("Escape")
+        }
+        "editing-text" => {
+            s.key("t")
+            s.click_at(600.0, 400.0)
+            s.type_text("Typing here\nsecond line")
+        }
+        "linear-editor" => {
+            s.draw("a")
+            s.key("Enter", CTRL)
+        }
+        "arrowhead-picker" => {
+            s.draw("a")
+            s.click(.Button, "arrowhead_end")?
+        }
+        "font-picker" => {
+            s.write()
+            s.click(.Button, "Show font picker")?
+        }
+        "link-editor" => {
+            s.draw("r")
+            s.key("k", CTRL)
+        }
+        "shape-switch" => {
+            s.draw("r")
+            s.key("Tab")
+        }
+        "locked" => {
+            s.draw("r")
+            s.key("l", SHIFT_CTRL)
+            s.click_at(602.0, 400.0)
+        }
+        "flowchart" => {
+            s.draw("r")
+            s.send(.Key(editor.Key { key: "Control", code: "ControlLeft", mods: CTRL }))
+            s.key("ArrowRight", CTRL)
+        }
+        "grid" => {
+            s.draw("r")
+            s.key("'", CTRL)
+        }
+        "zen" => {
+            s.draw("r")
+            s.key("z", ALT)
+        }
+        "view-mode" => {
+            s.draw("r")
+            s.key("r", ALT)
+        }
+        "preferences" => {
+            s.click(.Button, "Menu")?
+            let at = s.place(.MenuItem, "Preferences")?
+            s.point(.Move, at.x, at.y)
+            s.wait(400.0)
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn Stage.play_narrow(mut s: Stage, state: str) -> bool needs { std.test.Asserts } fails { NoControl } {
+    match state {
+        "size-narrow" | "size-short" | "size-phone" | "size-640" | "phone-landscape" => s.box()
+        "size-wide" => s.box(700.0)
+        "size-1000" => s.box(500.0)
+        "compact-line" => s.slope("l")
+        "compact-arrow" => s.slope("a")
+        "compact-text" => s.write()
+        "compact-multi" => {
+            s.box()
+            s.box(400.0, 400.0)
+            s.key("a", CTRL)
+        }
+        "compact-styles" | "phone-styles" => {
+            s.box()
+            s.nth(2)
+        }
+        "compact-actions" => {
+            s.box()
+            s.nth(5)
+        }
+        "compact-arrow-props" => {
+            s.slope("a")
+            s.nth(2)
+        }
+        "compact-text-props" => {
+            s.write()
+            s.nth(3)
+        }
+        "compact-selection" => s.click(.Button, "Selection")?
+        "compact-draw" => s.click(.Button, "Draw")?
+        "compact-more" | "phone-more" => s.click(.Button, "More tools")?
+        "compact-stroke" | "phone-stroke" => {
+            s.box()
+            s.nth(0)
+        }
+        "phone-welcome" => ()
+        "phone-menu" => s.click(.Button, "Menu")?
+        "phone-shapes" => s.click(.Button, "Rectangle")?
+        "phone-actions" => {
+            s.box()
+            s.nth(3)
+        }
+        "phone-arrow" => s.slope("a", 100.0)
+        "phone-text" => s.write(120.0, "Hi")
+        "phone-view" => {
+            s.box()
+            s.key("r", ALT)
+        }
+        "rtl-rectangle" => s.key("r")
+        "rtl-menu" => s.click_at(1406.0, 34.0)
+        "rtl-more" => {
+            let name = s.c.parts.t("toolBar.extraTools")
+            s.click(.Button, name)?
+        }
+        "rtl-stroke" => {
+            s.draw("r")
+            s.click_at(1254.0, 124.0)
+        }
+        _ => return s.play_full(state)?
+    }
+    true
+}
+
+/// A control or a run of words of upstream's, and where it is.
+priv struct Spot { name: str, x: f64, y: f64, w: f64, h: f64 }
+
+/// Whether a box, from one place to another, is the one upstream has. The box of words may be wider in one of the two.
+priv fn is_in_place(from: f64, to: f64, start: f64, size: f64, is_words: bool) -> bool {
+    let near = (from - start).abs() <= 1.0
+    let far = (to - start - size).abs() <= 1.0
+    near && far || is_words && (near || far || (from + to - start * 2.0 - size).abs() <= 2.0)
+}
+
+priv fn Stage.differences(s: Stage, state: str, spots: [Spot]) -> Vec<str> {
+    let off: Vec<str> = []
+    let ours = s.c.ui.access()
+    let is_rtl = state.starts_with("rtl-")
+    // Upstream tells more about where drawings are kept, which pushes what is below it down.
+    let heading = spots.find_index({ x => x.name == "welcome heading" })
+    let own = s.c.ui.find(.None, s.c.parts.t("app.savedHere"))
+    let lift = if heading is .Some(i) && own is .Some(o) { (spots[i].h - (o.bounds.y2 - o.bounds.y1)) / 2.0 } else { 0.0 }
+    // The menu has two lines of its own, which push what is below them down.
+    let added = if s.c.ui.find(.MenuItem, s.c.parts.t("app.project.new")) is .Some(line) { (line.bounds.y2 - line.bounds.y1 + 1.0) * 2.0 } else { 0.0 }
+    for spot in spots {
+        if spot.name == "welcome heading" { continue }
+        let y = if spot.w == 300.0 { spot.y - lift } else { spot.y }
+        let is_found = false
+        let seen = ""
+        for a in ours {
+            if a.name != spot.name { continue }
+            let b = a.bounds
+            let is_words = a.role is .None | .Status | .Heading
+            // From right to left, upstream's menus stay on the left of their buttons while these are mirrored, Hebrew is in
+            // another font, and one margin is on the other side.
+            let is_mirrored = is_rtl && (is_words || a.role is .MenuItem | .MenuItemCheckbox || state == "rtl-menu" && spot.y > 60.0 && spot.y < 500.0 || (b.x1 - spot.x).abs() <= 2.0)
+            // The menu of the widgets leaves less room for ticks.
+            let is_ticked = state == "context-canvas" && a.role is .MenuItem | .MenuItemCheckbox && (spot.w - b.x2 + b.x1 - 10.0).abs() < 1.0
+            // Upstream's words start with the icon before them.
+            let is_after_icon = state == "font-picker" && a.role is .None && (b.x1 - spot.x - 17.2).abs() < 1.0
+            is_found = is_found || (is_ticked || is_mirrored || is_after_icon || is_in_place(b.x1, b.x2, spot.x, spot.w, is_words)) && (is_in_place(b.y1, b.y2, y, spot.h, is_words) || is_in_place(b.y1, b.y2, y + added, spot.h, is_words))
+            seen.push(" (${b.x1} ${b.y1} ${b.x2 - b.x1} ${b.y2 - b.y1})")
+        }
+        if !is_found { off.push("$state / ${spot.name}:${if seen.is_empty() { " missing" } else { seen }}, upstream ${spot.x} ${spot.y} ${spot.w} ${spot.h}") }
+    }
+    for a in ours {
+        // Upstream's was still fading in.
+        if a.name == "Exit zen mode" { continue }
+        // Upstream's has a placeholder and no name.
+        if state == "font-picker" && a.role is .TextField { continue }
+        if a.role is .None | .Status | .Tooltip | .Group | .Toolbar | .Region | .RadioGroup | .Menu | .Dialog | .List | .Separator | .Image { continue }
+        let name = a.name.clone()
+        if name == s.c.parts.t("app.project.new") || name == s.c.parts.t("app.project.open") { continue }
+        if spots.find_index({ x => x.name == name }) is .None { off.push("$state / $name: only here, ${a.role} (${a.bounds.x1} ${a.bounds.y1})") }
+    }
+    off
+}
+
+test "controls and words are where upstream has them in every state" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let source = std.sys.Fs.read_text("app/chrome/fixtures/screens.json")?
+    let only = (try std.os.env("CHROME_STATE")).ok()
+    let pictures = (try std.os.env("CHROME_PICTURES")).ok()
+    let screens = std.json.Cursor.new(source)
+    let off = ""
+    while screens.next_elem()? is .Some(screen) {
+        let state = screen.index(0)?.as_str()?
+        if only is .Some(o) { if !state.starts_with(o) { continue } }
+        let spots: Vec<Spot> = []
+        let list = screen.index(3)?
+        while list.next_elem()? is .Some(spot) {
+            spots.push(Spot { name: spot.index(0)?.as_str()?, x: spot.index(1)?.as_f64()?, y: spot.index(2)?.as_f64()?, w: spot.index(3)?.as_f64()?, h: spot.index(4)?.as_f64()? })
+        }
+        let s = Stage.open(screen.index(1)?.as_f64()?, screen.index(2)?.as_f64()?)?
+        defer s.close()
+        if state.starts_with("rtl-") {
+            s.c.parts.lang = Lang.of("he-IL")
+            s.c.invalidate()
+            s.settle()
+        }
+        if (try s.play_narrow(state)) is .Err(e) { off.push("\n$state: no control called ${e.name}") }
+        s.wait(500.0)
+        for line in s.differences(state, spots) { off.push("\n$line") }
+        if pictures is .Some(folder) { s.picture("$folder/light-$state.pam", false, if state == "cursor-hint" { 0.0 } else { 700.0 })?; s.picture("$folder/dark-$state.pam", true)? }
+    }
+    if pictures is .Some(folder) { std.sys.write_text("$folder/differences.txt", off)? }
+    if !off.is_empty() { std.test.fail_msg(off) }
+} }

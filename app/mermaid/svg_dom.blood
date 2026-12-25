@@ -1,0 +1,195 @@
+/// The elements of an SVG that Pele drew, and the selectors the converter finds them with.
+namespace mermaid
+
+struct SvgAttribute { name: str, value: str }
+
+/// An element, or a piece of text when it has no tag. Nodes are kept in document order: what is inside node `i` is the nodes
+/// from `i + 1` to `end`.
+struct SvgNode {
+    tag: str
+    attributes: Vec<SvgAttribute> = []
+    text: str = ""
+    parent: u64
+    end: u64 = 0
+}
+
+/// Node 0 is the `svg` element. Methods take `NONE` for a node that isn't there and answer as if it were empty.
+struct Svg {
+    nodes: Vec<SvgNode>
+    /// The size of text that says none itself: the one the diagram was drawn for.
+    size: f64
+}
+
+priv fn xml_text(raw: str) -> str {
+    if !raw.contains("&") { return raw[..].clone() }
+    raw[..].clone().replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
+}
+
+fn parse_svg(text: str, size: f64) -> Svg {
+    let b: [u8] = text
+    let nodes: Vec<SvgNode> = []
+    let open = NONE
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '<' {
+            let stop = index_or_end(text, "<", i)
+            nodes.push(SvgNode { tag: "", text: xml_text(text[i..stop]), parent: open, end: nodes.len() + 1 })
+            i = stop
+            continue
+        }
+        if at(b, i + 1) == '/' {
+            nodes[open].end = nodes.len()
+            open = nodes[open].parent
+            i = index_or_end(text, ">", i) + 1
+            continue
+        }
+        let k = i + 1
+        while !is_space(b, k) && b[k] != '>' && b[k] != '/' { k += 1 }
+        let node = SvgNode { tag: text[i + 1..k].clone(), parent: open, end: nodes.len() + 1 }
+        while true {
+            k = skip_space(b, k)
+            if b[k] == '>' || b[k] == '/' { break }
+            let equals = index_or_end(text, "=", k)
+            let stop = index_or_end(text, "\"", equals + 2)
+            node.attributes.push(SvgAttribute { name: text[k..equals].clone(), value: xml_text(text[equals + 2..stop]) })
+            k = stop + 1
+        }
+        let closed = b[k] == '/'
+        i = k + (if closed { 2 } else { 1 })
+        nodes.push(move node)
+        if !closed { open = nodes.len() - 1 }
+    }
+    Svg { nodes, size }
+}
+
+fn Svg.tag(s: Svg, node: u64) -> str { if node == NONE { "" } else { s.nodes[node].tag.clone() } }
+
+fn Svg.has(s: Svg, node: u64, name: str) -> bool {
+    if node == NONE { return false }
+    for a in s.nodes[node].attributes { if a.name == name { return true } }
+    false
+}
+
+/// An attribute's value, empty when it isn't set.
+fn Svg.attr(s: Svg, node: u64, name: str) -> str {
+    if node == NONE { return "" }
+    for a in s.nodes[node].attributes { if a.name == name { return a.value.clone() } }
+    ""
+}
+
+/// `Number(element.getAttribute(name)) || 0`.
+fn Svg.number(s: Svg, node: u64, name: str) -> f64 {
+    let x = to_number(s.attr(node, name))
+    if x.is_nan() { 0.0 } else { x }
+}
+
+fn Svg.has_class(s: Svg, node: u64, name: str) -> bool { contains_text(split(s.attr(node, "class"), " "), name) }
+
+fn Svg.text(s: Svg, node: u64) -> str {
+    if node == NONE { return "" }
+    let out = ""
+    for k in node..s.nodes[node].end { out.push(s.nodes[k].text) }
+    out
+}
+
+/// The elements directly inside one.
+fn Svg.children(s: Svg, node: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if node == NONE { return out }
+    let k = node + 1
+    while k < s.nodes[node].end {
+        if !s.nodes[k].tag.is_empty() { out.push(k) }
+        k = s.nodes[k].end
+    }
+    out
+}
+
+/// A tag, classes and attributes that must be there, and whether the part before it is the parent (or any ancestor).
+struct SvgSelector { tag: str = "", classes: Vec<str> = [], attributes: Vec<str> = [], child: bool = false, scope: bool = false }
+
+priv fn parse_selector(text: str) -> Vec<SvgSelector> {
+    let out: Vec<SvgSelector> = []
+    let child = false
+    for word in split(trim(text), " ") {
+        if word == ">" {
+            child = true
+            continue
+        }
+        let part = SvgSelector { child, scope: word == ":scope" }
+        child = false
+        if !part.scope {
+            for m in rx("([.\\[]?)([\\w-]+)\\]?").find_all(word) {
+                match m.text(word, 1) {
+                    "." => part.classes.push(m.text(word, 2))
+                    "[" => part.attributes.push(m.text(word, 2))
+                    _ => part.tag = m.text(word, 2)
+                }
+            }
+        }
+        out.push(move part)
+    }
+    out
+}
+
+fn Svg.fits(s: Svg, node: u64, part: SvgSelector, scope: u64) -> bool {
+    if part.scope { return node == scope }
+    if !part.tag.is_empty() && s.nodes[node].tag != part.tag { return false }
+    for c in part.classes { if !s.has_class(node, c) { return false } }
+    for a in part.attributes { if !s.has(node, a) { return false } }
+    true
+}
+
+fn Svg.matches(s: Svg, node: u64, parts: [SvgSelector], scope: u64) -> bool {
+    let last = parts.len() - 1
+    if !s.fits(node, parts[last], scope) { return false }
+    if last == 0 { return true }
+    let up = s.nodes[node].parent
+    while up != NONE {
+        if s.matches(up, parts[..last], scope) { return true }
+        if parts[last].child { return false }
+        up = s.nodes[up].parent
+    }
+    false
+}
+
+/// `querySelectorAll`: every element inside `node` that one of the selectors, separated by commas, takes.
+fn Svg.all(s: Svg, node: u64, selector: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if node == NONE { return out }
+    let list: Vec<Vec<SvgSelector>> = []
+    for one in split(selector, ",") { list.push(parse_selector(one)) }
+    for k in node + 1..s.nodes[node].end {
+        if s.nodes[k].tag.is_empty() { continue }
+        for parts in list {
+            if s.matches(k, parts, node) {
+                out.push(k)
+                break
+            }
+        }
+    }
+    out
+}
+
+/// `querySelector`, or `NONE`.
+fn Svg.first(s: Svg, node: u64, selector: str) -> u64 {
+    let found = s.all(node, selector)
+    if found.is_empty() { NONE } else { found[0] }
+}
+
+/// Elements by their `data-id`, in document order; the first of those that share one.
+struct SvgIndex { ids: Vec<str>, nodes: Vec<u64>, places: Map<str, u64> }
+
+/// `getElementsByDataId`.
+fn Svg.by_id(s: Svg, selector: str) -> SvgIndex {
+    let out = SvgIndex { ids: [], nodes: [], places: Map.new() }
+    for node in s.all(0, selector) {
+        let id = s.attr(node, "data-id")
+        if out.places.contains(id) { continue }
+        out.places.insert(id.clone(), node)
+        out.ids.push(id)
+        out.nodes.push(node)
+    }
+    out
+}
+
+fn SvgIndex.get(m: SvgIndex, id: str) -> u64 { m.places.lookup(id) ?? NONE }

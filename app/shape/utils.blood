@@ -1,0 +1,221 @@
+/// Port of `element/src/utils.ts`: the lines and curves an element's outline is made of. Upstream caches them per
+/// element; here they cost less to build than to look up.
+namespace shape
+
+pub const LINE_CONFIRM_THRESHOLD: f64 = 8.0
+pub const DEFAULT_PROPORTIONAL_RADIUS: f64 = 0.25
+pub const DEFAULT_ADAPTIVE_RADIUS: f64 = 32.0
+const STICKY_NOTE_CORNER_RADIUS_RATIO: f64 = 0.04
+const STICKY_NOTE_MAX_CORNER_RADIUS: f64 = 16.0
+
+/// `ElementShape`: line segments and curves, each in outline order.
+@derive(Eq)
+pub struct Outline { pub lines: Vec<geo.LineSegment> = [], pub curves: Vec<geo.Curve> = [] }
+
+/// `pointRotateRads` around one centre, with the trigonometry done once.
+@derive(Copy)
+pub struct Rotation { pub center: geo.Point, pub sin: f64, pub cos: f64, pub still: bool }
+
+@inline
+pub fn rotation(center: geo.Point, angle: f64) -> Rotation {
+    if angle == 0.0 || angle.is_nan() { return Rotation { center, sin: 0.0, cos: 1.0, still: true } }
+    let (sin, cos) = geo.js.sin_cos(angle)
+    Rotation { center, sin, cos, still: false }
+}
+
+@inline
+pub fn Rotation.apply(r: Rotation, p: geo.Point) -> geo.Point {
+    if r.still { p } else { geo.point_rotate_sin_cos(p, r.center, r.sin, r.cos) }
+}
+
+pub fn Rotation.apply_curve(r: Rotation, c: geo.Curve) -> geo.Curve {
+    geo.curve(r.apply(c.a), r.apply(c.b), r.apply(c.c), r.apply(c.d))
+}
+
+/// `isPathALoop`: whether the first and last points are close enough to close the path at this zoom.
+pub fn is_path_a_loop(points: [geo.Point], zoom: f64 = 1.0) -> bool {
+    points.len() >= 3 && geo.point_distance(points[0], points[points.len() - 1]) <= LINE_CONFIRM_THRESHOLD / zoom
+}
+
+pub fn get_corner_radius(x: f64, e: model.Element) -> f64 {
+    let .Some(roundness) = e.roundness else { return 0.0 }
+    match roundness.ty {
+        1 | 2 => x * DEFAULT_PROPORTIONAL_RADIUS
+        3 => {
+            let fixed = roundness.value ?? DEFAULT_ADAPTIVE_RADIUS
+            if x <= fixed / DEFAULT_PROPORTIONAL_RADIUS { x * DEFAULT_PROPORTIONAL_RADIUS } else { fixed }
+        }
+        _ => 0.0
+    }
+}
+
+/// `getStickyNoteCornerRadius`.
+pub fn get_sticky_note_corner_radius(e: model.Element) -> f64 {
+    if e.roundness.is_none() { return 0.0 }
+    geo.js.min(geo.js.min(e.width, e.height) * STICKY_NOTE_CORNER_RADIUS_RATIO, STICKY_NOTE_MAX_CORNER_RADIUS)
+}
+
+priv fn rounded_corner(from: geo.Point, corner: geo.Point, to: geo.Point) -> geo.Curve {
+    geo.curve(
+        from,
+        geo.pt(from.x + 2.0 / 3.0 * (corner.x - from.x), from.y + 2.0 / 3.0 * (corner.y - from.y)),
+        geo.pt(to.x + 2.0 / 3.0 * (corner.x - to.x), to.y + 2.0 / 3.0 * (corner.y - to.y)),
+        to
+    )
+}
+
+/// Four corners, moved out by `offset`, and the sides that join them.
+priv fn join_corners(corners: [geo.Curve; 4], offset: f64) -> Outline {
+    let curves: Vec<geo.Curve> = Vec.with_capacity(4)
+    let starts: [geo.Point; 4] = [geo.Point.ZERO; 4]
+    let ends: [geo.Point; 4] = [geo.Point.ZERO; 4]
+    for i in 0..4 {
+        let first = curves.len()
+        if offset > 0.0 {
+            for c in geo.curve_catmull_rom_cubic_approx_points(geo.curve_offset_points(corners[i], offset)) { curves.push(c) }
+        } else {
+            curves.push(corners[i])
+        }
+        starts[i] = curves[first].a
+        ends[i] = curves[curves.len() - 1].d
+    }
+    Outline {
+        lines: [
+            geo.line_segment(ends[0], starts[1]),
+            geo.line_segment(ends[1], starts[2]),
+            geo.line_segment(ends[2], starts[3]),
+            geo.line_segment(ends[3], starts[0]),
+        ]
+        curves: move curves
+    }
+}
+
+/// The unrotated outline of a rectangle-like element, grown by `offset`.
+pub fn deconstruct_rectanguloid_element(e: model.Element, offset: f64 = 0.0) -> Outline {
+    deconstruct_rectanguloid_at(e, geo.pt(e.x, e.y), offset)
+}
+
+/// The same with the element's top left corner at `at`, where an arrow's label is drawn.
+priv fn deconstruct_rectanguloid_at(e: model.Element, at: geo.Point, offset: f64) -> Outline {
+    let radius = if e.ty is .StickyNote {
+        get_sticky_note_corner_radius(e)
+    } else {
+        get_corner_radius(geo.js.min(e.width, e.height), e)
+    }
+    if radius == 0.0 { radius = 0.01 }
+    let x1 = at.x
+    let y1 = at.y
+    let x2 = at.x + e.width
+    let y2 = at.y + e.height
+    let corners: [geo.Curve; 4] = [
+        rounded_corner(geo.pt(x1, y1 + radius), geo.pt(x1, y1), geo.pt(x1 + radius, y1)),
+        rounded_corner(geo.pt(x2 - radius, y1), geo.pt(x2, y1), geo.pt(x2, y1 + radius)),
+        rounded_corner(geo.pt(x2, y2 - radius), geo.pt(x2, y2), geo.pt(x2 - radius, y2)),
+        rounded_corner(geo.pt(x1 + radius, y2), geo.pt(x1, y2), geo.pt(x1, y2 - radius)),
+    ]
+    join_corners(corners, offset)
+}
+
+@derive(Copy, Eq, Show)
+pub struct DiamondPoints { pub top: geo.Point, pub right: geo.Point, pub bottom: geo.Point, pub left: geo.Point }
+
+/// `getDiamondPoints`, relative to the element.
+pub fn get_diamond_points(e: model.Element) -> DiamondPoints {
+    let mid_x = std.f64.floor(e.width / 2.0) + 1.0
+    let mid_y = std.f64.floor(e.height / 2.0) + 1.0
+    DiamondPoints { top: geo.pt(mid_x, 0.0), right: geo.pt(e.width, mid_y), bottom: geo.pt(mid_x, e.height), left: geo.pt(0.0, mid_y) }
+}
+
+/// The right, bottom, left and top corners of a diamond, unrotated.
+pub fn get_diamond_base_corners(e: model.Element) -> [geo.Curve; 4] {
+    let d = get_diamond_points(e)
+    let across = d.top.x - d.left.x
+    let down = d.right.y - d.top.y
+    let rx = if e.roundness.is_some() { get_corner_radius(across.abs(), e) } else { across * 0.01 }
+    let ry = if e.roundness.is_some() { get_corner_radius(down.abs(), e) } else { down * 0.01 }
+    let at = geo.pt(e.x, e.y)
+    let top = at.add(d.top)
+    let right = at.add(d.right)
+    let bottom = at.add(d.bottom)
+    let left = at.add(d.left)
+    [
+        geo.curve(geo.pt(right.x - rx, right.y - ry), right, right, geo.pt(right.x - rx, right.y + ry)),
+        geo.curve(geo.pt(bottom.x + rx, bottom.y - ry), bottom, bottom, geo.pt(bottom.x - rx, bottom.y - ry)),
+        geo.curve(geo.pt(left.x + rx, left.y + ry), left, left, geo.pt(left.x + rx, left.y - ry)),
+        geo.curve(geo.pt(top.x - rx, top.y + ry), top, top, geo.pt(top.x + rx, top.y + ry)),
+    ]
+}
+
+/// The unrotated outline of a diamond, grown by `offset`.
+pub fn deconstruct_diamond_element(e: model.Element, offset: f64 = 0.0) -> Outline {
+    join_corners(get_diamond_base_corners(e), offset)
+}
+
+/// The unrotated outline of an ellipse's wedge: its two edges and the arc as cubic curves. With an `offset`, the
+/// edges are moved sideways, the arc is on a larger ellipse, and straight joins run between them.
+pub fn deconstruct_ellipse_arc_element(e: model.Element, offset: f64 = 0.0) -> Outline {
+    let arc = e.ellipse_arc()
+    let rx = e.width / 2.0
+    let ry = e.height / 2.0
+    let center = geo.pt(e.x + rx, e.y + ry)
+    let end = arc.start + arc.sweep
+
+    // A cubic curve follows up to an eighth of an ellipse to within a few millionths of its radius.
+    let pieces = geo.js.max(1.0, std.f64.ceil(arc.sweep / (std.f64.PI / 4.0)))
+    let step = arc.sweep / pieces
+    let handle = 4.0 / 3.0 * geo.js.tan(step / 4.0)
+    let curves: Vec<geo.Curve> = Vec.with_capacity(8)
+    for i in 0..pieces.to_u64() {
+        let from = arc.start + i.to_f64() * step
+        let to = from + step
+        let a = on_ellipse(center, rx + offset, ry + offset, from)
+        let d = on_ellipse(center, rx + offset, ry + offset, to)
+        let (sin_from, cos_from) = geo.js.sin_cos(from)
+        let (sin_to, cos_to) = geo.js.sin_cos(to)
+        curves.push(geo.curve(
+            a,
+            geo.pt(a.x - handle * (rx + offset) * sin_from, a.y + handle * (ry + offset) * cos_from),
+            geo.pt(d.x + handle * (rx + offset) * sin_to, d.y - handle * (ry + offset) * cos_to),
+            d
+        ))
+    }
+
+    let start_point = on_ellipse(center, rx, ry, arc.start)
+    let end_point = on_ellipse(center, rx, ry, end)
+    if offset == 0.0 {
+        return Outline { lines: [geo.line_segment(center, start_point), geo.line_segment(end_point, center)], curves: move curves }
+    }
+    let start_shift = sideways(center, rx, ry, arc.start, -offset)
+    let end_shift = sideways(center, rx, ry, end, offset)
+    let start_edge = start_point.add(start_shift)
+    let end_edge = end_point.add(end_shift)
+    let start_center = center.add(start_shift)
+    let end_center = center.add(end_shift)
+    Outline {
+        lines: [
+            geo.line_segment(start_center, start_edge),
+            geo.line_segment(start_edge, on_ellipse(center, rx + offset, ry + offset, arc.start)),
+            geo.line_segment(on_ellipse(center, rx + offset, ry + offset, end), end_edge),
+            geo.line_segment(end_edge, end_center),
+            geo.line_segment(end_center, start_center),
+        ]
+        curves: move curves
+    }
+}
+
+priv fn on_ellipse(center: geo.Point, rx: f64, ry: f64, angle: f64) -> geo.Point {
+    let (sin, cos) = geo.js.sin_cos(angle)
+    geo.pt(center.x + rx * cos, center.y + ry * sin)
+}
+
+/// How far to move a wedge's edge across itself, in the direction the arc runs at `angle` (against it for a
+/// negative `by`).
+priv fn sideways(center: geo.Point, rx: f64, ry: f64, angle: f64, by: f64) -> geo.Point {
+    let edge = on_ellipse(center, rx, ry, angle).sub(center)
+    let length = geo.js.hypot(edge.x, edge.y)
+    if length == 0.0 { length = 1.0 }
+    let across = geo.pt(-edge.y / length, edge.x / length)
+    let (sin, cos) = geo.js.sin_cos(angle)
+    let sign = geo.js.sign(across.x * (-rx * sin) + across.y * (ry * cos))
+    across.scale(sign * by)
+}

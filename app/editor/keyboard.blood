@@ -1,0 +1,290 @@
+/// Keys that are not for the text being edited. Port of `onKeyDown` and `onKeyUp` in `components/App.tsx`; the shortcuts
+/// of actions are in `action_keys.blood`.
+namespace editor
+
+/// Caps Lock inverts letters, so they are inverted back: only Shift makes a capital.
+priv fn without_caps_lock(key: Key) -> Key {
+    let k = key.clone()
+    if k.key.len() == 1 { k.key = if k.mods.shift { std.text.upper(k.key) } else { std.text.lower(k.key) } }
+    k
+}
+
+priv fn key_down(mut e: Editor, given: Key) {
+    // Keys pressed in a dialog do not reach the canvas behind it, other than shortcuts such as saving.
+    if given.target is .Dialog && (!given.mods.command() || is_arrow_key(given.key)) { return }
+    // An open menu has the keyboard to itself.
+    if e.state.context_menu.is_some() {
+        if given.key == "Escape" { e.state.context_menu = .None }
+        return
+    }
+    let k = without_caps_lock(given)
+    let command = k.mods.command()
+    if !(k.target is .Field) { if key_on_selection(mut e, k) { return } }
+
+    if command && k.key == "p" && !k.mods.shift && !k.mods.alt {
+        e.toast(model.Toast { message: "commandPalette.shortcutHint" })
+        return
+    }
+    if command { on_clipboard_key(mut e, k) }
+    // Only Escape gets out of a field.
+    if k.target is .Field && k.key != "Escape" { return }
+    if k.key == "?" {
+        e.state.open_dialog = .Some(.Help)
+        return
+    }
+    if std.text.lower(k.key) == "e" && k.mods.shift && command {
+        e.state.open_dialog = .Some(.ImageExport { confirm_clipboard_size: false })
+        return
+    }
+    if scroll_page(mut e, k) || e.is_linking() { return }
+    e.sync_modifiers(k.mods)
+    if k.key == "Alt" && e.state.active_tool.ty is .BucketFill {
+        bucket_fill_eye_dropper(mut e, true)
+        return
+    }
+    // Both change where a point that is placed or dragged goes, without the pointer moving.
+    if (k.key == "Alt" || k.key == "Shift") && !k.repeat { linear_modifiers_changed(mut e, k.mods) }
+    if perform_by_key(mut e, k) { return }
+    if e.state.view_mode_enabled && k.key == "Escape" {
+        e.set_active_tool(.Selection)
+        return
+    }
+    if choose_tool_by_key(mut e, k) || e.state.view_mode_enabled { return }
+
+    if command && !k.repeat {
+        e.state.is_binding_enabled = !(e.state.binding_preference is .Enabled)
+        text_tool_refresh(mut e)
+        linear_modifiers_changed(mut e, k.mods)
+    }
+    if is_arrow_key(k.key) {
+        nudge_selection(mut e, k)
+    } else if k.key == "Enter" {
+        if enter_selected(mut e, command) { return }
+    }
+    if k.key == " " && e.touch.pointers.is_empty() {
+        e.pan.is_space_held = true
+        e.set_cursor(.Grab)
+    }
+    open_popup_by_key(mut e, k)
+}
+
+/// Keys that act on what is selected before any shortcut does.
+priv fn key_on_selection(mut e: Editor, k: Key) -> bool {
+    let closes = k.key == "Escape" || k.key == "Enter"
+    if closes && e.state.cropping_element_id.is_some() {
+        e.finish_image_cropping()
+        return true
+    }
+    let selected = e.selection()
+    if k.key == "Enter" && selected.len() == 1 && e.scene.elements[selected[0]].ty is .Image {
+        start_image_cropping(mut e, selected[0])
+        return true
+    }
+    if closes && e.ui.shape_switch {
+        e.ui.shape_switch = false
+        e.request(.FocusCanvas)
+        return true
+    }
+    if k.key == "Tab" && k.target is .Canvas {
+        if e.ui.shape_switch && convert_element_types(mut e, k.mods.shift) { e.store.schedule_capture() }
+        if can_switch_shape(e, selected) { e.ui.shape_switch = true }
+    }
+    flowchart_key(mut e, k)
+}
+
+/// `maybeHandlePageScrollKeyDown`.
+priv fn scroll_page(mut e: Editor, k: Key) -> bool {
+    if k.key != "PageUp" && k.key != "PageDown" { return false }
+    let by = (if k.mods.shift { e.state.width } else { e.state.height }) / e.state.zoom
+    if k.key == "PageDown" { by = -by }
+    let to = e.view()
+    if k.mods.shift { to.scroll_x += by } else { to.scroll_y += by }
+    let _ = e.translate(.Some(to))
+    true
+}
+
+/// `true` when the key chose a tool, or would have one that view mode does not have.
+priv fn choose_tool_by_key(mut e: Editor, k: Key) -> bool {
+    if k.mods.ctrl || k.mods.alt || k.mods.meta { return false }
+    if e.state.new_element.is_some() || e.state.selection_element.is_some() || e.state.selected_elements_are_being_dragged { return false }
+    let found = find_shape_by_key(e, k.key, k.mods.shift)
+    if e.state.view_mode_enabled {
+        let works = if found is .Some(tool) { tool is .Laser | .Hand } else { false }
+        if !works { return true }
+    }
+    let .Some(tool) = found else {
+        if k.key != "q" { return false }
+        e.toggle_lock()
+        return true
+    }
+    let current = e.state.active_tool.ty
+    if tool is .Arrow && current is .Arrow {
+        e.state.current_item_arrow_type = match e.state.current_item_arrow_type {
+            .Sharp => .Round
+            .Round => .Elbow
+            .Elbow => .Sharp
+        }
+    }
+    if tool is .BucketFill && current is .BucketFill {
+        bucket_fill_cycle_color(mut e)
+    } else if tool is .Lasso && current is .Laser {
+        e.set_active_tool(e.preferred_selection_tool())
+    } else {
+        e.set_active_tool(tool, ToolChoice { toggle: true })
+    }
+    true
+}
+
+/// Moves the selection with the arrow keys, by a step of the grid when it is on.
+priv fn nudge_selection(mut e: Editor, k: Key) {
+    let selected = e.selection(model.SelectionOptions { include_bound_text_element: true, include_elements_in_frames: true })
+    let ids: Set<str> = Set.new()
+    for i in selected { ids.insert(e.scene.elements[i].id.clone()) }
+    let with_frame = shape.get_frame_arrow_ids_to_reattach(e.scene, selected, ids)
+    // Arrows bound to something that stays are moved by what they are bound to, unless their frame moves them.
+    let moved = [i for i in selected if !(e.scene.elements[i].ty is .Arrow) || with_frame.contains(e.scene.elements[i].id)
+        || !shape.is_bound_to_element_not_in(e.scene.elements[i], ids)]
+    let moved_ids: Set<str> = Set.new()
+    for i in moved { moved_ids.insert(e.scene.elements[i].id.clone()) }
+
+    let step = if e.grid_size() is .Some(grid) {
+        if k.mods.shift { model.ELEMENT_TRANSLATE_AMOUNT } else { grid }
+    } else if k.mods.shift {
+        model.ELEMENT_SHIFT_TRANSLATE_AMOUNT
+    } else {
+        model.ELEMENT_TRANSLATE_AMOUNT
+    }
+    let by = match k.key {
+        "ArrowLeft" => geo.pt(-step, 0.0)
+        "ArrowRight" => geo.pt(step, 0.0)
+        "ArrowUp" => geo.pt(0.0, -step)
+        _ => geo.pt(0.0, step)
+    }
+    let labels: Vec<u64> = []
+    for i in moved {
+        let x = e.scene.elements[i]
+        if with_frame.contains(x.id) { continue }
+        let _ = e.scene.mutate(i, model.ElementUpdate { x: .Some(x.x + by.x), y: .Some(x.y + by.y) })
+        shape.update_bound_elements(mut e.scene, i, moved_ids, mut labels)
+    }
+    shape.move_frame_arrows(mut e.scene, with_frame, by, [], mut labels)
+    shape.wrap_arrow_labels(mut e.scene, labels, mut e.fonts)
+    shape.remove_arrows_without_end_in_frame(mut e.scene, moved)
+    e.scene.trigger_update()
+}
+
+/// Enter goes into the one selected element: the points of a line, the text of a shape, the name of a frame.
+priv fn enter_selected(mut e: Editor, command: bool) -> bool {
+    let selected = e.selection()
+    if selected.len() != 1 { return false }
+    let x = e.scene.elements[selected[0]]
+    let id = x.id.clone()
+    if command || x.ty is .Line {
+        if !x.is_linear() { return false }
+        let is_open = if e.state.selected_linear_element is .Some(line) { line.is_editing && line.element_id == id } else { false }
+        if is_open { return false }
+        let is_elbow = x.is_elbow_arrow()
+        e.store.schedule_capture()
+        if !is_elbow { let _ = perform(mut e, .Do(.ToggleLinearEditor), .Api) }
+        return false
+    }
+    if x.ty is .Text || shape.is_valid_text_container(x.ty) {
+        let start = StartText { at: shape.get_container_center(x), container: if x.ty is .Text { .None } else { .Some(id.clone()) } }
+        start_text_editing(mut e, move start)
+        return true
+    }
+    if x.is_frame_like() { e.state.editing_frame = .Some(move id) }
+    false
+}
+
+/// `hasBackground`, for tools.
+priv fn tool_has_background(tool: model.ToolType) -> bool {
+    tool is .Rectangle | .StickyNote | .Embeddable | .Ellipse | .Diamond | .Line | .Freedraw | .Autoshape | .BucketFill
+}
+
+/// The keys that open the pickers of the style panel, the prompt for clearing the canvas, and the eye dropper.
+priv fn open_popup_by_key(mut e: Editor, k: Key) {
+    let command = k.mods.command()
+    let selected = e.selection()
+    let has_target = !(e.state.active_tool.ty is .Selection) || selected.len() > 0
+    if (k.key == "g" || k.key == "s") && !k.mods.alt && !command {
+        if !has_target { return }
+        let has_fill = tool_has_background(e.state.active_tool.ty) || selected.any({ i => shape.has_background(e.scene.elements[i].ty) })
+        if k.key == "g" && has_fill { e.state.open_popup = .Some(.ElementBackground) }
+        if k.key == "s" { e.state.open_popup = .Some(.ElementStroke) }
+    }
+    let lower = std.text.lower(k.key)
+    if !command && k.mods.shift && lower == "f" {
+        if !has_target { return }
+        let has_text = e.state.active_tool.ty is .Text
+            || selected.any({ i => e.scene.elements[i].ty is .Text || e.scene.get_bound_text_element(e.scene.elements[i]).is_some() })
+        if has_text { e.state.open_popup = .Some(.FontFamily) }
+    }
+    if command && (k.key == "Backspace" || k.key == "Delete") {
+        e.ui.clear_canvas_confirm = true
+        e.request(.Show(.ClearCanvasConfirm))
+    }
+    if lower == "s" && k.mods.shift && !command {
+        open_eye_dropper(mut e, .Stroke)
+    } else if k.key == "i" || (lower == "g" && k.mods.shift) {
+        open_eye_dropper(mut e, .Background)
+    }
+}
+
+/// `openEyeDropper`. The colour comes back as `Reply.Color`.
+pub fn open_eye_dropper(mut e: Editor, target: EyeDropper) {
+    e.ui.eye_dropper = .Some(target)
+    let id = e.next_id()
+    e.request(.PickColor { id })
+}
+
+priv fn key_up(mut e: Editor, given: Key) {
+    let k = without_caps_lock(given)
+    e.sync_modifiers(k.mods)
+    let command = k.mods.command()
+    if k.key == " " {
+        if (e.state.view_mode_enabled && !(e.state.active_tool.ty is .Laser)) || e.is_linking() {
+            e.set_cursor(.Grab)
+        } else if model.is_selection_like_tool(e.state.active_tool.ty) {
+            e.reset_cursor()
+        } else {
+            apply_tool_cursor(mut e, e.state.active_tool.ty)
+            e.clear_selection()
+        }
+        e.pan.is_space_held = false
+    }
+    if k.key == "Alt" { bucket_fill_eye_dropper(mut e, false) }
+    if (k.key == "Alt" && e.state.bind_mode is .Skip) || (!command && !e.state.is_binding_enabled) { e.state.bind_mode = .Orbit }
+    if !command && e.state.is_binding_enabled != (e.state.binding_preference is .Enabled) {
+        e.state.is_binding_enabled = e.state.binding_preference is .Enabled
+        text_tool_refresh(mut e)
+    }
+    if k.key == "Alt" || k.key == "Shift" || !command { linear_modifiers_changed(mut e, k.mods) }
+    if is_arrow_key(k.key) { settle_nudged_arrows(mut e) }
+    let _ = flowchart_key(mut e, k)
+}
+
+/// Arrows that were moved with the arrow keys bind to where they are now.
+priv fn settle_nudged_arrows(mut e: Editor) {
+    let arrows = [e.scene.elements[i].id.clone() for i in e.selection() if e.scene.elements[i].ty is .Arrow]
+    rebind_arrows(mut e, arrows)
+    for id in arrows {
+        let .Some(i) = e.find(.Some(id.clone())) else { continue }
+        if e.scene.elements[i].elbowed { continue }
+        if rebound(e, i, e.scene.elements[i].start_binding, .Start) is .Some(b) {
+            let _ = e.scene.mutate(i, model.ElementUpdate { start_binding: .Some(.Some(move b)) })
+        }
+        if rebound(e, i, e.scene.elements[i].end_binding, .End) is .Some(b) {
+            let _ = e.scene.mutate(i, model.ElementUpdate { end_binding: .Some(.Some(move b)) })
+        }
+    }
+    e.state.suggested_binding = .None
+}
+
+priv fn rebound(e: Editor, i: u64, binding: Option<model.Binding>, end: model.ArrowEnd) -> Option<model.Binding> {
+    let .Some(b) = binding else { return .None }
+    let .Some(k) = e.find(.Some(b.element_id.clone())) else { return .None }
+    let next = b.clone()
+    next.fixed_point = shape.calculate_fixed_point_for_non_elbow_arrow_binding(e.scene.elements[i], e.scene.elements[k], end, e.scene)
+    .Some(next)
+}

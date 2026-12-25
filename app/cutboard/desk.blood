@@ -1,0 +1,367 @@
+/// The window with a drawing in it: everything that lives as long as the window does.
+namespace cutboard
+
+pub linear struct Desk {
+    window: platform.Window
+    editor: editor.Editor
+    chrome: chrome.Chrome
+    /// What the editor wants the cursor to be where the interface doesn't say.
+    cursor: editor.Cursor
+    is_typing: bool
+    images: render.ImageCache
+    view: View
+    /// The web pages of embeds.
+    pages: web.Pages
+    /// The calls of agents that wait for a page, by the number `Pages.ask` gave.
+    page_calls: Vec<(u32, service.PageCall)>
+    time: Time
+    /// Buttons held, for the wheel events, which don't say.
+    buttons: u32
+    title: str
+    /// What each open file dialog is for.
+    dialogs: Vec<(u32, Asked)>
+    /// Where file dialogs start: the folder of the last one.
+    folder: str
+    cursors: Cursors
+    /// What takes long and is to be done beside the window.
+    jobs: Vec<Job>
+    /// How many files are being read to be opened.
+    opening: u32
+    settings: Settings
+    /// The size of the window when it doesn't fill the screen.
+    size: geo.Size
+
+    /// The file of the drawing, and the way in for other programs.
+    host: service.Host
+    /// When `host` wants to be asked again.
+    due: Option<f64>
+    /// Counts the drawings shown in this window, so that a dialog can tell whether the one it was for is still there.
+    drawing: u32
+    /// What the window opened on, until the person or an agent does something with it.
+    arrival: Option<Arrival>
+    asking: Option<Asking>
+    /// The person agreed to lose this drawing, by its number, and is choosing another.
+    given_up: Option<u32>
+    /// What goes on once the drawing is saved.
+    plan: Option<Plan>
+    /// The save that found its file changed by another program.
+    changed_file: Option<u32>
+    /// The last trouble with the file that was shown.
+    trouble: str
+    language: str
+    library_stamp: str
+    shelf: Shelf
+    binder: Binder
+    /// The export that the person stopped last, for the worker that draws it.
+    stopped_export: u32
+    /// The text that this window selected last, while it is selected.
+    selected: str
+    /// Events that wait for the fonts of a text that came in.
+    held: Vec<editor.Event>
+    is_closing: bool
+}
+
+/// `Editor`'s clock: milliseconds since 1970 that never go back.
+@derive(Copy)
+pub struct Time { priv started_at: f64, priv ticks: u64 }
+
+pub fn Time.start() -> Time needs { std.sys.Clock, platform.Sdl } { Time { started_at: (std.sys.Clock.wall().ns / 1000).to_f64() / 1000.0, ticks: platform.now_ns() } }
+pub fn Time.now(t: Time) -> f64 needs { platform.Sdl } { t.started_at + ((platform.now_ns() - t.ticks) / 1000).to_f64() / 1000.0 }
+
+/// When an event of the window happened.
+priv fn Time.of(t: Time, ns: u64) -> f64 { t.started_at + (ns.to_f64() - t.ticks.to_f64()) / 1.0e6 }
+
+priv const NEXT_FRAME: u32 = 1
+
+/// `address` is where other programs reach this window.
+pub fn Desk.open(move window: platform.Window, move settings: Settings, places: service.Places, address: str) -> Desk
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Random, platform.Sdl, web.Native } fails { platform.Error }
+{
+    let size = window.metrics()
+    let view = View.new(mut window, size)?
+    let fonts = open_fonts()?
+    let chrome_fonts = match (try open_fonts()) {
+        .Ok(more) => more
+        .Err(e) => {
+            fonts.close()
+            fail e
+        }
+    }
+    let time = Time.start()
+    let scene = model.Scene.new([])
+    scene.env = model.Env.new(entropy(), time.now())
+    let e = editor.Editor.new(move scene, settings.state(size), move fonts)
+    let interface = chrome.Chrome.new(move chrome_fonts)
+    interface.display_width = window.display_width()
+    interface.parts.is_system_dark = platform.system_theme() is .Dark
+    interface.parts.lang = settings.language()
+    if settings.text("mermaid") is .Some(definition) { if definition != "" { interface.parts.mermaid.definition = definition } }
+    interface.parts.choose_theme(mut e, settings.theme())
+    let host = service.Host.new(places, font_path(), std.sys.Process.pid().to_u64(), address, true)
+    host.session.language = interface.parts.lang
+    host.session.writes_aside = true
+    let language = interface.parts.lang.code()
+    let pages = web.Pages.new(page_options(places, interface.parts.lang))
+    let desk = Desk {
+        window: move window, editor: move e, chrome: move interface, cursor: .Auto, is_typing: false, images: render.ImageCache.new(), view: move view, pages: move pages, page_calls: []
+        time, buttons: 0, title: "", dialogs: [], folder: platform.documents_dir() ?? "", cursors: Cursors {}, jobs: [], opening: 0
+        settings: move settings, size: geo.Size { width: size.width, height: size.height }
+        host: move host, due: .None, drawing: 0, arrival: .None, asking: .None, given_up: .None, plan: .None, changed_file: .None, trouble: "", language, library_stamp: "", shelf: Shelf {}, binder: Binder {}, stopped_export: 0, selected: "", held: [], is_closing: false
+    }
+    desk.set_time_zone()
+    desk
+}
+
+/// Pages keep their cookies apart from the person's browser.
+priv fn page_options(places: service.Places, lang: chrome.Lang) -> web.Options {
+    let folder = service.join(places.data, "web")
+    web.Options { data: folder.clone(), cache: service.join(folder, "cache"), hint: chrome.t(lang, "buttons.embeddableInteractionButton") }
+}
+
+fn font_path() -> str needs { std.sys.Fs, platform.Sdl } {
+    let beside = "${platform.resource_dir()}/assets/fonts/bundled.ttc"
+    if (try std.sys.Fs.exists(beside)).ok() ?? false { beside } else { "assets/fonts/bundled.ttc" }
+}
+
+fn open_fonts() -> typeface.Fonts needs { std.sys.Fs, platform.Sdl } fails { platform.Error } {
+    let path = font_path()
+    try { typeface.Fonts.open(path)? } catch { e => fail platform.Error { action: "open the fonts at $path", reason: "$e" } }
+}
+
+fn entropy() -> u64 needs { std.sys.Random, std.sys.Clock } {
+    let bytes = std.sys.Random.bytes(8) catch { _ => return std.sys.Clock.wall().ns.to_u64() }
+    std.bytes.load_u64_le(bytes, 0)
+}
+
+/// What to do after a turn: wait for an event, draw the next frame of something that moves, or end.
+@derive(Copy)
+pub enum Next { Wait, Frame, Quit }
+
+/// Handles every event that is waiting, starting with `first`, and shows the result.
+pub fn Desk.turn(mut d: Desk, mut app: platform.App, door: service.Door, move first: Option<platform.Event>) -> Next needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } fails { platform.Error } {
+    let next = move first
+    while move next is .Some(event) {
+        d.handle(mut app, event)?
+        if d.caret().is_some() != d.is_typing { d.follow_caret(mut app) }
+        next = app.poll()
+    }
+    d.take_choice(mut app)
+    d.answer_eye_dropper(mut app)
+    d.serve(mut app, door)
+    if d.is_closing { return .Quit }
+    if d.show(mut app)? { .Frame } else { .Wait }
+}
+
+priv fn Desk.answer_eye_dropper(mut d: Desk, mut app: platform.App) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
+    let at = d.chrome.wants_pixel() ?? return
+    let color = d.view.color_at(at) ?? return
+    let asked = d.chrome.give_pixel(mut d.editor, color, d.time.now())
+    for request in move asked { d.fulfil(mut app, move request) }
+}
+
+pub fn Desk.close(move d: Desk) needs { std.sys.Fs, platform.Sdl, web.Native } {
+    d.settings.keep(d.current_settings())
+    let now = d.time.now()
+    let Desk { window, editor, chrome, host, pages, .. } = move d
+    pages.close()
+    host.close(mut editor, now)
+    chrome.close().close()
+    editor.close().close()
+    window.close()
+}
+
+/// Names and dates are in local time. The offset changes in spring and autumn, and with a traveller.
+priv fn Desk.set_time_zone(mut d: Desk) needs { std.sys.Clock } { d.editor.ui.utc_offset = (std.sys.Clock.zone_offset(std.sys.Clock.wall()) catch { _ => 0 }).to_f64() }
+
+/// Tells the editor how large the window is.
+pub fn Desk.fit_window(mut d: Desk, mut app: platform.App) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } fails { platform.Error } {
+    let size = d.window.metrics()
+    if d.window.state() is .Normal { d.size = geo.Size { width: size.width, height: size.height } }
+    d.view.fit(mut d.window, size)?
+    d.chrome.display_width = d.window.display_width()
+    let asked = d.chrome.resize(mut d.editor, widget.Screen { w: size.width, h: size.height, scale: size.scale }, d.time.now())
+    for request in move asked { d.fulfil(mut app, move request) }
+    d.arrive_again()
+}
+
+pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Event) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } fails { platform.Error } {
+    if d.pages.handle(mut app, mut d.window, event, d.time.now())? {
+        // The pointer is no longer over the interface.
+        if event is .Pointer(_) { d.send(mut app, .PointerLeave) }
+        // It may have a new picture.
+        d.view.is_stale = true
+        return
+    }
+    match move event {
+        .CloseRequest { .. } => d.leave_for(.Close)
+        // The system ends the session and won't wait for an answer: unsaved work is kept for the next time. On macOS
+        // this is what the person's Cmd+Q comes as.
+        .Quit => { if std.os.target() is .MacOs { d.leave_for(.Close) } else { d.is_closing = true } }
+        .Resize { .. } => d.fit_window(mut app)?
+        .Redraw { .. } => { d.view.is_stale = true }
+        .LayersLost { .. } => {
+            d.window.restore_layers()?
+            d.view.lose_layers()
+        }
+        .Focus { gained, .. } => {
+            d.set_time_zone()
+            d.send(mut app, .Focus { gained })
+            if gained {
+                d.host.is_used()
+                d.host.session.look_at_file(mut d.editor, d.time.now())
+                d.jobs.push(.ReadLibrary { places: d.host.session.places.clone(), seen: d.library_stamp.clone() })
+                if d.chrome.shows_tab(.Pages) { d.list_pages() }
+            } else { d.jobs.push(.KeepSettings { settings: d.settings.clone(), current: d.current_settings() }) }
+        }
+        .Pointer(p) => {
+            d.buttons = p.buttons
+            if p.buttons != 0 { d.arrival = .None }
+            if pointer_of(p, app.samples(), d.time.of(p.time_ns)) is .Some(pointer) { d.send(mut app, .Pointer(move pointer)) }
+        }
+        .PointerLeave { .. } => d.send(mut app, .PointerLeave)
+        .Wheel(w) => d.send(mut app, .Wheel(wheel_of(w, d.buttons)))
+        .Pinch(p) => d.send(mut app, .Pinch(pinch_of(p)))
+        .Key(k) => {
+            d.arrival = .None
+            d.send(mut app, .Key(key_of(k)))
+        }
+        .Text { text, .. } => d.send(mut app, .Text { text })
+        .Compose(c) => d.send(mut app, .Compose(composition_of(c)))
+        .DragOver { x, y, .. } => d.send(mut app, .DragOver { x, y })
+        .DragLeave { .. } => d.send(mut app, .DragLeave)
+        .Drop(drop) => d.on_drop(mut app, move drop)
+        // macOS hands links over like files.
+        .OpenFile { path } => if service.is_library(path) { d.add_library(path) } else { d.read_file(.Open { path }) }
+        .Theme(theme) => {
+            d.chrome.parts.is_system_dark = theme is .Dark
+            d.chrome.invalidate()
+        }
+        .Dialog(answer) => d.on_dialog(mut app, move answer)
+        .Timer { id } => { if id == NEXT_FRAME { d.tick(mut app) } }
+        _ => {}
+    }
+}
+
+pub fn Desk.send(mut d: Desk, mut app: platform.App, move event: editor.Event) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
+    if d.editor.waits_for_fonts(event) || !d.held.is_empty() {
+        d.held.push(move event)
+        return
+    }
+    let asked = d.chrome.handle(mut d.editor, move event, d.time.now())
+    for request in move asked { d.fulfil(mut app, move request) }
+}
+
+pub fn Desk.run(mut d: Desk, mut app: platform.App, move action: editor.Action) -> editor.Outcome needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
+    let (outcome, asked) = d.editor.run(move action, .Ui, d.time.now())
+    d.chrome.invalidate()
+    for request in move asked { d.fulfil(mut app, move request) }
+    outcome
+}
+
+pub fn Desk.tick(mut d: Desk, mut app: platform.App) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
+    let before = d.active_page()
+    let asked = d.editor.tick(d.time.now())
+    // The first click on a page also starts or stops its video. It becomes active after a delay, by the clock.
+    if d.active_page() is .Some(id) { if before != .Some(id.clone()) { d.pages.play(id) } }
+    d.chrome.invalidate()
+    for request in move asked { d.fulfil(mut app, move request) }
+}
+
+priv fn Desk.active_page(d: Desk) -> Option<str> { if d.editor.state.active_embeddable is .Some(a) { if a.state is .Active { .Some(a.element_id.clone()) } else { .None } } else { .None } }
+
+/// Does what pages want of the window.
+priv fn Desk.serve_pages(mut d: Desk, mut app: platform.App) needs { platform.Sdl, web.Native } {
+    for request in d.pages.take_requests() {
+        match request {
+            .OpenUrl(url) => { if (try platform.open_url(url)) is .Err(e) { d.say(e.reason) } }
+            .Deactivate => { d.editor.state.active_embeddable = .None }
+            .PickFiles { page, many, types } => {
+                let filters: Vec<platform.Filter> = if !types.is_empty() && types.all({ t => t.starts_with("image/") }) { [pictures(), any_file()] } else { [any_file()] }
+                let shown = app.open_files(d.window, platform.FileDialog { filters, location: d.folder.clone(), many })
+                d.dialogs.push((shown, .PageFiles { page }))
+            }
+            .PickPath { page, name } => {
+                let shown = app.save_file(d.window, platform.FileDialog { filters: [any_file()], location: if d.folder == "" { name.clone() } else { service.join(d.folder, name) } })
+                d.dialogs.push((shown, .PagePath { page }))
+            }
+            .Notice(why) => d.say(why)
+            .Trouble(why) => d.editor.toast(model.Toast { message: why.clone(), closable: true, duration: .Some(8000.0) })
+        }
+        d.chrome.invalidate()
+    }
+}
+
+/// Paints and shows what changed. True while something moves by itself: come back at once then.
+pub fn Desk.show(mut d: Desk, mut app: platform.App) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } fails { platform.Error } {
+    // What fell due during a slow frame gets no timer of its own any more.
+    if d.editor.is_animating() || (d.editor.next_deadline() ?? std.f64.INFINITY) <= d.time.now() { d.tick(mut app) }
+    d.name_window()
+    let asked = d.chrome.frame(mut d.editor, d.time.now())
+    for request in move asked { d.fulfil(mut app, move request) }
+    d.follow_pages(mut app)
+    d.view.show(mut d.window, mut d.editor, mut d.chrome, mut d.images, d.time.now())?
+    let is_taking_color = d.chrome.wants_pixel().is_some()
+    let cursor = if !is_taking_color && d.chrome.cursor() is .Some(c) { interface_cursor(c) } else if !is_taking_color && d.pages.cursor() is .Some(c) { c } else {
+        d.cursors.get(mut app, if is_taking_color { .EyeDropper } else { d.cursor.clone() }, d.window.metrics().scale, mut d.editor.fonts)
+    }
+    if cursor != app.current_cursor() { app.set_cursor(cursor) }
+    d.follow_caret(mut app)
+    d.follow_selection()
+    app.clear_timer(NEXT_FRAME)
+    if d.editor.is_animating() || d.chrome.has_wishes() { return true }
+    let due = std.f64.INFINITY
+    for at in [d.editor.next_deadline(), d.editor.next_blink(d.time.now()), d.chrome.next_wake(), d.due, d.pages.next_wake()] { due = std.num.min(due, at ?? due) }
+    if due == std.f64.INFINITY { return false }
+    let left = due - d.time.now()
+    if left <= 0.0 { return true }
+    app.set_timer(NEXT_FRAME, (left * 1_000_000.0).to_u64())
+    false
+}
+
+/// Moves the web pages along with the drawing.
+priv fn Desk.follow_pages(mut d: Desk, mut app: platform.App) needs { platform.Sdl, web.Native } {
+    let input = render.SceneInput { pending_erasure: std.mem.take(mut d.editor.pending_erasure) }
+    let covered = if d.pages.is_open() { d.chrome.ui.solid_bounds() } else { [] }
+    let drafts = d.host.session.drafts()
+    d.editor.embeds.pending = [id.clone() for (id, _) in drafts]
+    d.pages.drafts = [web.Draft { id: id.clone(), html: html.clone() } for (id, html) in drafts]
+    d.pages.update(app, mut d.window, d.editor.scene, d.editor.state, input, covered, d.time.now())
+    d.editor.pending_erasure = std.mem.take(mut input.pending_erasure)
+    d.serve_pages(mut app)
+    d.view.show_pages(d.pages)
+}
+
+/// Where text goes that is typed now.
+priv fn Desk.caret(d: Desk) -> Option<platform.Rect> {
+    if d.pages.caret() is .Some(at) { return .Some(at) }
+    let c = (if d.chrome.ui.is_typing() { d.chrome.ui.caret() } else { d.editor.text_caret() })?
+    .Some(platform.Rect { x: c.x1.to_i32(), y: c.y1.to_i32(), w: (c.x2 - c.x1).to_i32(), h: (c.y2 - c.y1).to_i32() })
+}
+
+/// On Linux, text that is selected can be pasted elsewhere with the wheel button.
+priv fn Desk.follow_selection(mut d: Desk) needs { platform.Sdl } {
+    if !editor.IS_LINUX || d.buttons != 0 { return }
+    let text = if d.chrome.ui.is_typing() { d.chrome.ui.selected_text() } else { d.editor.selected_text() }
+    if text == d.selected { return }
+    if text != "" { platform.write_primary_text(text) }
+    d.selected = move text
+}
+
+/// Has the system type text, with its input method next to the caret, while there is a caret.
+priv fn Desk.follow_caret(mut d: Desk, mut app: platform.App) needs { platform.Sdl, web.Native } {
+    let caret = d.caret()
+    if caret is .Some(at) {
+        if !d.is_typing { app.give_text_of_waiting_keys() }
+        d.window.start_text(at)
+    } else if d.is_typing { d.window.stop_text() }
+    d.is_typing = caret.is_some()
+}
+
+/// The frame during the system's own resize loop, where nothing else happens.
+pub fn Desk.show_resized(mut d: Desk) needs { std.tasks.Tasks, platform.Sdl, web.Native } fails { platform.Error } {
+    let size = d.window.metrics()
+    d.view.fit(mut d.window, size)?
+    let _ = d.chrome.resize(mut d.editor, widget.Screen { w: size.width, h: size.height, scale: size.scale }, d.time.now())
+    let _ = d.chrome.frame(mut d.editor, d.time.now())
+    d.view.show(mut d.window, mut d.editor, mut d.chrome, mut d.images, d.time.now())?
+}

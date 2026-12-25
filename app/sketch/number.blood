@@ -1,0 +1,86 @@
+/// JavaScript's number to text conversions, which decide the exact path strings upstream writes.
+namespace sketch
+
+/// `Number.prototype.toString()`.
+priv fn push_number(mut out: str, x: f64) {
+    if x == 0.0 { return out.push("0") }
+    let abs = x.abs()
+    if abs >= 1e-4 && abs < 1e15 { return out.push_f64_shortest_compact(x) }
+    if !std.f64.is_finite(x) { return out.push(if std.f64.is_nan(x) { "NaN" } else if x > 0.0 { "Infinity" } else { "-Infinity" }) }
+
+    let text = ""
+    text.push_f64_shortest_compact(abs)
+    if x < 0.0 { out.push("-") }
+    let digits = ""
+    let exponent: i64 = 0
+    let point: Option<i64> = .None
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '.' {
+            point = .Some(digits.len().to_i64())
+        } else if b == 'e' {
+            exponent = std.num.parse_i64(text[i + 1..]) ?? 0
+            break
+        } else {
+            push_byte(mut digits, b)
+        }
+    }
+    // `at` is where the point falls among the digits once the leading zeros are gone.
+    let at = (point ?? digits.len().to_i64()) + exponent
+    let lead: u64 = 0
+    while lead + 1 < digits.len() && digits.byte(lead) == '0' { lead += 1 }
+    at -= lead.to_i64()
+    let end = digits.len()
+    while end > lead + 1 && digits.byte(end - 1) == '0' { end -= 1 }
+    let kept: view str = digits[lead..end]
+    let count = kept.len().to_i64()
+
+    if at > 21 || at <= -6 {
+        out.push(kept[0..1])
+        if count > 1 {
+            out.push(".")
+            out.push(kept[1..])
+        }
+        out.push(if at > 0 { "e+" } else { "e-" })
+        out.push_i64(if at > 0 { at - 1 } else { 1 - at })
+    } else if at <= 0 {
+        out.push("0.")
+        for _ in at..0 { out.push("0") }
+        out.push(kept)
+    } else if at >= count {
+        out.push(kept)
+        for _ in count..at { out.push("0") }
+    } else {
+        out.push(kept[0..at.to_u64()])
+        out.push(".")
+        out.push(kept[at.to_u64()..])
+    }
+}
+
+/// `x.toFixed(digits)`.
+priv fn push_fixed(mut out: str, x: f64, digits: u8) {
+    if x.abs() < 1e21 { out.push_f64(if x == 0.0 { 0.0 } else { x }, digits) } else { push_number(mut out, x) }
+}
+
+/// `+x.toFixed(digits)`.
+priv fn fixed(x: f64, digits: u8) -> f64 {
+    let text = ""
+    push_fixed(mut text, x, digits)
+    std.num.parse_f64(text) ?? x
+}
+
+/// `+x.toFixed(2)`, by rounding the exact binary value instead of going through text.
+@inline @overflow(wrap)
+priv fn cents(x: f64) -> f64 {
+    let bits = x.to_bits()
+    let exponent = bits >> 52 & 0x7ff
+    // Above 2^45 the scaled value no longer fits; below 2^-10 it always rounds to zero.
+    if exponent >= 1023 + 45 { return fixed(x, 2) }
+    if exponent < 1023 - 10 { return 0.0 }
+    let shift = 1075 - exponent
+    let scaled = (bits & 0x000f_ffff_ffff_ffff | 0x0010_0000_0000_0000) * 100
+    let whole = (scaled + (1u64 << (shift - 1))) >> shift
+    let abs = whole.to_f64() / 100.0
+    if x < 0.0 { -abs } else { abs }
+}

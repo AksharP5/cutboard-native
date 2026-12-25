@@ -1,0 +1,464 @@
+/// WebView2 over the canvas on Windows. Each page has a child window, which is cut where the interface is and lets the pointer through while the page is not active.
+/// Positions in tables of methods and identifiers of interfaces are from `WebView2.h` 1.0.2903.40; COM never changes them.
+namespace web
+
+/// The methods of our own objects below, by address.
+priv extern service WinHook {
+    @c_symbol("web_win_query")
+    fn query() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("web_win_retain")
+    fn retain() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("web_win_release")
+    fn release() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("web_win_invoke")
+    fn invoke() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+}
+
+/// An interface identifier as it is in memory.
+@derive(Copy, Eq)
+priv struct Iid { a: u64, b: u64 }
+
+priv const UNKNOWN: Iid = Iid { a: 0, b: 0x4600_0000_0000_00c0 }
+priv const CONTROLLER_2: Iid = Iid { a: 0x4228d4cac979903e, b: 0xab6ea93fee47eb92 }
+priv const VIEW_4: Iid = Iid { a: 0x42dc6df220d02d59, b: 0x02134b698af906bd }
+priv const VIEW_8: Iid = Iid { a: 0x43ab6e1ee9632730, b: 0x94e0629e2c7bb8b7 }
+priv const SETTINGS_3: Iid = Iid { a: 0x4854af33fdb5ab74, b: 0xba5eeb1d630af084 }
+
+/// What one of our handlers is for. Its place here is what the object keeps.
+@derive(Copy, Eq)
+priv enum Handler { Environment, Controller, Focus, Key, Navigation, FrameNavigation, NewWindow, Permission, Download, Message, Failure, Resource }
+
+priv const HANDLERS: [(Handler, Iid); 12] = [
+    (.Environment, Iid { a: 0x4bd2c9d84e8a3389, b: 0x4dc16cee4f12b5b6 }), (.Controller, Iid { a: 0x4260c9b76c4819f3, b: 0x8cf6e7bdf5c92781 })
+    (.Focus, Iid { a: 0x4926645205ea24bd, b: 0x5d1398b4824b1490 }), (.Key, Iid { a: 0x41a8fa79b29c7e28, b: 0xb2dc761c8165448e })
+    (.Navigation, Iid { a: 0x432bf36d9adbe429, b: 0xe376bd1f88f8dc9d }), (.FrameNavigation, Iid { a: 0x432bf36d9adbe429, b: 0xe376bd1f88f8dc9d })
+    (.NewWindow, Iid { a: 0x4989c81cd4c185fe, b: 0x5156aba73f2daf97 }), (.Permission, Iid { a: 0x4df3c72a15e1c6a3, b: 0xfd6becfb97d0d791 })
+    (.Download, Iid { a: 0x41cac396efedc989, b: 0x2457a545f807f783 }), (.Message, Iid { a: 0x49fa00e657213f19, b: 0xd2cb1ea08e89078e })
+    (.Failure, Iid { a: 0x42d9990b79e0aea4, b: 0xf1c75b2ecc0f1daa }), (.Resource, Iid { a: 0x464615f1ab00b74c, b: 0x715dd24163e7e880 })
+]
+
+priv const NOT_INSTALLED: str = "Install Microsoft Edge WebView2 to see web pages here."
+
+/// Calls a function of one of the system's own libraries.
+priv fn win(library: std.ffi.CStr, name: std.ffi.CStr, a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0, e: u64 = 0, f: u64 = 0, g: u64 = 0) -> u64 needs { Native, Library, std.Unsafe } {
+    if !(std.os.target() is .Windows) { return 0 }
+    // LOAD_LIBRARY_SEARCH_SYSTEM32
+    let at = Native.win_procedure(Native.win_load(library, 0, 0x800), name)
+    if at == 0 { 0 } else { Library.call(at, a, b, c, d, e, f, g, 0) }
+}
+
+/// Calls the method at `slot` of a COM object.
+priv fn com(object: u64, slot: u64, a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0, e: u64 = 0) -> u64 needs { Native, Library, std.Unsafe } {
+    if object == 0 { return 0x8000_4003 }
+    Library.call(read_word(read_word(object) + slot * 8), object, a, b, c, d, e, 0, 0)
+}
+
+priv fn has_failed(result: u64) -> bool { result & 0x8000_0000 != 0 }
+priv fn retain_com(object: u64) needs { Native, Library, std.Unsafe } { let _ = com(object, 1) }
+priv fn release_com(object: u64) needs { Native, Library, std.Unsafe } { if object != 0 { let _ = com(object, 2) } }
+
+/// Memory of zeros that `free_memory` or the system frees.
+priv fn new_memory(words: u64) -> u64 needs { Native, Library, std.Unsafe } {
+    let at = win(c"ole32.dll", c"CoTaskMemAlloc", words * 8)
+    for k in 0..words { write_word(at + k * 8, 0) }
+    at
+}
+
+priv fn free_memory(at: u64) needs { Native, Library, std.Unsafe } { let _ = win(c"ole32.dll", c"CoTaskMemFree", at) }
+
+/// `s` as UTF-16 with its NUL, to free.
+priv fn wide(s: str) -> u64 needs { Native, Library, std.Unsafe } {
+    let bytes = std.bytes.Bytes.new()
+    for unit in std.utf16.utf8_to_utf16(s) {
+        bytes.push_u16_le(unit)
+    }
+    let at = new_memory(bytes.len() / 8 + 1)
+    let _ = Native.copy_in(at, bytes.view_of(), bytes.len())
+    at
+}
+
+priv fn wide_text_at(at: u64) -> str needs { Native, Library, std.Unsafe } {
+    if at == 0 { return "" }
+    let n = win(c"kernel32.dll", c"lstrlenW", at) & 0xffff_ffff
+    let bytes = Vec.filled<u8>(n * 2, 0)
+    let _ = Native.copy_out(mut bytes, at, n * 2)
+    std.utf16.utf16_to_utf8_lossy([bytes[k * 2].to_u16() | bytes[k * 2 + 1].to_u16() << 8 for k in 0..n])
+}
+
+/// What a method gives back through its last argument, which comes after `a`.
+priv fn asked(object: u64, slot: u64) -> u64 needs { Native, Library, std.Unsafe } {
+    let place = new_memory(1)
+    let result = com(object, slot, place)
+    let word = if has_failed(result) { 0 } else { read_word(place) }
+    free_memory(place)
+    word
+}
+
+priv fn asked_text(object: u64, slot: u64) -> str needs { Native, Library, std.Unsafe } {
+    let at = asked(object, slot)
+    let text = wide_text_at(at)
+    if at != 0 { free_memory(at) }
+    text
+}
+
+/// The same object by a newer interface, or 0.
+priv fn cast_com(object: u64, id: Iid) -> u64 needs { Native, Library, std.Unsafe } {
+    let place = new_memory(3)
+    write_word(place, id.a)
+    write_word(place + 8, id.b)
+    let result = com(object, 0, place, place + 16)
+    let found = if has_failed(result) { 0 } else { read_word(place + 16) }
+    free_memory(place)
+    found
+}
+
+/// The words of a handler: methods, references, what it is for, its identifier, the `Post`, the page and one more object.
+priv const HANDLER_WORDS: u64 = 8
+
+priv fn new_handler(kind: Handler, post: u64, page: u64, extra: u64) -> u64 needs { Native, Library, WinHook, std.Unsafe } {
+    let at = new_memory(HANDLER_WORDS + 4)
+    let methods = at + HANDLER_WORDS * 8
+    write_word(methods, WinHook.query().raw())
+    write_word(methods + 8, WinHook.retain().raw())
+    write_word(methods + 16, WinHook.release().raw())
+    write_word(methods + 24, WinHook.invoke().raw())
+    let k = HANDLERS.find_index({ h => h.0 == kind }) ?? 0
+    let words: [u64; 8] = [methods, 1, k, HANDLERS[k].1.a, HANDLERS[k].1.b, post, page, extra]
+    let _ = Native.write_words(at, words, HANDLER_WORDS * 8)
+    at
+}
+
+@c_fn("web_win_query")
+priv fn on_query(this: u64, id: u64, out: u64) -> i32 {
+    if !(std.os.target() is .Windows) { return 0 }
+    provide { std.Unsafe } {
+        provide { Native, Library } {
+            let asked_for = Iid { a: read_word(id), b: read_word(id + 8) }
+            let is_known = asked_for == UNKNOWN || asked_for == Iid { a: read_word(this + 24), b: read_word(this + 32) }
+            write_word(out, if is_known { this } else { 0 })
+            if is_known { retain_com(this) }
+            // E_NOINTERFACE
+            if is_known { 0 } else { -2147467262 }
+        }
+    }
+}
+
+@c_fn("web_win_retain")
+priv fn on_retain(this: u64) -> u32 {
+    if !(std.os.target() is .Windows) { return 0 }
+    provide { std.Unsafe } {
+        provide { Native } {
+            write_word(this + 8, read_word(this + 8) + 1)
+            read_word(this + 8).to_u32()
+        }
+    }
+}
+
+@c_fn("web_win_release")
+priv fn on_release(this: u64) -> u32 {
+    if !(std.os.target() is .Windows) { return 0 }
+    provide { std.Unsafe } {
+        provide { Native, Library } {
+            let left = read_word(this + 8) - 1
+            write_word(this + 8, left)
+            if left == 0 { free_memory(this) }
+            left.to_u32()
+        }
+    }
+}
+
+/// Every handler's `Invoke`: the result and what was made, or the sender and what happened.
+@c_fn("web_win_invoke")
+priv fn on_invoke(this: u64, first: u64, second: u64) -> i32 {
+    if !(std.os.target() is .Windows) { return 0 }
+    provide { std.Unsafe } {
+        provide { Native, Library, platform.Sdl } {
+            let post = read_word(this + 40)
+            let page = read_word(this + 48)
+            match HANDLERS[read_word(this + 16)].0 {
+                .Environment | .Controller => {
+                    if has_failed(first) || second == 0 {
+                        post_call(post, .Failed(NOT_INSTALLED))
+                    } else {
+                        let is_wanted = std.hot.try_with_box<Post, bool>(post) { box => !box.is_closed } ?? false
+                        if is_wanted {
+                            retain_com(second)
+                            post_call(post, .Made { key: page, object: second })
+                        }
+                    }
+                }
+                .Focus => post_call(post, .Pressed(page))
+                // VK_ESCAPE going down
+                .Key => { if asked(second, 3) & 0xffff_ffff == 0 && asked(second, 4) & 0xffff_ffff == 0x1b { post_call(post, .Escaped(page)) } }
+                .Navigation => { if !is_ours(asked_text(second, 3)) { let _ = com(second, 8, 1) } }
+                .FrameNavigation => { if !may_go(asked_text(second, 3)) { let _ = com(second, 8, 1) } }
+                .NewWindow => {
+                    let _ = com(second, 6, 1)
+                    let url = asked_text(second, 3)
+                    if asked(second, 8) & 0xffff_ffff != 0 && is_web(url) { post_call(post, .Link(url)) }
+                }
+                // COREWEBVIEW2_PERMISSION_STATE_DENY
+                .Permission => { let _ = com(second, 7, 2) }
+                .Download => {
+                    let _ = com(second, 5, 1)
+                    let _ = com(second, 9, 1)
+                }
+                .Message => { if is_ours(asked_text(second, 3)) { post_call(post, .Said { key: page, words: asked_text(second, 5) }) } }
+                .Failure => match asked(second, 3) & 0xffff_ffff {
+                    0 => post_call(post, .Gone)
+                    1 => post_call(post, .Crashed(page))
+                    _ => {}
+                }
+                .Resource => answer_with_page(read_word(this + 56), second)
+            }
+        }
+    }
+    0
+}
+
+/// Gives the outer document, which is at an address where no server is.
+priv fn answer_with_page(environment: u64, request: u64) needs { Native, Library, std.Unsafe } {
+    let html = "${page_html()}<script>${page_script()}</script>"
+    let memory = new_memory(html.len() / 8 + 1)
+    let _ = Native.copy_in(memory, std.bytes.of_str(html), html.len())
+    let stream = win(c"shlwapi.dll", c"SHCreateMemStream", memory, html.len())
+    free_memory(memory)
+    let reason = wide("OK")
+    let headers = wide("Content-Type: text/html; charset=utf-8")
+    let place = new_memory(1)
+    let _ = com(environment, 4, stream, 200, reason, headers, place)
+    let response = read_word(place)
+    if response != 0 { let _ = com(request, 5, response) }
+    release_com(response)
+    release_com(stream)
+    for at in [reason, headers, place] { free_memory(at) }
+}
+
+fn Overlay.win_start(mut o: Overlay, data: str) -> Option<str> needs { Native, Library, WinHook, std.Unsafe } {
+    if !(std.os.target() is .Windows) { return .None }
+    // COINIT_APARTMENTTHREADED. SDL has done the same.
+    let _ = win(c"ole32.dll", c"CoInitializeEx", 0, 2)
+    // Whether a page starts by itself is its own address's choice, as in a browser that the person has clicked in.
+    let _ = win(c"kernel32.dll", c"SetEnvironmentVariableA", c"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS".as_ptr(), c"--autoplay-policy=no-user-gesture-required".as_ptr())
+    let folder = wide(if data == "" { "${temporary_folder()}cutboard-web-pages" } else { data })
+    let handler = new_handler(.Environment, o.post, 0, 0)
+    let result = make_environment(folder, handler)
+    release_com(handler)
+    free_memory(folder)
+    if has_failed(result) { .Some(NOT_INSTALLED) } else { .None }
+}
+
+priv fn temporary_folder() -> str needs { Native, Library, std.Unsafe } {
+    let place = new_memory(66)
+    let _ = win(c"kernel32.dll", c"GetTempPathW", 260, place)
+    let folder = wide_text_at(place)
+    free_memory(place)
+    folder
+}
+
+/// Asks the loader beside the program, or without it the installed runtime itself, as the loader does.
+priv fn make_environment(folder: u64, handler: u64) -> u64 needs { Native, Library, std.Unsafe } {
+    if !(std.os.target() is .Windows) { return 0 }
+    // LOAD_LIBRARY_SEARCH_APPLICATION_DIR
+    let loader = Native.win_load(c"WebView2Loader.dll", 0, 0x200)
+    if loader != 0 {
+        let make = Native.win_procedure(loader, c"CreateCoreWebView2EnvironmentWithOptions")
+        if make != 0 { return Library.call(make, 0, folder, 0, handler, 0, 0, 0, 0) }
+    }
+    // HKEY_LOCAL_MACHINE for everyone's runtime, then HKEY_CURRENT_USER for one's own.
+    for root in [0xffff_ffff_8000_0002u64, 0xffff_ffff_8000_0001u64] {
+        let place = installed_runtime(root)
+        if place == "" { continue }
+        let path = wide("$place\\EBWebView\\x64\\EmbeddedBrowserWebView.dll")
+        // LOAD_WITH_ALTERED_SEARCH_PATH: its own folder has what it needs.
+        let library = win(c"kernel32.dll", c"LoadLibraryExW", path, 0, 8)
+        free_memory(path)
+        if library == 0 { continue }
+        let make = Native.win_procedure(library, c"CreateWebViewEnvironmentWithOptionsInternal")
+        // Checks which runtime is running, and says that this one is installed rather than shipped.
+        if make != 0 { return Library.call(make, 1, 0, folder, 0, handler, 0, 0, 0) }
+    }
+    0x8000_4005
+}
+
+/// The folder of the WebView2 runtime that Edge's updater has noted down.
+priv fn installed_runtime(root: u64) -> str needs { Native, Library, std.Unsafe } {
+    let key = wide("SOFTWARE\\Microsoft\\EdgeUpdate\\ClientState\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}")
+    let name = wide("EBWebView")
+    let size = new_memory(1)
+    write_word(size, 1024)
+    let value = new_memory(129)
+    // RRF_RT_REG_SZ | RRF_SUBKEY_WOW6432KEY: the updater is a 32-bit program.
+    let result = win(c"advapi32.dll", c"RegGetValueW", root, key, name, 0x20002, 0, value, size) & 0xffff_ffff
+    let place = if result == 0 { wide_text_at(value) } else { "" }
+    for at in [key, name, size, value] { free_memory(at) }
+    place
+}
+
+priv const WINDOW_CLASS: std.ffi.CStr = c"CutboardPageHolder"
+
+priv fn win_mute(view: u64, is_muted: bool) needs { Native, Library, std.Unsafe } {
+    let sound = cast_com(view, VIEW_8)
+    if sound != 0 { let _ = com(sound, 84, if is_muted { 1 } else { 0 }) }
+    release_com(sound)
+}
+
+fn Overlay.win_open(mut o: Overlay, page: u32) needs { Native, Library, WinHook, std.Unsafe } {
+    if !(std.os.target() is .Windows) { return }
+    let instance = win(c"kernel32.dll", c"GetModuleHandleA", 0)
+    let user = Native.win_load(c"user32.dll", 0, 0x800)
+    // WNDCLASSEXA: size, procedure, no extra bytes, instance, no icon, cursor, brush or menu, name, no icon. A second time does nothing.
+    let class = new_memory(10)
+    write_word(class, 80)
+    write_word(class + 8, Native.win_procedure(user, c"DefWindowProcA"))
+    write_word(class + 24, instance)
+    write_word(class + 64, WINDOW_CLASS.as_ptr())
+    let _ = win(c"user32.dll", c"RegisterClassExA", class)
+    free_memory(class)
+    // WS_CHILD | WS_CLIPCHILDREN
+    let holder = Library.call_long(Native.win_procedure(user, c"CreateWindowExA"), 0, WINDOW_CLASS.as_ptr(), c"".as_ptr(), 0x4200_0000, 0, 0, 1, 1, o.window, 0, instance, 0)
+    o.leaves.push(Leaf { page, key: page.to_u64(), holder })
+    if o.maker != 0 { o.make_controller(page.to_u64(), holder) }
+}
+
+priv fn Overlay.make_controller(o: Overlay, page: u64, holder: u64) needs { Native, Library, WinHook, std.Unsafe } {
+    let handler = new_handler(.Controller, o.post, page, 0)
+    let _ = com(o.maker, 3, holder, handler)
+    release_com(handler)
+}
+
+/// The environment is there, for the pages that wait for it, or a page's controller is.
+fn Overlay.win_made(mut o: Overlay, key: u64, object: u64) needs { Native, Library, WinHook, std.Unsafe } {
+    if !(std.os.target() is .Windows) { return }
+    if key == 0 {
+        o.maker = object
+        for leaf in o.leaves { o.make_controller(leaf.key, leaf.holder) }
+        return
+    }
+    let .Some(i) = o.leaves.find_index({ l => l.key == key }) else {
+        // The page was closed in the meantime.
+        let _ = com(object, 24)
+        return release_com(object)
+    }
+    let view = asked(object, 25)
+    o.leaves[i].controller = object
+    o.leaves[i].view = view
+
+    let see_through = cast_com(object, CONTROLLER_2)
+    // Alpha, red, green and blue of nothing.
+    if see_through != 0 { let _ = com(see_through, 27, 0) }
+    release_com(see_through)
+    let settings = asked(view, 3)
+    // No status bar, developer tools or zooming.
+    for slot in [10u64, 12, 18] { let _ = com(settings, slot, 0) }
+    let keys = cast_com(settings, SETTINGS_3)
+    if keys != 0 { let _ = com(keys, 24, 0) }
+    release_com(keys)
+    release_com(settings)
+
+    o.listen_to(object, 15, .Focus, key)
+    o.listen_to(object, 19, .Key, key)
+    for (slot, kind) in [
+        (7u64, Handler.Navigation), (17, .FrameNavigation), (23, .Permission), (25, .Failure), (34, .Message), (44, .NewWindow), (55, .Resource)
+    ] { o.listen_to(view, slot, kind, key) }
+    let newer = cast_com(view, VIEW_4)
+    if newer != 0 { o.listen_to(newer, 75, .Download, key) }
+    release_com(newer)
+    if o.muted { win_mute(view, true) }
+    let inspector = wide(inspector_script())
+    let _ = com(view, 27, inspector, 0)
+    free_memory(inspector)
+    let all = wide("${o.origin}*")
+    // COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
+    let _ = com(view, 57, all, 1)
+    free_memory(all)
+    let address = wide(o.origin)
+    let _ = com(view, 5, address)
+    free_memory(address)
+    if o.leaves[i].put is .Some(put) { set_bounds(object, put) }
+    win_show(o.leaves[i])
+}
+
+priv fn Overlay.listen_to(o: Overlay, object: u64, slot: u64, kind: Handler, key: u64) needs { Native, Library, WinHook, std.Unsafe } {
+    let handler = new_handler(kind, o.post, key, if kind is .Resource { o.maker } else { 0 })
+    let token = new_memory(1)
+    let _ = com(object, slot, handler, token)
+    free_memory(token)
+    release_com(handler)
+}
+
+priv fn win_run(leaf: Leaf, script: str) needs { Native, Library, std.Unsafe } {
+    let text = wide(script)
+    let _ = com(leaf.view, 29, text, 0)
+    free_memory(text)
+}
+
+priv fn win_show(leaf: Leaf) needs { Native, Library, std.Unsafe } {
+    let is_shown: u64 = if leaf.is_shown { 1 } else { 0 }
+    if leaf.controller != 0 { let _ = com(leaf.controller, 4, is_shown) }
+    // SW_SHOWNA or SW_HIDE
+    let _ = win(c"user32.dll", c"ShowWindow", leaf.holder, is_shown * 8)
+}
+
+priv fn win_focus(window: u64, leaf: Leaf, is_on: bool) needs { Native, Library, std.Unsafe } {
+    if is_on { let _ = com(leaf.controller, 12, 0) } else { let _ = win(c"user32.dll", c"SetFocus", window) }
+}
+
+/// The low half of a word, as C reads an `int`.
+priv fn int_word(x: i32) -> u64 { (x.to_i64() & 0xffff_ffff).to_u64() }
+
+/// `RECT` is larger than a word, so its address is passed.
+priv fn set_bounds(controller: u64, put: Put) needs { Native, Library, std.Unsafe } {
+    let place = new_memory(2)
+    write_word(place + 8, put.w.to_u64() | put.h.to_u64() << 32)
+    let _ = com(controller, 6, place)
+    free_memory(place)
+}
+
+priv fn win_put(leaf: Leaf, put: Put) needs { Native, Library, std.Unsafe } {
+    if !(std.os.target() is .Windows) { return }
+    // SWP_NOACTIVATE, over the other children (HWND_TOP)
+    let _ = win(c"user32.dll", c"SetWindowPos", leaf.holder, 0, int_word(put.x), int_word(put.y), put.w.to_u64(), put.h.to_u64(), 0x10)
+    let _ = win(c"user32.dll", c"EnableWindow", leaf.holder, if put.is_active { 1 } else { 0 })
+    let is_same_size = if leaf.put is .Some(last) { last.w == put.w && last.h == put.h } else { false }
+    if leaf.controller != 0 { if is_same_size { let _ = com(leaf.controller, 23) } else { set_bounds(leaf.controller, put) } }
+    if leaf.put is .Some(last) { if is_same_size && last.parts == put.parts && !is_turned(put) { return } }
+
+    let whole = put.parts.len() == 1 && put.parts[0].w == put.w && put.parts[0].h == put.h
+    if whole && !is_turned(put) {
+        let _ = win(c"user32.dll", c"SetWindowRgn", leaf.holder, 0, 1)
+        return
+    }
+    let outline = win(c"gdi32.dll", c"CreateRectRgn", 0, 0, 0, 0)
+    for r in put.parts {
+        let part = win(c"gdi32.dll", c"CreateRectRgn", r.x.to_u64(), r.y.to_u64(), (r.x + r.w).to_u64(), (r.y + r.h).to_u64())
+        // RGN_OR
+        let _ = win(c"gdi32.dll", c"CombineRgn", outline, outline, part, 2)
+        let _ = win(c"gdi32.dll", c"DeleteObject", part)
+    }
+    if is_turned(put) {
+        let corners = new_memory(4)
+        for k in 0..put.corners.len() {
+            let c = put.corners[k]
+            write_word(corners + k * 8, int_word(std.f64.round(c.x).to_i32()) | int_word(std.f64.round(c.y).to_i32()) << 32)
+        }
+        // WINDING, and RGN_AND
+        let shape = win(c"gdi32.dll", c"CreatePolygonRgn", corners, 4, 2)
+        let _ = win(c"gdi32.dll", c"CombineRgn", outline, outline, shape, 1)
+        let _ = win(c"gdi32.dll", c"DeleteObject", shape)
+        free_memory(corners)
+    }
+    // The window owns the outline from now on.
+    let _ = win(c"user32.dll", c"SetWindowRgn", leaf.holder, outline, 1)
+}
+
+priv fn is_turned(put: Put) -> bool { std.f64.abs(put.corners[0].y - put.corners[1].y) > 0.5 }
+
+priv fn win_close(leaf: Leaf) needs { Native, Library, std.Unsafe } {
+    if leaf.controller != 0 { let _ = com(leaf.controller, 24) }
+    release_com(leaf.view)
+    release_com(leaf.controller)
+    let _ = win(c"user32.dll", c"DestroyWindow", leaf.holder)
+}
+
+priv fn win_end(o: Overlay) needs { Native, Library, std.Unsafe } { release_com(o.maker) }

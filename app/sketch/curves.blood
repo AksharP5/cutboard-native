@@ -1,0 +1,80 @@
+/// Port of `sloppy/src/pointsOnPath.ts`.
+namespace sketch
+
+/// Several point lists in one buffer; list `i` ends before `ends[i]`.
+priv struct Rings { points: Vec<geo.Point> = [], ends: Vec<u64> = [] }
+
+priv fn one_ring(move points: Vec<geo.Point>) -> Rings {
+    let len = points.len()
+    Rings { points: move points, ends: [len] }
+}
+
+/// Ends the current list, unless nothing was added since the last one.
+priv fn end_ring(mut rings: Rings) {
+    let len = rings.points.len()
+    let start = if rings.ends.len() == 0 { 0 } else { rings.ends[rings.ends.len() - 1] }
+    if len > start { rings.ends.push(len) }
+}
+
+priv fn distance_sq(a: geo.Point, b: geo.Point) -> f64 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    dx * dx + dy * dy
+}
+
+priv fn mix(a: geo.Point, b: geo.Point, t: f64) -> geo.Point {
+    geo.pt(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+}
+
+/// `pointsOnPath(d, 1, distance)` over a normalized path.
+priv fn points_on_path(path: [geo.Seg], distance: f64) -> Rings {
+    let rings = Rings {}
+    let start = geo.Point.ZERO
+    // Control points of the curves in a row up to here, sampled together.
+    let controls: Vec<geo.Point> = []
+    for seg in path {
+        if seg is .Cubic { c1, c2, p } {
+            if controls.len() == 0 { controls.push(if ring_is_empty(rings) { start } else { rings.points[rings.points.len() - 1] }) }
+            controls.push(c1)
+            controls.push(c2)
+            controls.push(p)
+            continue
+        }
+        sample_curves(mut controls, mut rings)
+        match seg {
+            .Move(p) => {
+                end_ring(mut rings)
+                start = p
+                rings.points.push(p)
+            }
+            .Line(p) => rings.points.push(p)
+            .Close => rings.points.push(start)
+            _ => {}
+        }
+    }
+    sample_curves(mut controls, mut rings)
+    end_ring(mut rings)
+    if distance == 0.0 || std.f64.is_nan(distance) { return rings }
+
+    let out = Rings {}
+    let ring_start: u64 = 0
+    for end in rings.ends {
+        out.points.append_copy(simplified(rings.points.view_of()[ring_start..end], distance))
+        end_ring(mut out)
+        ring_start = end
+    }
+    out
+}
+
+priv fn ring_is_empty(rings: Rings) -> bool {
+    rings.points.len() == (if rings.ends.len() == 0 { 0 } else { rings.ends[rings.ends.len() - 1] })
+}
+
+priv fn sample_curves(mut controls: Vec<geo.Point>, mut rings: Rings) {
+    if controls.len() == 0 { return }
+    rings.points.append_copy(geo.points_on_bezier_curves(controls, 1.0))
+    controls.clear()
+}
+
+/// `simplify`. Upstream recurses without end on a negative distance, which a roughness below -1 gives.
+priv fn simplified(points: [geo.Point], distance: f64) -> Vec<geo.Point> { geo.simplify(points, geo.js.max(distance, 0.0)) }

@@ -1,0 +1,76 @@
+/// Turning elements by their rotation handle. Port of the rotating parts of `element/src/resizeElements.ts`.
+namespace shape
+
+/// The angle of the rotation handle, which is above the center, when it is at the pointer.
+priv fn handle_angle(center: geo.Point, pointer: geo.Point, is_discrete: bool) -> f64 {
+    let angle = 5.0 * std.f64.PI / 2.0 + geo.js.atan2(pointer.y - center.y, pointer.x - center.x)
+    if !is_discrete { return angle }
+    let near = angle + SHIFT_LOCKING_ANGLE / 2.0
+    near - near % SHIFT_LOCKING_ANGLE
+}
+
+/// `rotateSingleElement`: frames stay upright, and an arrow lets go of what it is bound to.
+pub fn rotate_single_element(mut scene: model.Scene, i: u64, pointer: geo.Point, is_discrete: bool) {
+    let e = scene.elements[i]
+    let center = get_element_absolute_coords(e, scene).bounds().center()
+    let angle = if e.is_frame_like() { 0.0 } else { geo.normalize_radians(handle_angle(center, pointer, is_discrete)) }
+    if e.ty is .Arrow { unbind_from_others(mut scene, i, Set.new()) }
+    scene.mutate(i, model.ElementUpdate { angle: .Some(angle) })
+    turn_label(mut scene, i)
+}
+
+/// Lets go of what the arrow is bound to unless it is one of `kept`.
+priv fn unbind_from_others(mut scene: model.Scene, arrow: u64, kept: Set<str>) {
+    for end in BOTH_ENDS {
+        let bound = if binding_at(scene.elements[arrow], end) is .Some(b) { !kept.contains(b.element_id) } else { false }
+        if bound { let _ = unbind_binding_element(mut scene, arrow, end) }
+    }
+}
+
+/// Turns the element's label with it. Arrow labels are placed as they are drawn.
+priv fn turn_label(mut scene: model.Scene, container: u64) {
+    if scene.elements[container].ty is .Arrow { return }
+    let text = bound_text_position_in_scene(scene, container) ?? return
+    let at = compute_bound_text_position(scene.elements[container], scene.elements[text])
+    let angle = get_bound_text_angle(scene.elements[container])
+    let _ = scene.mutate(text, model.ElementUpdate { angle: .Some(angle), x: .Some(at.x), y: .Some(at.y) })
+}
+
+/// `rotateMultipleElements`: turns the elements about `center`. Elbow arrows are routed again between their ends, and
+/// arrows let go of what isn't turning with them.
+pub fn rotate_multiple_elements(
+    mut scene: model.Scene,
+    originals: Originals,
+    elements: [u64],
+    pointer: geo.Point,
+    center: geo.Point,
+    is_discrete: bool,
+    mut labels: Vec<u64>,
+) {
+    let by = handle_angle(center, pointer, is_discrete)
+    let ids = ids_of(scene, elements)
+    for arrows in [false, true] {
+        for i in elements {
+            let e = scene.elements[i]
+            if (e.ty is .Arrow) != arrows || e.is_frame_like() { continue }
+            let from = if originals.get(e.id) is .Some(original) { original.angle } else { e.angle }
+            if e.elbowed {
+                let (start, end) = get_arrow_local_fixed_points(e, scene)
+                mutate_element(mut scene, i, model.ElementUpdate { points: .Some([start, end]) })
+            } else {
+                let at = get_element_absolute_coords(e, scene).bounds().center()
+                let to = rotation(center, by + from - e.angle).apply(at)
+                let update = model.ElementUpdate {
+                    x: .Some(e.x + (to.x - at.x))
+                    y: .Some(e.y + (to.y - at.y))
+                    angle: .Some(geo.normalize_radians(by + from))
+                }
+                scene.mutate(i, move update)
+            }
+            update_bound_elements(mut scene, i, ids, mut labels)
+            if arrows { unbind_from_others(mut scene, i, ids) }
+            turn_label(mut scene, i)
+        }
+    }
+    scene.trigger_update()
+}

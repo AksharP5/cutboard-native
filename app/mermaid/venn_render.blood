@@ -1,0 +1,215 @@
+/// Draws Venn diagrams. Port of Pele's `diagrams/venn/render.ts`.
+namespace mermaid
+
+/// A line in a part: its label, without an id, or one of its texts.
+struct VennLine { id: Option<str>, raw: str, size: f64, base: u8, label: Label }
+
+/// `across` says that its text is written across other circles.
+struct VennRegion { key: str, sets: Vec<str>, inside: Vec<u64>, spot: VennSpot, lines: Vec<VennLine> = [], style: ResolvedStyle, across: bool }
+
+fn VennRegion.width(r: VennRegion) -> f64 {
+    let out: f64 = 0.0
+    for line in r.lines { out = geo.js.max(out, line.label.width) }
+    out
+}
+
+fn VennRegion.height(r: VennRegion) -> f64 {
+    let out: f64 = 0.0
+    for line in r.lines { out += line.label.height }
+    out
+}
+
+/// One key for the ids of a set or an overlap.
+priv fn venn_key(ids: [str]) -> str { join(ids, "\n") }
+
+struct VennDrawing { db: VennDb, look: Look, circles: Vec<VennCircle>, regions: Vec<VennRegion> = [] }
+
+/// Styles for the same targets add up, later declarations winning.
+fn VennDrawing.style_of(d: VennDrawing, key: str) -> ResolvedStyle {
+    let merged: Vec<Declaration> = []
+    for s in d.db.styles { if venn_key(s.targets) == key { for item in s.styles { put_declaration(mut merged, item.prop, item.value) } } }
+    let list: Vec<str> = []
+    for item in merged { list.push("${item.prop}:${item.value}") }
+    resolve_style(list)
+}
+
+/// The circles that touch each circle; only those can cut into a part of it.
+fn VennDrawing.neighbors(d: VennDrawing) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for _ in d.circles { out.push([]) }
+    for a in 0..d.circles.len() {
+        for b in a + 1..d.circles.len() {
+            let (p, q) = (d.circles[a].clone(), d.circles[b].clone())
+            if geo.js.hypot(p.x - q.x, p.y - q.y) < p.r + q.r {
+                out[a].push(b)
+                out[b].push(a)
+            }
+        }
+    }
+    out
+}
+
+/// One part for each set and each stated overlap; a later statement about the same sets replaces an earlier one.
+fn VennDrawing.set_regions(mut d: VennDrawing) needs { Widths } {
+    let index: Map<str, u64> = Map.new()
+    for i in 0..d.circles.len() { index.insert(d.circles[i].id.clone(), i) }
+    let stated: Vec<VennSubset> = []
+    let places: Map<str, u64> = Map.new()
+    for s in d.db.subsets {
+        let key = venn_key(s.sets)
+        if places.lookup(key) is .Some(i) {
+            stated[i] = s.clone()
+        } else {
+            places.insert(key, stated.len())
+            stated.push(s.clone())
+        }
+    }
+    let neighbors = d.neighbors()
+    for s in stated {
+        let sets: Vec<str> = []
+        let inside: Vec<u64> = []
+        for id in s.sets {
+            if contains_text(sets, id) { continue }
+            sets.push(id.clone())
+            inside.push(index.lookup(id) ?? 0)
+        }
+        let smallest = inside[0]
+        for i in inside { if d.circles[i].r < d.circles[smallest].r { smallest = i } }
+        let others: Vec<u64> = []
+        for i in neighbors[smallest] { if !inside.contains(i) { others.push(i) } }
+        let spot = find_spot(d.circles, inside, others)
+        // A part that other circles cover, or all but cover, is written across them instead.
+        let across = !others.is_empty() && spot.margin < d.circles[smallest].r * 0.2
+        if across { spot = find_spot(d.circles, inside, []) }
+        let key = venn_key(s.sets)
+        let style = d.style_of(key)
+        let base = weight_style(style)
+        let part = VennRegion { key, sets: sets.clone(), inside, spot, style, across }
+        let text = s.label.clone() ?? (if s.sets.len() == 1 { s.sets[0].clone() } else { "" })
+        if !text.is_empty() {
+            let size = if sets.len() == 1 { d.look.size } else { geo.js.round(d.look.size * 0.875) }
+            let label = layout_label(text, false, d.look.face, size, 4000.0, base)
+            part.lines.push(VennLine { id: .None, raw: text, size, base, label })
+        }
+        d.regions.push(part)
+    }
+    let tiny = geo.js.round(d.look.size * 0.8125)
+    for node in d.db.texts {
+        let .Some(i) = places.lookup(venn_key(node.sets)) else { continue }
+        let raw = node.label.clone() ?? node.id.clone()
+        let label = layout_label(raw, false, d.look.face, tiny, 4000.0)
+        d.regions[i].lines.push(VennLine { id: .Some(node.id.clone()), raw, size: tiny, base: 0, label })
+    }
+}
+
+/// The scale that gives the largest circle a set radius, grown, within limits, until every part holds what is written in it.
+fn VennDrawing.scale(d: VennDrawing) -> f64 {
+    let largest: f64 = 0.0
+    for c in d.circles { largest = geo.js.max(largest, c.r) }
+    let scale = if largest > 0.0 { 100.0 / largest } else { 1.0 }
+    let growth: f64 = 1.0
+    for r in d.regions {
+        if r.spot.margin <= 0.0 { continue }
+        let need = geo.js.hypot(r.width(), r.height()) / 2.0 + 4.0
+        growth = geo.js.max(growth, geo.js.min(need / (r.spot.margin * scale), 1.6))
+    }
+    scale * growth
+}
+
+/// The fill under a part's text: the last overlap drawn over all of it, or its own circle when the style sets an opacity.
+fn VennDrawing.fill_under(d: VennDrawing, part: VennRegion) -> str {
+    if part.across { return "" }
+    let fill = if part.sets.len() == 1 && rx("[\";]fill-opacity:").test(part.style.shape) { part.style.shape.clone() } else { "" }
+    for other in d.regions {
+        if other.sets.len() < 2 || other.style.shape.is_empty() { continue }
+        let over = true
+        for id in other.sets { if !contains_text(part.sets, id) { over = false } }
+        if over { fill = other.style.shape.clone() }
+    }
+    fill
+}
+
+/// The lines of a part around a point.
+fn VennDrawing.region_text(d: VennDrawing, part: VennRegion, x: f64, cy: f64) -> str {
+    let y = cy - part.height() / 2.0
+    let fill = d.fill_under(part)
+    let content = ""
+    for line in part.lines {
+        let own = if line.id is .Some(id) { d.style_of(id).text } else { part.style.text.clone() }
+        let color = ink(fill, own)
+        let attrs = if line.id is .Some(id) {
+            " class=\"pele-venn-text\" data-id=\"${esc_text(id)}\" font-size=\"${number_text(line.size)}\" fill=\"${if color.is_empty() { "var(--_m)" } else { color[..] }}\"$own"
+        } else {
+            " class=\"pele-label\"${if line.size == d.look.size { "" } else { " font-size=\"${number_text(line.size)}\"" }}${if color.is_empty() { "" } else { " fill=\"$color\"" }}$own"
+        }
+        content.push(label_svg(line.label, x, y + line.label.height / 2.0, attrs))
+        y += line.label.height
+    }
+    "<g class=\"pele-venn-region\" data-id=\"${esc_text(join(part.sets, "|"))}\">$content</g>"
+}
+
+fn render_venn(db: VennDb, look: Look) -> Drawing needs { Widths } {
+    let d = VennDrawing { db: db.clone(), look: look.clone(), circles: layout_circles(db.subsets) }
+    d.set_regions()
+    let scale = d.scale()
+    let min_x: f64 = std.f64.INFINITY
+    let min_y: f64 = std.f64.INFINITY
+    let max_x: f64 = -std.f64.INFINITY
+    let max_y: f64 = -std.f64.INFINITY
+    for c in d.circles {
+        min_x = geo.js.min(min_x, (c.x - c.r) * scale)
+        min_y = geo.js.min(min_y, (c.y - c.r) * scale)
+        max_x = geo.js.max(max_x, (c.x + c.r) * scale)
+        max_y = geo.js.max(max_y, (c.y + c.r) * scale)
+    }
+    for part in mut d.regions {
+        // What is still too wide for its part is wrapped to it.
+        let room = geo.js.max(part.spot.margin * scale * 1.8, 72.0)
+        for line in mut part.lines { if line.label.width > room { line.label = layout_label(line.raw, false, look.face, line.size, room, line.base) } }
+        let wide = part.width()
+        let tall = part.height()
+        min_x = geo.js.min(min_x, part.spot.x * scale - wide / 2.0)
+        max_x = geo.js.max(max_x, part.spot.x * scale + wide / 2.0)
+        min_y = geo.js.min(min_y, part.spot.y * scale - tall / 2.0)
+        max_y = geo.js.max(max_y, part.spot.y * scale + tall / 2.0)
+    }
+    if d.circles.is_empty() {
+        min_x = 0.0
+        min_y = 0.0
+        max_x = 0.0
+        max_y = 0.0
+    }
+    let title = title_label(unquoted_title(db.title), look.face, look.size, 4000.0)
+    let title_h = if title.height > 0.0 { title.height + 12.0 } else { 0.0 }
+    let inner = geo.js.max(max_x - min_x, title.width)
+    let ox = PAD + (inner - (max_x - min_x)) / 2.0 - min_x
+    let oy = PAD + title_h - min_y
+    let placed: Vec<VennCircle> = []
+    for c in d.circles { placed.push(VennCircle { id: c.id.clone(), x: c.x * scale + ox, y: c.y * scale + oy, r: c.r * scale }) }
+
+    let sets = ""
+    for i in 0..placed.len() {
+        let c = placed[i]
+        let color = series_color(i.to_i64())
+        let shape = ""
+        for part in d.regions { if part.key == c.id { shape = part.style.shape.clone() } }
+        sets.push("<circle class=\"pele-venn-set\" data-id=\"${esc_text(c.id)}\" cx=\"${num(c.x)}\" cy=\"${num(c.y)}\" r=\"${num(c.r)}\" fill=\"$color\" fill-opacity=\"0.2\" stroke=\"$color\"$shape/>")
+    }
+    let overlaps = ""
+    let labels = ""
+    for part in d.regions {
+        // An overlap is only drawn when a style gives it a look of its own; otherwise the circles show it.
+        if part.sets.len() > 1 && !part.style.shape.is_empty() {
+            let around: Vec<VennCircle> = []
+            for i in part.inside { around.push(placed[i].clone()) }
+            let path = region_path(around)
+            if !path.is_empty() { overlaps.push("<path class=\"pele-venn-overlap\" data-id=\"${esc_text(join(part.sets, "|"))}\" d=\"$path\" fill=\"none\"${part.style.shape}/>") }
+        }
+        if part.height() != 0.0 { labels.push(d.region_text(part, part.spot.x * scale + ox, part.spot.y * scale + oy)) }
+    }
+    let width = std.f64.ceil(inner + 2.0 * PAD)
+    let content = cat([top_title(title, width), "<g class=\"pele-venn-sets\">$sets</g>", group_svg("class=\"pele-venn-overlaps\"", overlaps), group_svg("class=\"pele-venn-labels\"", labels)])
+    svg_document("venn", width, std.f64.ceil(max_y - min_y + title_h + 2.0 * PAD), look, Accessible {}, content)
+}
+
+priv fn unquoted_title(title: str) -> str { if title.is_empty() { "" } else { unquoted(title) } }

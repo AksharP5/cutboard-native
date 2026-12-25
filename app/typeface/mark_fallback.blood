@@ -1,0 +1,181 @@
+/// Places marks by the outlines of the glyphs, for fonts that don't say where they go. Port of
+/// `hb-ot-shape-fallback.cc`.
+namespace typeface
+
+/// A glyph's box: its left edge and top, and how far it reaches right and (negative) down.
+@derive(Copy)
+pub struct Extents { left: i32, top: i32, width: i32, height: i32 }
+
+/// Bounds from the glyph's header in `glyf`; an empty glyph and a font without the table have none.
+priv fn glyph_extents(d: [u8], f: Face, glyph: u32) -> Extents {
+    if f.cff.exists() { return drawn_extents(glyph_outline(d, f, glyph)) }
+    let at = glyph_at(d, f, glyph)
+    if at == 0 { return Extents { left: 0, top: 0, width: 0, height: 0 } }
+    let bottom = int16(d, at + 4)
+    let top = int16(d, at + 8)
+    Extents { left: f.left_bearing(d, glyph), top, width: int16(d, at + 6) - int16(d, at + 2), height: bottom - top }
+}
+
+/// The box around every point of an outline, on the curves or not.
+priv fn drawn_extents(path: geo.Path) -> Extents {
+    let left = std.f64.INFINITY
+    let right = -std.f64.INFINITY
+    let bottom = std.f64.INFINITY
+    let top = -std.f64.INFINITY
+    for seg in path.segs {
+        let points: Vec<geo.Point> = match seg {
+            .Move(p) => [p]
+            .Line(p) => [p]
+            .Quad { c, p } => [c, p]
+            .Cubic { c1, c2, p } => [c1, c2, p]
+            .Close => []
+        }
+        for p in points {
+            left = std.num.min(left, p.x)
+            right = std.num.max(right, p.x)
+            bottom = std.num.min(bottom, p.y)
+            top = std.num.max(top, p.y)
+        }
+    }
+    if left > right { return Extents { left: 0, top: 0, width: 0, height: 0 } }
+    let x = std.f64.floor(left).to_i32()
+    let y = std.f64.ceil(top).to_i32()
+    Extents { left: x, top: y, width: std.f64.ceil(right).to_i32() - x, height: std.f64.floor(bottom).to_i32() - y }
+}
+
+/// Where a glyph's outline is in the file, 0 when it has none.
+priv fn glyph_at(d: [u8], f: Face, glyph: u32) -> u64 {
+    if glyph >= f.glyph_count || !f.glyf.exists() { return 0 }
+    let i = glyph.to_u64()
+    let start = if f.long_loca { off32(d, f.loca.at + 4 * i) } else { 2 * off16(d, f.loca.at + 2 * i) }
+    let end = if f.long_loca { off32(d, f.loca.at + 4 * i + 4) } else { 2 * off16(d, f.loca.at + 2 * i + 2) }
+    if end <= start { 0 } else { f.glyf.at + start }
+}
+
+/// Attachment classes of Unicode, 200 and up: where on its base a mark goes.
+priv fn placement_class(cp: u32, class: u32) -> u32 {
+    if class >= 200 { return class }
+    if cp & ~0xFFu32 == 0x0E00 {
+        if class == 0 {
+            match cp {
+                0x0E31 | 0x0E34 | 0x0E35 | 0x0E36 | 0x0E37 | 0x0E47 | 0x0E4C | 0x0E4D | 0x0E4E => return 232
+                0x0EB1 | 0x0EB4 | 0x0EB5 | 0x0EB6 | 0x0EB7 | 0x0EBB | 0x0ECC | 0x0ECD => return 230
+                0x0EBC => return 220
+                _ => ()
+            }
+        } else if cp == 0x0E3A {
+            return 222
+        }
+    }
+    match class {
+        22 | 15 | 16 | 17 | 23 | 18 | 19 | 20 | 21 | 24 | 25 => 220
+        13 => 214
+        10 => 232
+        11 | 14 => 228
+        26 => 230
+        27 | 28 | 29 | 31 | 32 | 34 | 35 | 36 => 230
+        30 | 33 => 220
+        3 => 222
+        107 => 232
+        118 | 129 | 131 => 220
+        122 | 132 => 230
+        _ => class
+    }
+}
+
+/// Places every mark of the run around the glyph it follows; `is_rtl` is how the run is laid out. Characters that aren't drawn don't come between.
+priv fn place_marks(d: [u8], f: Face, mut b: Buffer, is_rtl: bool) {
+    let base: u64 = 0
+    while base < b.glyphs.len() {
+        let end = base + 1
+        if !b.glyphs[base].has(IS_UNICODE_MARK) {
+            while end < b.glyphs.len() && b.glyphs[end].has(IS_UNICODE_MARK | IS_IGNORABLE | IS_HIDDEN) { end += 1 }
+            if end > base + 1 { place_around(d, f, mut b, base, end, is_rtl) }
+        }
+        base = end
+    }
+}
+
+priv fn place_around(d: [u8], f: Face, mut b: Buffer, base: u64, end: u64, is_rtl: bool) {
+    let root = b.glyphs[base]
+    if root.id >= f.glyph_count {
+        for i in base + 1..end { if b.glyphs[i].has(IS_UNICODE_MARK) && props(b.glyphs[i].cp).gc() == GC_MN { b.glyphs[i].set_width(0) } }
+        return
+    }
+    let outline = glyph_extents(d, f, root.id)
+    let whole = Extents { left: 0, top: outline.top + root.y, width: f.advance(d, root.id), height: outline.height }
+    let back: i32 = if b.is_rtl { 0 } else { -root.width() }
+    // Marks on a ligature go over the part they belong to.
+    let part_count = root.component_count().to_i32()
+    let last_part: i32 = -1
+    let last_class: u32 = 255
+    let part_box = whole
+    let box = whole
+    for i in base + 1..end {
+        let g = b.glyphs[i]
+        if g.ccc == 0 {
+            back += if b.is_rtl { g.width() } else { -g.width() }
+            continue
+        }
+        if part_count > 1 {
+            let part = g.component().to_i32() - 1
+            if root.lig_id == 0 || root.lig_id != g.lig_id || part < 0 || part >= part_count { part = part_count - 1 }
+            if part != last_part {
+                last_part = part
+                last_class = 255
+                let before = if is_rtl { part_count - 1 - part } else { part }
+                part_box = Extents { left: before * whole.width / part_count, width: whole.width / part_count, ..whole }
+            }
+        }
+        let class = placement_class(g.cp, g.ccc)
+        if class != last_class {
+            last_class = class
+            box = part_box
+        }
+        place_mark(d, f, mut b, i, class, mut box)
+        b.glyphs[i].set_width(0)
+        b.glyphs[i].x += back
+    }
+}
+
+priv fn place_mark(d: [u8], f: Face, mut b: Buffer, at: u64, class: u32, mut box: Extents) {
+    if b.glyphs[at].id >= f.glyph_count { return }
+    let mark = glyph_extents(d, f, b.glyphs[at].id)
+    let gap = (f.upem / 16.0).to_i32()
+    let x: i32 = 0
+    match class {
+        200 | 218 | 228 => x = box.left - mark.left
+        216 | 222 | 232 => x = box.left + box.width - mark.width - mark.left
+        233 | 234 => x = (if !b.is_rtl { box.left + box.width } else { box.left }) - mark.width / 2 - mark.left
+        _ => x = box.left + (box.width - mark.width) / 2 - mark.left
+    }
+    let y: i32 = 0
+    if class is 233 | 218 | 220 | 222 {
+        box.height -= gap
+    }
+    if class is 233 | 218 | 220 | 222 | 200 | 202 {
+        y = box.top + box.height - mark.top
+        // Never up into the base.
+        if y > 0 {
+            box.height -= y
+            y = 0
+        }
+        box.height += mark.height
+    } else if class is 234 | 228 | 230 | 232 | 214 | 216 {
+        if class is 234 | 228 | 230 | 232 {
+            box.top += gap
+            box.height -= gap
+        }
+        y = box.top - (mark.top + mark.height)
+        if y < 0 {
+            let correction = -y / 2
+            box.top += correction
+            box.height -= correction
+            y += correction
+        }
+        box.top -= mark.height
+        box.height += mark.height
+    }
+    b.glyphs[at].x = x
+    b.glyphs[at].y = y
+}

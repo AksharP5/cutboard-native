@@ -1,0 +1,95 @@
+/// Research with a script in place of Codex.
+namespace assets
+
+priv const FOUND: str = "{\"candidates\":[{\"title\":\"Fixture mark\",\"entity\":\"Fixture\",\"sourcePageUrl\":\"https://fixture.example/brand\",\"sourceKind\":\"official\",\"rationale\":\"The brand page shows this mark.\",\"assetUrl\":\"https://fixture.example/logo.svg\",\"svgColor\":null,\"license\":null,\"licenseUrl\":null}]}"
+
+/// Runs `body` with a folder that has a program in it which writes down how it was called and then does `then`.
+/// `$out` is where its result goes.
+@inline
+priv fn with_codex(then: str, body: |str, Codex| -> () fails E) needs { std.sys.Fs, std.sys.Random } fails { E, std.sys.IoError } {
+    let folder = "/tmp/cutboard-codex-${std.enc.hex_str(std.sys.Random.bytes(8) catch { _ => [0u8].to_vec() })}"
+    std.sys.Fs.create_dir_mode(folder, 0o700)?
+    defer { let _ = try std.sys.Fs.remove_tree(folder) }
+    let script = "#!/bin/sh\npwd > $folder/cwd\nfor word; do printf '%s\\n' \"$$word\"; done > $folder/words\nout=$$PWD/result.json\nls -A > $folder/files\necho $$$$ > $folder/pid.new && mv $folder/pid.new $folder/pid\n$then\n"
+    let made = std.sys.AtomicFile.create("$folder/codex", 0o700)?
+    let written = try made.write_all(std.bytes.of_str(script))
+    made.commit()?
+    written?
+    std.sys.Fs.create_dir_mode("$folder/work", 0o700)?
+    body(folder, Codex { program: "$folder/codex", folder: "$folder/work" })?
+}
+
+priv fn text_at(path: str) -> str needs { std.sys.Fs } { (try std.sys.Fs.read_text(path)).ok() ?? "" }
+
+/// Nothing of the request may stay on the disk.
+priv fn is_clean(folder: str) -> bool needs { std.sys.Fs } { ((try std.sys.Fs.list("$folder/work")).ok() ?? []).is_empty() }
+
+test "Codex gets the request and the context, and an empty folder that it can only read" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_codex("cat > \"$$out\" <<'END'\n$FOUND\nEND\n") { folder, codex =>
+            let got = research(codex, Wanted { query: "Fixture; echo hello", context: "a \"quoted\" context", kind: .Logo, research: true })?
+            assert got.len() == 1 && got[0].entity == "Fixture" && got[0].license.is_none() && got[0].svg_color.is_none()
+            let words = text_at("$folder/words")
+            let place = text_at("$folder/cwd").trim().clone()
+            assert place.starts_with("$folder/work/asset-search-")
+            assert words.starts_with("--search\nexec\n--ignore-user-config\n--ephemeral\n--sandbox\nread-only\n--skip-git-repo-check\n--color\nnever\n--output-schema\n$place/schema.json\n--output-last-message\n$place/result.json\n--cd\n$place\n-c\nmcp_servers={}\n-c\nproject_doc_max_bytes=0\n-c\nfeatures.shell_tool=false\n")
+            assert words.contains("\nQuery: Fixture; echo hello\nContext: a \"quoted\" context\n")
+            assert text_at("$folder/files") == "errors.txt\nschema.json\n"
+            assert is_clean(folder)
+        }?
+    }
+}
+
+test "what goes wrong in Codex is said, and nothing unsound is taken for a result" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (then, why) in [
+            ("echo 'All that it was asked.' >&2; echo 'Authentication token expired. Please run codex login.' >&2; exit 1", "Codex asset research failed. Check codex login status. Authentication token expired. Please run codex login.")
+            ("exit 7", "Codex asset research failed. Check codex login status. ")
+            ("true", "Codex returned no result.")
+            ("echo '{\"candidates\":' > \"$$out\"", "Codex returned a result that can't be used.")
+            ("echo '{\"candidates\":[{\"title\":\"No source\"}]}' > \"$$out\"", "Codex returned a result that can't be used.")
+            ("cat > \"$$out\" <<'END'\n${FOUND.replace("https://fixture.example/logo.svg", "file:///etc/passwd")}\nEND\n", "Codex returned a result that can't be used.")
+            ("cat > \"$$out\" <<'END'\n${FOUND.replace("official", "rumour")}\nEND\n", "Codex returned a result that can't be used.")
+        ] {
+            with_codex(then) { folder, codex =>
+                let got = try research(codex, Wanted { query: "Fixture", research: true })
+                std.test.assert_eq(then, if got is .Err(refused) { refused.message.clone() } else { "" }, why)
+                assert is_clean(folder)
+            }?
+        }
+    }
+}
+
+test "a cancelled search ends Codex, even one that doesn't want to" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (then, says_goodbye) in [("trap 'echo > \"$${0%/*}/bye\"; exit 0' TERM\nsleep 60 & wait", true), ("trap '' TERM\nwhile :; do sleep 60; done", false)] {
+            with_codex(then) { folder, codex =>
+                let started = std.sys.Clock.now()
+                scope {
+                    let task = fork { try research(codex, Wanted { query: "Fixture", research: true }) }
+                    while text_at("$folder/pid") == "" { std.sys.Clock.sleep(std.time.millis(5)) }
+                    std.sys.Clock.sleep(std.time.millis(50))
+                    task.cancel()
+                }
+                assert std.sys.Clock.now() - started < 10_000_000_000
+                let pid = std.num.parse_u64(text_at("$folder/pid").trim())?
+                assert (try std.sys.Process.kill(pid, 0)).is_err()
+                assert (text_at("$folder/bye") != "") == says_goodbye
+                assert is_clean(folder)
+            }?
+        }
+    }
+}
+
+test "a cancelled search downloads nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(answer(200, MARK)) }) } {
+        let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
+        defer fonts.close()
+        scope {
+            std.tasks.scope_token().cancel()
+            let got = try search(CATALOG, no_codex(), Wanted { query: "OpenAI" }, mut fonts)
+            assert got is .Err(why) && why.message == "Asset search cancelled."
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}

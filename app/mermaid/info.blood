@@ -1,0 +1,36 @@
+/// The `info` diagram, which shows a version. Port of Pele's `diagrams/info`.
+namespace mermaid
+
+const PELE_VERSION: str = "1.13.0"
+
+fn parse_info(source: str, title: str) -> Heading fails { Fault } {
+    let terminals: Vec<Terminal> = [keyword_terminal("showInfo"), keyword_terminal("info")]
+    terminals.append_move(acc_terminals())
+    terminals.push(title_terminal())
+    terminals.push(newline_terminal())
+    terminals.append_move(hidden_terminals())
+    let r = read_lexemes(source, move terminals)?
+    let h = Heading {}
+    r.newlines()
+    r.expect("info")?
+    r.newlines()
+    if r.eat("showInfo") { r.newlines() }
+    while !r.done() {
+        if !r.heading(mut h) { fail r.wrong("a title or the end of input") }
+        r.end_of_line()?
+    }
+    h.or(title)
+}
+
+fn render_info(h: Heading, look: Look) -> Drawing needs { Widths } {
+    let title = title_label(h.title, look.face, look.size, 4000.0)
+    let title_height = if title.height > 0.0 { title.height + 8.0 } else { 0.0 }
+    let text = layout_label("Pele v$PELE_VERSION", false, look.face, look.size, 4000.0)
+    let width = std.f64.ceil(geo.js.max(title.width, text.width) + 2.0 * PAD)
+    let height = std.f64.ceil(title_height + text.height + 2.0 * PAD)
+    let version = label_svg(text, width / 2.0, PAD + title_height + text.height / 2.0, " class=\"pele-version\" fill=\"var(--_m)\"")
+    svg_document("info", width, height, look, h.acc, "${top_title(title, width)}$version")
+}
+
+/// A diagram's title at the top, in the middle of its width.
+priv fn top_title(title: Label, width: f64) -> str { label_svg(title, width / 2.0, PAD + title.height / 2.0, " class=\"pele-title\" font-weight=\"var(--_tw)\"") }

@@ -1,0 +1,348 @@
+/// Actions with their values as `oracle/editor/recorder.tsx` writes them down, and what a case watches besides
+/// `Recorder.state`: settings by upstream's names, menus and panels.
+namespace editor
+
+fn opt_text(c: std.json.Cursor, key: str) -> Option<str> { if json_part(c, key) is .Some(v) { text_in(v) } else { .None } }
+
+fn family_in(c: std.json.Cursor, key: str) -> Option<model.FontFamily> {
+    let v = json_part(c, key) ?? { return .None }
+    if (try v.as_u64()) is .Ok(id) { return .Some(.BuiltIn(id.to_u32())) }
+    if text_in(v) is .Some(name) { .Some(.Custom(name)) } else { .None }
+}
+
+/// A colour picker's value: the colour goes by the name of the state it sets.
+fn color_change(value: std.json.Cursor, key: str) -> ColorChange {
+    ColorChange { color: opt_text(value, key), open_popup: popup_change(value) }
+}
+
+fn popup_change(value: std.json.Cursor) -> Option<Option<model.Popup>> {
+    if json_part(value, "openPopup") is .Some(v) { .Some(popup_named(text_in(v) ?? "")) } else { .None }
+}
+
+fn popup_named(name: str) -> Option<model.Popup> {
+    for p in [model.Popup.CanvasBackground, .ElementBackground, .ElementStroke, .FontFamily, .CompactTextProperties, .CompactStrokeStyles, .CompactOtherProperties, .CompactArrowProperties] {
+        if camel("$p") == quoted(name) { return .Some(p) }
+    }
+    .None
+}
+
+/// The action of a step. `.None` when it is not one we know, or its value isn't.
+fn action_of(step: std.json.Cursor) -> Option<Action> {
+    let name = ActionName.parse(json_text(step, "name")) ?? { return .None }
+    let value = json_part(step, "value") ?? { return .Some(.Do(name)) }
+    if (value.kind() ?? .Null) is .Null { return .Some(.Do(name)) }
+    let text = text_in(value) ?? ""
+    let number = value.as_f64() ?? 0.0
+    .Some(match name {
+        .ChangeStrokeColor => .ChangeStrokeColor(color_change(value, "color"))
+        .ChangeBackgroundColor => .ChangeBackgroundColor(color_change(value, "color"))
+        .ChangeViewBackgroundColor => .ChangeViewBackgroundColor(color_change(value, "viewBackgroundColor"))
+        .ChangeBucketFillBackgroundColor => {
+            // The picker opens and closes with the same action and no color.
+            let color = if text != "" { text } else { json_text(value, "currentItemBackgroundColor") }
+            if color != "" { .ChangeBucketFillBackgroundColor { color } } else { .ChangeBackgroundColor(color_change(value, "color")) }
+        }
+        .ChangeFillStyle => .ChangeFillStyle(model.FillStyle.parse(text) ?? { return .None })
+        .ChangeStrokeWidth => .ChangeStrokeWidth(model.StrokeWidthKey.parse(text) ?? { return .None })
+        .ChangeStrokeStyle => .ChangeStrokeStyle(model.StrokeStyle.parse(text) ?? { return .None })
+        .ChangeSloppiness => .ChangeSloppiness(number)
+        .ChangeFreedrawMode => .ChangeFreedrawMode(model.StrokeVariability.parse(text) ?? { return .None })
+        .ChangeOpacity => .ChangeOpacity(number)
+        .ChangeRoundness => .ChangeRoundness(if text == "round" { .Round } else { .Sharp })
+        .ChangeArrowhead => .ChangeArrowhead {
+            end: if json_text(value, "position") == "start" { .Start } else { .End }
+            arrowhead: model.Arrowhead.parse(json_text(value, "type"))
+        }
+        .ChangeArrowType => .ChangeArrowType(model.ArrowType.parse(text) ?? { return .None })
+        .ChangeFontSize => .ChangeFontSize(number)
+        .ChangeFontFamily => .ChangeFontFamily(FontFamilyChange {
+            family: family_in(value, "currentItemFontFamily")
+            hovered: family_in(value, "currentHoveredFontFamily")
+            reset_all: json_flag(value, "resetAll")
+            reset_containers: json_flag(value, "resetContainers")
+            open_popup: popup_change(value)
+        })
+        .ChangeTextAlign => .ChangeTextAlign(model.TextAlign.parse(text) ?? { return .None })
+        .ChangeVerticalAlign => .ChangeVerticalAlign(model.VerticalAlign.parse(text) ?? { return .None })
+        .ToggleTheme => .ToggleTheme(if text == "dark" { .Some(.Dark) } else if text == "light" { .Some(.Light) } else { .None })
+        .DeleteSelectedElements => .DeleteSelectedElements { with_frame_children: json_flag(value, "withFrameChildren") }
+        _ => { return .None }
+    })
+}
+
+/// Sets what `restore_app_state` can read, without what else that puts in order.
+fn patch_setting(mut e: Editor, key: str, value: std.json.Cursor) -> bool {
+    if key == "contextMenu" {
+        e.state.context_menu = .None
+        return true
+    }
+    if key == "openSidebar" {
+        let tab: Option<model.SidebarTab> = match json_text(value, "tab") { "search" => .Some(.Search), "library" => .Some(.Library), _ => .None }
+        e.state.open_sidebar = if (value.kind() ?? .Null) is .Null { .None } else { .Some(model.OpenSidebar { tab }) }
+        return true
+    }
+    if key == "openPopup" {
+        e.state.open_popup = if text_in(value) is .Some("elementStroke") { .Some(.ElementStroke) } else { .None }
+        return true
+    }
+    if !key.starts_with("currentItem") && key != "viewBackgroundColor" && key != "lockedMultiSelections" && key != "colorTopPicks" && key != "stats" && key != "splitOnPaste" && !key.starts_with("export") { return false }
+    let o = std.json.object()
+    o.push(key, std.json.Value.parse(raw_text(value)) ?? .Null)
+    let zoom = e.state.zoom
+    let grid_size = e.state.grid_size
+    let grid_step = e.state.grid_step
+    let editing_frame = e.state.editing_frame.clone()
+    e.state = model.restore_app_state(o.finish(), .Some(e.state.clone()))
+    e.state.zoom = zoom
+    e.state.grid_size = grid_size
+    e.state.grid_step = grid_step
+    e.state.editing_frame = move editing_frame
+    true
+}
+
+/// `key` of what a case watches, as JSON. `theirs` is what it should be.
+fn panel_json(mut e: Editor, n: Names, key: str, theirs: str) -> Option<str> {
+    match key {
+        "menu" | "arrange" => .Some(menu_json(mut e, key == "arrange"))
+        "hoveredFont" => {
+            .Some(if e.state.current_hovered_font_family is .Some(f) { if f is .BuiltIn(id) { "$id" } else { "\"custom\"" } } else { "null" })
+        }
+        "lockedMultiSelections" => .Some(set_json(n, e.state.locked_multi_selections))
+        "stats.fields" => .Some(stats_json(mut e))
+        "stats.scene" => {
+            let panel = e.stats_panel()
+            .Some("[${panel.shapes},${panel.width},${panel.height}]")
+        }
+        "stats.heading" => {
+            let kind = if shown_stats(mut e) is .Some(s) { s.heading } else { StatsHeading.None }
+            .Some(match kind {
+                .Cropping => "\"labels.imageCropping\""
+                .Element(ty) => quoted("element.${ty.name()}")
+                .None | .Group => "null"
+            })
+        }
+        _ => {
+            if key.starts_with("style.") { return .Some(style_json(mut e, key[6..])) }
+            if key.starts_with("search.") { return .Some(search_json(e, key[7..], theirs)) }
+            let saved = e.state.clear_for_local_storage()
+            if saved.get_view(key) is .Some(v) { .Some(v.encode()) } else { .None }
+        }
+    }
+}
+
+const MIXED: str = "\"mixed\""
+
+/// What the style panel has to show for a control: the counterpart of `stylePanel` in `oracle/editor/panels.ts`.
+/// `null` when the panel does not have it.
+fn style_json(mut e: Editor, control: str) -> str {
+    let is_shown = e.shows_style_panel()
+    if control == "shown" { return "$is_shown" }
+    let on = e.style_sections()
+    if control == "sections" { return sections_json(on) }
+    if !is_shown { return "null" }
+    let v = e.style_values()
+    if e.state.active_tool.ty is .BucketFill {
+        // Only what a bucket fills with.
+        match control {
+            "backgroundColor" => { return quoted(bucket_fill_color(e)) }
+            "backgroundPicks" => { return std.json.encode(e.bucket_fill_picks().picks) }
+            "fillStyle" | "isZigzag" | "opacity" => {}
+            _ => { return "null" }
+        }
+    }
+    let known: (bool, Option<str>) = match control {
+        "strokeColor" => (on.stroke_color, v.stroke_color.clone())
+        "backgroundColor" => (on.background_color, v.background_color.clone())
+        "fillStyle" => (on.fill, if v.fill_style is .Some(x) { .Some(x.name()) } else { .None })
+        "strokeWidth" => (on.stroke_width, if v.stroke_width is .Some(x) { .Some(x.name()) } else { .None })
+        "strokeStyle" => (on.stroke_style, if v.stroke_style is .Some(x) { .Some(x.name()) } else { .None })
+        "freedrawMode" => (on.freedraw_mode, .Some(v.freedraw_mode.name()))
+        "roundness" => (on.roundness, if v.roundness is .Some(x) { .Some(if x is .Round { "round" } else { "sharp" }) } else { .None })
+        "arrowType" => (on.arrow_type, if v.arrow_type is .Some(x) { .Some(x.name()) } else { .None })
+        "textAlign" => (on.text && on.text_align, if v.text_align is .Some(x) { .Some(x.name()) } else { .None })
+        "verticalAlign" => (on.vertical_align, if v.vertical_align is .Some(x) { .Some(x.name()) } else { .None })
+        "arrowhead_start" => { return if on.arrowheads && v.start_arrowhead is .Some(x) { quoted(x.name()) } else { "null" } }
+        "arrowhead_end" => { return if on.arrowheads && v.end_arrowhead is .Some(x) { quoted(x.name()) } else { "null" } }
+        "roughness" => { return number_json(on.sloppiness, v.roughness) }
+        "opacity" => { return number_json(on.opacity, v.opacity) }
+        "fontSize" => { return number_json(on.text, v.font_size) }
+        "fontFamily" => {
+            if !on.text { return "null" }
+            return if e.chosen_font_family() is .Some(f) { family_json(f) } else { MIXED }
+        }
+        "isZigzag" => { return if on.fill { "${e.is_zigzag()}" } else { "null" } }
+        "strokePicks" => { return if on.stroke_color { std.json.encode(e.color_picks(.Stroke).picks) } else { "null" } }
+        "backgroundPicks" => { return if on.background_color { std.json.encode(e.color_picks(.Background).picks) } else { "null" } }
+        _ => { return "\"no control $control\"" }
+    }
+    if !known.0 { return "null" }
+    if known.1 is .Some(name) { quoted(name) } else { MIXED }
+}
+
+fn number_json(is_shown: bool, value: Option<f64>) -> str {
+    if !is_shown { return "null" }
+    if value is .Some(x) { "$x" } else { MIXED }
+}
+
+fn family_json(family: model.FontFamily) -> str { match family { .BuiltIn(id) => "$id", .Custom(name) => quoted(name) } }
+
+/// The names of `getShapeActionPredicates` that hold.
+fn sections_json(on: StyleSections) -> str {
+    let all: Vec<(str, bool)> = [
+        ("align", on.align), ("arrowType", on.arrow_type), ("arrowheads", on.arrowheads), ("backgroundColor", on.background_color)
+        ("cropEditor", on.crop_editor), ("distribute", on.distribute), ("fill", on.fill), ("freedrawMode", on.freedraw_mode)
+        ("hasSelection", on.has_selection), ("layers", on.layers), ("lineEditor", on.line_editor), ("link", on.link)
+        ("linkSingleOnly", on.link_in_compact), ("opacity", on.opacity), ("roundness", on.roundness), ("showExtraActions", on.extra_actions)
+        ("sloppiness", on.sloppiness), ("strokeColor", on.stroke_color), ("strokeStyle", on.stroke_style), ("strokeWidth", on.stroke_width)
+        ("text", on.text), ("textAlign", on.text_align), ("verticalAlign", on.vertical_align)
+    ]
+    let names: Vec<str> = [name.clone() for (name, is_on) in all if is_on]
+    std.json.encode(names)
+}
+
+/// The open context menu as `contextMenu` in `oracle/editor/panels.ts` has it.
+fn menu_json(mut e: Editor, is_submenu: bool) -> str {
+    let .Some(open) = e.state.context_menu else { return "null" }
+    let ours: Vec<str> = []
+    let arrange: Option<Vec<str>> = .None
+    for entry in e.context_menu_items(open.kind) {
+        match entry {
+            .Separator => ours.push("-")
+            .Do(name) => ours.push(name.id())
+            .Arrange(sections) => {
+                ours.push("arrange")
+                let names: Vec<str> = []
+                for section in sections { for name in section { names.push(name.id()) } }
+                arrange = .Some(move names)
+            }
+        }
+    }
+    if is_submenu {
+        if arrange is .Some(names) { return std.json.encode(names) }
+        return "null"
+    }
+    std.json.encode(ours)
+}
+
+const STATS_FIELDS: [(str, StatsProperty); 9] = [
+    ("x", .X), ("y", .Y), ("width", .Width), ("height", .Height), ("angle", .Angle)
+    ("arcSweep", .ArcSweep), ("arcStart", .ArcStart), ("fontSize", .FontSize), ("gridStep", .GridStep)
+]
+
+fn stats_property(name: str) -> StatsProperty {
+    for (known, property) in STATS_FIELDS { if known == name { return property } }
+    .X
+}
+
+/// What the person did in the stats panel. `select` is a click on another element while the field has the keyboard.
+fn play_stats(mut e: Editor, n: Names, step: std.json.Cursor, now: f64) {
+    let property = stats_property(json_text(step, "property"))
+    let input: Option<StatsInput> = match json_text(step, "drag") {
+        "start" => .Some(.DragStart(property))
+        "move" => .Some(.Drag { x: json_num(step, "x"), shift: json_flag(step, "shift") })
+        "end" => .Some(.DragEnd)
+        _ => match json_text(step, "toggle") {
+            "general" => .Some(.Toggle(.General))
+            "element" => .Some(.Toggle(.Element))
+            _ => .None
+        }
+    }
+    if move input is .Some(one) {
+        let _ = e.handle(.Stats(move one), now)
+        return
+    }
+    let by = json_text(step, "by")
+    start_event(mut e, now)
+    on_stats(mut e, .Focus(property))
+    if json_part(step, "next") is .Some(next) {
+        e.state.selected_element_ids.clear()
+        for name in texts_in(next) { e.state.selected_element_ids.insert(n.id(name)) }
+    }
+    on_stats(mut e, .Commit { property, text: json_text(step, "text"), by_enter: by == "enter" })
+    settle(mut e)
+}
+
+fn shown_stats(mut e: Editor) -> Option<StatsSelection> {
+    let s = e.state.stats
+    if s.open && s.panels & model.STATS_PANEL_ELEMENT_PROPERTIES != 0 { e.stats_panel().selection } else { .None }
+}
+
+fn stats_json(mut e: Editor) -> str {
+    let shown: Vec<StatsField> = []
+    let s = e.state.stats
+    if s.open && s.panels & model.STATS_PANEL_GENERAL != 0 && e.stats_panel().grid_step is .Some(field) { shown.push(field) }
+    if shown_stats(mut e) is .Some(selection) { for field in selection.fields { shown.push(field) } }
+    let parts: Vec<str> = []
+    for field in shown {
+        for (name, property) in STATS_FIELDS {
+            if property == field.property { parts.push("[${quoted(name)},${if field.value is .Some(v) { "$v" } else { "\"Mixed\"" }}]") }
+        }
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+fn play_search(mut e: Editor, step: std.json.Cursor, now: f64) {
+    let input: SearchInput = if json_part(step, "query") is .Some(text) {
+        .Query(text_in(text) ?? "")
+    } else if json_part(step, "focus") is .Some(i) {
+        .Focus(i.as_u64() ?? 0)
+    } else if json_text(step, "go") == "next" {
+        .Next
+    } else {
+        .Previous
+    }
+    let _ = e.handle(.Search(move input), now)
+}
+
+/// The counterpart of `searchPanel`.
+fn search_json(e: Editor, key: str, theirs: str) -> str {
+    let s = e.search
+    let count = s.results.len()
+    let is_open = e.is_searching()
+    match key {
+        "tab" => {
+            let .Some(open) = e.state.open_sidebar else { return "null" }
+            if open.tab is .Some(tab) { camel("$tab") } else { "\"\"" }
+        }
+        "query" => if is_open { quoted(s.query) } else { "null" }
+        "count" => if !is_open { "null" } else if count == 0 { "\"\"" } else if s.focused() is .Some(i) { "\"${i + 1} / $count\"" } else { "\"$count\"" }
+        "nothing" => "${is_open && s.found_nothing()}"
+        "results" => {
+            if !is_open { return "[]" }
+            let rows: Vec<str> = []
+            for i in 0..count {
+                let r = s.results[i]
+                let shown = "${if r.more_before { "..." } else { "" }}${r.before}${r.matched}${r.after}${if r.more_after { "..." } else { "" }}"
+                rows.push("[${s.focused() == .Some(i)},${quoted(r.matched)},${quoted(shown)}]")
+            }
+            "[${std.text.join(rows, ",")}]"
+        }
+        "marked" => {
+            let .Some(found) = e.state.search_matches else { return "null" }
+            let rows: Vec<str> = [if found.focused_id is .Some(id) { quoted(id) } else { "null" }]
+            for m in found.matches { rows.push("[${quoted(m.id)},${m.focus}]") }
+            "[${std.text.join(rows, ",")}]"
+        }
+        "lines" => {
+            let .Some(found) = e.state.search_matches else { return "null" }
+            let mine: Vec<f64> = []
+            for m in found.matches {
+                for line in m.matched_lines {
+                    for v in [line.offset_x, line.offset_y, line.width, line.height, if line.show_on_canvas { 1.0 } else { 0.0 }] { mine.push(v) }
+                }
+            }
+            if is_near(mine, theirs) { theirs.clone() } else { std.json.encode(mine) }
+        }
+        _ => "\"no search.$key\""
+    }
+}
+
+/// Whether these are the numbers in `theirs`, up to what the two sides measure texts apart.
+fn is_near(mine: [f64], theirs: str) -> bool {
+    let all = std.json.Cursor.new(std.bytes.of_str(theirs))
+    for v in mine {
+        let .Some(c) = all.next_elem() ?? .None else { return false }
+        if !(std.f64.abs((c.as_f64() ?? std.f64.NAN) - v) < 0.01) { return false }
+    }
+    (all.next_elem() ?? .None).is_none()
+}

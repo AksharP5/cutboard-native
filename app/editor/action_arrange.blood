@@ -1,0 +1,54 @@
+/// Order, alignment, distribution and flipping. Port of `actionZindex.tsx`, `actionAlign.tsx`, `actionDistribute.tsx`
+/// and `actionFlip.ts`.
+namespace editor
+
+pub fn action_arrange(mut e: Editor, move action: Action) -> ActionResult {
+    match action.name() {
+        .SendBackward => shape.move_one_left(mut e.scene, e.state)
+        .BringForward => shape.move_one_right(mut e.scene, e.state)
+        .SendToBack => shape.move_all_left(mut e.scene, e.state)
+        .BringToFront => shape.move_all_right(mut e.scene, e.state)
+        .AlignTop => align(mut e, .Start, .Y)
+        .AlignBottom => align(mut e, .End, .Y)
+        .AlignLeft => align(mut e, .Start, .X)
+        .AlignRight => align(mut e, .End, .X)
+        .AlignVerticallyCentered => align(mut e, .Center, .Y)
+        .AlignHorizontallyCentered => align(mut e, .Center, .X)
+        .DistributeHorizontally => distribute(mut e, .X)
+        .DistributeVertically => distribute(mut e, .Y)
+        .FlipHorizontal => flip(mut e, .X)
+        .FlipVertical => flip(mut e, .Y)
+        _ => { return .Unavailable }
+    }
+    .Done(.Immediately)
+}
+
+priv fn align(mut e: Editor, position: shape.AlignPosition, axis: geo.Axis) {
+    let selected = e.selection()
+    shape.align_elements(
+        mut e.scene, selected, shape.Alignment { position, axis }, e.state.editing_group_id, e.state.selected_group_ids, mut e.fonts,
+    )
+    shape.update_frame_membership_of_selected_elements(mut e.scene, e.state)
+}
+
+priv fn distribute(mut e: Editor, axis: geo.Axis) {
+    let selected = e.selection()
+    shape.distribute_elements(mut e.scene, selected, axis, e.state.editing_group_id, e.state.selected_group_ids, mut e.fonts)
+    shape.update_frame_membership_of_selected_elements(mut e.scene, e.state)
+}
+
+/// Arrows alone that are bound to something stay where they are, with their heads swapped.
+priv fn flip(mut e: Editor, axis: geo.Axis) {
+    let selected = e.selection(model.SelectionOptions { include_bound_text_element: true, include_elements_in_frames: true })
+    let are_bound_arrows = selected.all { i => e.scene.elements[i].start_binding.is_some() || e.scene.elements[i].end_binding.is_some() }
+    if !are_bound_arrows { return shape.flip_selected_elements(mut e.scene, e.state, axis, mut e.fonts) }
+    for i in selected {
+        let x = e.scene.elements[i]
+        e.update_element(i, model.ElementUpdate { start_arrowhead: .Some(x.end_arrowhead), end_arrowhead: .Some(x.start_arrowhead) })
+        if !e.scene.elements[i].elbowed { continue }
+        // Counts as a change even when the route stays the same.
+        let route = shape.update_elbow_arrow_route(e.scene.elements[i], e.scene) ?? continue
+        e.update_element(i, move route)
+    }
+    shape.update_frame_membership_of_selected_elements(mut e.scene, e.state)
+}

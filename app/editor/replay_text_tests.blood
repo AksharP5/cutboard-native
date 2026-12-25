@@ -1,0 +1,106 @@
+/// The steps of a script that are about the text being edited.
+namespace editor
+
+/// Returns what is wrong with the step, `.None` if it is not one of these.
+fn play_text(mut e: Editor, names: Names, name: str, step: std.json.Cursor, now: f64) -> Option<str> {
+    let from = json_num(step, "from").to_u64()
+    let to = json_num(step, "to").to_u64()
+    match name {
+        "type" | "write" => {
+            let text = json_text(step, "text")
+            if name == "write" { e.text_editor.select(0, e.text_editor.field.text.len()) }
+            let event: Event = match text {
+                "" => .Key(Key { key: "Backspace", code: "Backspace" })
+                "\n" => .Key(Key { key: "Enter", code: "Enter" })
+                _ => .Text { text }
+            }
+            let _ = e.handle(move event, now)
+        }
+        "select" => e.text_editor.select(from, to)
+        "caret" => {
+            let (at, end) = e.text_editor.field.range()
+            if at != from || end != to { return .Some("caret at $at to $end instead of $from to $to") }
+        }
+        "paste" => {
+            if !e.text_editor.is_open { return .None }
+            let mods = Mods { ctrl: !IS_DARWIN, meta: IS_DARWIN }
+            for r in e.handle(.Key(Key { key: "v", code: "KeyV", mods }), now) {
+                let .ReadClipboard { id } = r else { continue }
+                let elements = json_text(step, "elements")
+                let content = ClipboardContent { text: if elements != "" { elements.clone() } else { json_text(step, "text") }, elements: elements.clone() }
+                let _ = e.handle(.Reply(.Clipboard { id, content: move content }), now)
+            }
+        }
+        // An item of the context menu.
+        "menu" => {
+            let .Some(action) = ActionName.parse(json_text(step, "name")) else { return .Some("no action ${json_text(step, "name")}") }
+            e.state.context_menu = .None
+            let _ = e.run(.Do(action), .ContextMenu, now)
+        }
+        "away" => {
+            let _ = e.handle(.Focus { gained: false }, now)
+        }
+        "back" => {
+            let _ = e.handle(.Focus { gained: true }, now)
+        }
+        "panels" => {
+            e.ui.panels = SidePanels { sidebar: rect_in(step, "sidebar"), stats: rect_in(step, "stats"), styles: rect_in(step, "stylesPanel") }
+        }
+        "change" => {
+            let .Some(i) = e.scene.position(names.id(json_text(step, "id"))) else { return .Some("nothing to change") }
+            let .Some(update) = json_part(step, "update") else { return .Some("no change") }
+            start_event(mut e, now)
+            e.store.schedule(.Never)
+            let _ = model.new_element_with(mut e.scene.elements[i], update_in(update), mut e.scene.env)
+            e.scene.trigger_restructure()
+            settle(mut e)
+        }
+        "leave" => {
+            let _ = e.handle(.Pointer(Pointer { phase: .Down, target: .Field }), now)
+        }
+        _ => { return .None }
+    }
+    .Some("")
+}
+
+fn numbers_in(c: std.json.Cursor) -> Vec<f64> {
+    let items = c
+    let out: Vec<f64> = []
+    while (items.next_elem() ?? .None) is .Some(x) { out.push(x.as_f64() ?? 0.0) }
+    out
+}
+
+fn rect_in(step: std.json.Cursor, key: str) -> Option<geo.Bounds> {
+    let edges = numbers_in(json_part(step, key)?)
+    .Some(geo.Bounds { x1: edges[0], y1: edges[1], x2: edges[2], y2: edges[3] })
+}
+
+/// What a script changes about an element from outside.
+fn update_in(c: std.json.Cursor) -> model.ElementUpdate {
+    let out = model.ElementUpdate {}
+    let fields = c
+    while (fields.next_field() ?? .None) is .Some(f) {
+        let number = f.value.as_f64() ?? 0.0
+        match f.key_str() ?? "" {
+            "text" => { out.text = text_in(f.value) }
+            "originalText" => { out.original_text = text_in(f.value) }
+            "isDeleted" => { out.is_deleted = .Some(f.value.as_bool() ?? false) }
+            "x" => { out.x = .Some(number) }
+            "y" => { out.y = .Some(number) }
+            "width" => { out.width = .Some(number) }
+            "height" => { out.height = .Some(number) }
+            "angle" => { out.angle = .Some(number) }
+            "fontSize" => { out.font_size = .Some(number) }
+            _ => {}
+        }
+    }
+    out
+}
+
+test "typing" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("typing")? } }
+test "texting" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("texting")? } }
+test "restyling" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("restyling")? } }
+test "upstream textWysiwyg" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("upstream-textWysiwyg")? } }
+test "upstream textWysiwyg.outside" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("upstream-textWysiwyg.outside")? } }
+test "upstream wrap" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("upstream-wrap")? } }
+test "upstream arrowEndpointTextBinding" { provide { std.sys.SystemFs, std.tasks.PoolTasks } { check_suite("upstream-arrowEndpointTextBinding")? } }

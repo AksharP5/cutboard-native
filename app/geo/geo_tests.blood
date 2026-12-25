@@ -1,0 +1,395 @@
+/// Compares every ported function with upstream's own output: `oracle/geo.ts` writes the cases as flat number lists.
+namespace geo
+
+struct Input { nums: Vec<f64>, at: u64 = 0 }
+
+fn Input.num(mut i: Input) -> f64 {
+    i.at += 1
+    i.nums[i.at - 1]
+}
+fn Input.point(mut i: Input) -> Point {
+    let x = i.num()
+    pt(x, i.num())
+}
+fn Input.segment(mut i: Input) -> LineSegment {
+    let a = i.point()
+    line_segment(a, i.point())
+}
+fn Input.curve(mut i: Input) -> Curve {
+    let a = i.point()
+    let b = i.point()
+    let c = i.point()
+    geo.curve(a, b, c, i.point())
+}
+fn Input.bounds(mut i: Input) -> Bounds {
+    let a = i.point()
+    let b = i.point()
+    Bounds { x1: a.x, y1: a.y, x2: b.x, y2: b.y }
+}
+fn Input.ellipse(mut i: Input) -> Ellipse {
+    let center = i.point()
+    let w = i.num()
+    geo.ellipse(center, w, i.num())
+}
+fn Input.range(mut i: Input) -> Range {
+    let start = i.num()
+    range_inclusive(start, i.num())
+}
+fn Input.rounding(mut i: Input) -> Rounding {
+    let k = i.num()
+    if k == 0.0 { .Round } else if k == 1.0 { .Floor } else { .Ceil }
+}
+fn Input.points(mut i: Input) -> Vec<Point> {
+    let out: Vec<Point> = []
+    while i.at < i.nums.len() { out.push(i.point()) }
+    out
+}
+
+struct Output { nums: Vec<f64> = [], text: str = "" }
+
+fn Output.num(mut o: Output, x: f64) { o.nums.push(x) }
+fn Output.flag(mut o: Output, x: bool) { o.nums.push(if x { 1.0 } else { 0.0 }) }
+fn Output.point(mut o: Output, p: Point) {
+    o.nums.push(p.x)
+    o.nums.push(p.y)
+}
+fn Output.maybe(mut o: Output, p: Option<Point>) { if p is .Some(at) { o.point(at) } }
+fn Output.points(mut o: Output, ps: [Point]) { for p in ps { o.point(p) } }
+fn Output.axes(mut o: Output, a: PrincipalAxes) {
+    o.point(a.centroid)
+    o.point(a.major)
+    o.point(a.minor)
+    o.num(a.major_variance)
+    o.num(a.minor_variance)
+}
+
+/// Runs one named case; false when the name is unknown.
+fn evaluate(name: str, mut i: Input, mut o: Output) -> bool {
+    if number_case(name, mut i, mut o) || point_case(name, mut i, mut o) || segment_case(name, mut i, mut o) { return true }
+    curve_case(name, mut i, mut o) || set_case(name, mut i, mut o)
+}
+
+fn number_case(name: str, mut i: Input, mut o: Output) -> bool {
+    match name {
+        "normalizeRadians" => o.num(normalize_radians(i.num()))
+        "isRightAngleRads" => o.flag(is_right_angle_rads(i.num()))
+        "radiansBetweenAngles" => {
+            let a = i.num()
+            let b = i.num()
+            o.flag(radians_between_angles(a, b, i.num()))
+        }
+        "radiansDifference" => {
+            let a = i.num()
+            o.num(radians_difference(a, i.num()))
+        }
+        "degreesToRadians" => o.num(degrees_to_radians(i.num()))
+        "radiansToDegrees" => o.num(radians_to_degrees(i.num()))
+        "round" => {
+            let x = i.num()
+            let digits = i.num()
+            o.num(round(x, digits, i.rounding()))
+        }
+        "roundToStep" => {
+            let x = i.num()
+            let step = i.num()
+            o.num(round_to_step(x, step, i.rounding()))
+        }
+        "mathRound" => o.num(js.round(i.num()))
+        "clamp" => {
+            let x = i.num()
+            let min = i.num()
+            o.num(clamp(x, min, i.num()))
+        }
+        "easeOut" => o.num(ease_out(i.num()))
+        "toFixed" => {
+            let x = i.num()
+            o.text = js.to_fixed(x, i.num().to_u64())
+        }
+        "rangesOverlap" => {
+            let a = i.range()
+            o.flag(ranges_overlap(a, i.range()))
+        }
+        "rangeIntersection" => {
+            let a = i.range()
+            if range_intersection(a, i.range()) is .Some(r) { o.point(pt(r.start, r.end)) }
+        }
+        "rangeIncludesValue" => {
+            let x = i.num()
+            o.flag(range_includes_value(x, i.range()))
+        }
+        "random" => {
+            let random = Random.new(i.num().to_u32())
+            for _ in 0..4u64 { o.num(random.next()) }
+        }
+        _ => { return false }
+    }
+    true
+}
+
+fn point_case(name: str, mut i: Input, mut o: Output) -> bool {
+    if name == "getGridPoint" {
+        let p = i.point()
+        o.point(get_grid_point(p.x, p.y, .Some(i.num())))
+        return true
+    }
+    if name == "getCenterForBounds" {
+        o.point(get_center_for_bounds(i.bounds()))
+        return true
+    }
+    let known = ["cartesian2Polar", "pointRotateRads", "pointRotateDegs", "pointCenter", "pointDistance", "pointDistanceSq",
+        "pointScaleFromOrigin", "isPointWithinBounds", "pointsEqual", "vectorCross", "vectorDot", "vectorNormalize",
+        "vectorNormal", "vectorFromPointThreshold"]
+    if !known[..].any({ k => k == name }) { return false }
+    let a = i.point()
+    match name {
+        "cartesian2Polar" => {
+            let polar = cartesian_to_polar(a)
+            o.point(pt(polar.radius, polar.angle))
+        }
+        "vectorNormalize" => o.point(vector_normalize(a))
+        "vectorNormal" => o.point(vector_normal(a))
+        _ => {
+            let b = i.point()
+            match name {
+                "pointRotateRads" => o.point(point_rotate_rads(a, b, i.num()))
+                "pointRotateDegs" => o.point(point_rotate_degs(a, b, i.num()))
+                "pointCenter" => o.point(point_center(a, b))
+                "pointDistance" => o.num(point_distance(a, b))
+                "pointDistanceSq" => o.num(point_distance_sq(a, b))
+                "pointScaleFromOrigin" => o.point(point_scale_from_origin(a, b, i.num()))
+                "isPointWithinBounds" => o.flag(is_point_within_bounds(a, b, i.point()))
+                "pointsEqual" => o.flag(points_equal(a, b))
+                "vectorCross" => o.num(vector_cross(a, b))
+                "vectorDot" => o.num(vector_dot(a, b))
+                _ => o.point(vector_from_point_or(a, b, i.num()))
+            }
+        }
+    }
+    true
+}
+
+fn segment_case(name: str, mut i: Input, mut o: Output) -> bool {
+    match name {
+        "linesIntersectAt" | "segmentsIntersectAt" | "lineSegmentIntersectionPoints" | "lineSegmentIntersectionPointsWide"
+            | "lineSegmentsDistance" => {
+            let a = i.segment()
+            let b = i.segment()
+            match name {
+                "linesIntersectAt" => o.maybe(lines_intersect_at(a, b))
+                "segmentsIntersectAt" => o.maybe(segments_intersect_at(a, b))
+                "lineSegmentIntersectionPoints" => o.maybe(line_segment_intersection_points(a, b))
+                "lineSegmentIntersectionPointsWide" => o.maybe(line_segment_intersection_points(a, b, i.num()))
+                _ => o.num(line_segments_distance(a, b))
+            }
+        }
+        "distanceToLineSegment" | "lineSegmentClosestParameter" | "pointOnLineSegment" => {
+            let p = i.point()
+            let s = i.segment()
+            match name {
+                "distanceToLineSegment" => o.num(distance_to_line_segment(p, s))
+                "lineSegmentClosestParameter" => o.num(line_segment_closest_parameter(p, s))
+                _ => o.flag(point_on_line_segment(p, s))
+            }
+        }
+        "lineSegmentRotate" => {
+            let s = i.segment()
+            let turned = line_segment_rotate(s, i.num())
+            o.point(turned.a)
+            o.point(turned.b)
+        }
+        "rectangleIntersectLineSegment" => {
+            let r = i.bounds()
+            let hits: Vec<Point> = []
+            rectangle_intersect_line_segment(r, i.segment(), mut hits)
+            o.points(hits)
+        }
+        "rectangleIntersectRectangle" => {
+            let r = i.bounds()
+            o.flag(rectangle_intersect_rectangle(r, i.bounds()))
+        }
+        "triangleIncludesPoint" => {
+            let a = i.point()
+            let b = i.point()
+            let c = i.point()
+            o.flag(triangle_includes_point(a, b, c, i.point()))
+        }
+        _ => { return false }
+    }
+    true
+}
+
+fn curve_case(name: str, mut i: Input, mut o: Output) -> bool {
+    if name.starts_with("ellipse") {
+        let e = i.ellipse()
+        let hits: Vec<Point> = []
+        match name {
+            "ellipseIncludesPoint" => o.flag(ellipse_includes_point(i.point(), e))
+            "ellipseDistanceFromPoint" => o.num(ellipse_distance_from_point(i.point(), e))
+            "ellipseTouchesPoint" => {
+                let p = i.point()
+                o.flag(ellipse_touches_point(p, e, i.num()))
+            }
+            "ellipseSegmentInterceptPoints" => ellipse_segment_intercept_points(e, i.segment(), mut hits)
+            _ => ellipse_line_intersection_points(e, i.segment(), mut hits)
+        }
+        o.points(hits)
+        return true
+    }
+    match name {
+        "offsetPointsForQuadraticBezier" => {
+            let a = i.point()
+            let b = i.point()
+            let c = i.point()
+            let offset = i.num()
+            o.points(offset_points_for_quadratic_bezier(a, b, c, offset, i.num().to_u64()))
+        }
+        "curveCatmullRomQuadraticApproxPoints" => {
+            for q in curve_catmull_rom_quadratic_approx_points(i.points()) {
+                o.point(q.control)
+                o.point(q.end)
+            }
+        }
+        "curveCatmullRomCubicApproxPoints" => {
+            for c in curve_catmull_rom_cubic_approx_points(i.points()) { o.points([c.a, c.b, c.c, c.d]) }
+        }
+        "curveToBezier" => o.points(curve_to_bezier(i.points(), 0.25))
+        "bezierEquation" | "curveTangent" | "curveIntersectLineSegment" | "curveIntersectLineSegmentFine" | "curveClosestParameter"
+            | "curveClosestPoint" | "curvePointDistance" | "curveLength" | "curveLengthAtParameter" | "curvePointAtLength"
+            | "curveOffsetPoints" => {
+            let c = i.curve()
+            match name {
+                "bezierEquation" => o.point(bezier_equation(c, i.num()))
+                "curveTangent" => o.point(curve_tangent(c, i.num()))
+                "curveIntersectLineSegment" => o.maybe(curve_intersect_line_segment(c, i.segment()))
+                "curveIntersectLineSegmentFine" => o.maybe(curve_intersect_line_segment(c, i.segment(), 1e-4, 10))
+                "curveClosestParameter" => o.num(curve_closest_parameter(c, i.point()))
+                "curveClosestPoint" => o.point(curve_closest_point(c, i.point()))
+                "curvePointDistance" => o.num(curve_point_distance(c, i.point()))
+                "curveLength" => o.num(curve_length(c))
+                "curveLengthAtParameter" => o.num(curve_length_at_parameter(c, i.num()))
+                "curvePointAtLength" => o.point(curve_point_at_length(c, i.num()))
+                _ => {
+                    let offset = i.num()
+                    o.points(curve_offset_points(c, offset, i.num().to_u64()))
+                }
+            }
+        }
+        _ => { return false }
+    }
+    true
+}
+
+fn set_case(name: str, mut i: Input, mut o: Output) -> bool {
+    match name {
+        "pointsOnBezierCurves" => o.points(points_on_bezier_curves(i.points(), 20.0))
+        "pointsOnBezierCurvesSimplified" => o.points(points_on_bezier_curves(i.points(), 1.0, .Some(6.0)))
+        "simplify" => o.points(simplify(i.points(), 40.0))
+        "polygonFromPoints" => o.points(polygon_from_points(i.points()))
+        "polygonIsClosed" => o.flag(polygon_is_closed(i.points()))
+        "polygonSignedArea" => o.num(polygon_signed_area(i.points()))
+        "convexHull" => o.points(convex_hull(i.points()))
+        "simplifyConvexPolygon" => o.points(simplify_convex_polygon(i.points(), 0.9))
+        "polygonIncludesPoint" => {
+            let p = i.point()
+            o.flag(polygon_includes_point(p, i.points()))
+        }
+        "polygonIncludesPointNonZero" => {
+            let p = i.point()
+            o.flag(polygon_includes_point_non_zero(p, i.points()))
+        }
+        "principalAxes" => o.axes(principal_axes(i.points()))
+        "orientPrincipalAxes" => {
+            let ps = i.points()
+            o.axes(orient_principal_axes(ps, principal_axes(ps)))
+        }
+        "principalCoords" => {
+            let ps = i.points()
+            o.points(principal_coords(ps, principal_axes(ps), 1.5))
+        }
+        "elongation" => o.num(elongation(principal_axes(i.points())))
+        "skewness" => o.num(skewness(i.nums))
+        "kurtosis" => o.num(kurtosis(i.nums))
+        "getSizeFromPoints" => {
+            let size = get_size_from_points(i.points())
+            o.point(pt(size.width, size.height))
+        }
+        "rescalePoints" => {
+            let axis: Axis = if i.num() == 0.0 { .X } else { .Y }
+            let size = i.num()
+            let normalize = i.num() == 1.0
+            let ps = i.points()
+            rescale_points(axis, size, mut ps, normalize)
+            o.points(ps)
+        }
+        "getSvgPathFromStroke" => {
+            let closed = i.num() == 1.0
+            o.text = get_svg_path_from_stroke(i.points(), closed)
+        }
+        "binaryHeap" => heap_script(mut i, mut o)
+        _ => { return false }
+    }
+    true
+}
+
+fn heap_script(mut i: Input, mut o: Output) {
+    let heap = BinaryHeap.new<u64>()
+    let scores: Vec<f64> = []
+    while i.at < i.nums.len() {
+        let op = i.num()
+        let node = i.num().to_u64()
+        let value = i.num()
+        if op == 0.0 {
+            scores.push(value)
+            heap.push(node, { n => scores[n] })
+        } else if op == 1.0 {
+            o.num(if heap.pop({ n => scores[n] }) is .Some(n) { n.to_f64() } else { -1.0 })
+        } else if op == 2.0 {
+            heap.remove(node, { n => scores[n] })
+        } else {
+            scores[node] = value
+            heap.rescore_element(node, { n => scores[n] })
+        }
+    }
+    while heap.pop({ n => scores[n] }) is .Some(n) { o.num(n.to_f64()) }
+}
+
+fn close_to(a: f64, b: f64) -> bool { (a - b).abs() <= 1e-9 * js.max(1.0, js.max(a.abs(), b.abs())) }
+
+test "every geometry function matches upstream" {
+    provide { std.sys.SystemFs } {
+        let source: str = std.sys.Fs.read_text("app/geo/fixtures/geo.json")?
+        let suites = std.json.Cursor.new(source)
+        let checked: u64 = 0
+        while suites.next_field()? is .Some(suite) {
+            let name = std.bytes.to_str(suite.key_raw)?
+            let cases = suite.value
+            let index: u64 = 0
+            while cases.next_elem()? is .Some(row) {
+                let i = Input { nums: [] }
+                let list = row.index(0)?
+                while list.next_elem()? is .Some(x) { i.nums.push(x.as_f64()?) }
+                let o = Output {}
+                let known = evaluate(name, mut i, mut o)
+                assert known
+                let want = row.index(1)?
+                let at: u64 = 0
+                while want.next_elem()? is .Some(x) {
+                    if x.kind()? is .Str {
+                        let text = x.as_str()?
+                        std.test.assert_eq("$name[$index]", o.text, text)
+                    } else {
+                        let value = x.as_f64()?
+                        if at >= o.nums.len() || !close_to(o.nums[at], value) {
+                            std.test.assert_eq("$name[$index].$at", "${o.nums}", "$value")
+                        }
+                    }
+                    at += 1
+                }
+                if !(name is "toFixed" | "getSvgPathFromStroke") { std.test.assert_eq("$name[$index] length", o.nums.len(), at) }
+                index += 1
+                checked += 1
+            }
+        }
+        assert checked > 4000
+    }
+}

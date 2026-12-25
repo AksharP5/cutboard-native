@@ -1,0 +1,144 @@
+/// Packet diagrams: fields of bits in rows. Port of Pele's `diagrams/packet`.
+namespace mermaid
+
+/// `bits` is as Mermaid counts it: one less than the width for the pieces of a field split across rows.
+@derive(Copy)
+struct BitRange { start: f64, end: f64, bits: f64 }
+
+struct PacketBlock { range: BitRange, label: str }
+
+struct PacketDb { heading: Heading = Heading {}, bits_per_row: f64 = 32.0, rows: Vec<Vec<PacketBlock>> = [] }
+
+const MAX_PACKET_ROWS: u64 = 10_000
+
+struct PacketField { start: Option<f64> = .None, end: Option<f64> = .None, bits: Option<f64> = .None, label: str = "" }
+
+struct PacketBuilder { rows: Vec<Vec<PacketBlock>> = [], word: Vec<PacketBlock> = [], row: f64 = 1.0, last: f64 = -1.0, per_row: f64 }
+
+fn PacketBuilder.add(mut b: PacketBuilder, field: PacketField) fails { Fault } {
+    if field.start is .Some(s) && field.end is .Some(e) && e < s { fail plain_fault("Packet block ${number_text(s)} - ${number_text(e)} is invalid. End must be greater than start.", .Semantic) }
+    let start = field.start ?? b.last + 1.0
+    if start != b.last + 1.0 {
+        fail plain_fault("Packet block ${number_text(start)} - ${number_text(field.end ?? start)} is not contiguous. It should start from ${number_text(b.last + 1.0)}.", .Semantic)
+    }
+    if field.bits == .Some(0.0) { fail plain_fault("Packet block ${number_text(start)} is invalid. Cannot have a zero bit field.", .Semantic) }
+    let end = field.end ?? start + (field.bits ?? 1.0) - 1.0
+    let bits = field.bits ?? end - start + 1.0
+    b.last = end
+    while b.word.len().to_f64() <= b.per_row + 1.0 && b.rows.len() < MAX_PACKET_ROWS {
+        let row_end = b.row * b.per_row - 1.0
+        let whole = end <= row_end
+        let range = if whole { BitRange { start, end, bits } } else { BitRange { start, end: row_end, bits: row_end - start } }
+        b.word.push(PacketBlock { range, label: field.label.clone() })
+        if !whole || end == row_end {
+            b.rows.push(std.mem.take(mut b.word))
+            b.row += 1.0
+        }
+        if whole { break }
+        start = row_end + 1.0
+        bits = end - start
+    }
+}
+
+fn parse_packet(source: str, config: Conf, title: str) -> PacketDb fails { Fault } {
+    let terminals: Vec<Terminal> = [
+        literal_terminal("packet-beta"), keyword_terminal("packet"), literal_terminal("-", "YAML"), literal_terminal("+"), literal_terminal(":")
+    ]
+    terminals.append_move(acc_terminals())
+    terminals.append_move([title_terminal(), terminal("INT", "0|[1-9][0-9]*(?!\\.)"), string_terminal(), newline_terminal()])
+    terminals.append_move(hidden_terminals())
+    let r = read_lexemes(source, move terminals)?
+    let heading = Heading {}
+    let fields: Vec<PacketField> = []
+    r.newlines()
+    if !r.eat("packet-beta") { r.expect("packet")? }
+    while !r.done() {
+        if r.eat("NEWLINE") { continue }
+        if !r.heading(mut heading) {
+            let field = PacketField {}
+            if r.eat("+") {
+                field.bits = .Some(to_number(r.expect("INT")?))
+            } else if r.sees("INT") {
+                field.start = .Some(to_number(r.take()))
+                if r.eat("-") { field.end = .Some(to_number(r.expect("INT")?)) }
+            } else {
+                fail r.wrong("a field, a title, or a line break")
+            }
+            r.expect(":")?
+            field.label = string_value(r.expect("STRING")?)
+            fields.push(field)
+        }
+        r.end_of_line()?
+    }
+    let b = PacketBuilder { per_row: std.f64.floor(bounded_setting(config.get("packet"), "bitsPerRow", 32.0, 1.0, 4096.0)) }
+    for field in fields { b.add(field)? }
+    if !b.word.is_empty() { b.rows.push(std.mem.take(mut b.word)) }
+    PacketDb { heading: heading.or(title), bits_per_row: b.per_row, rows: std.mem.take(mut b.rows) }
+}
+
+fn render_packet(db: PacketDb, config: Conf, look: Look) -> Drawing needs { Widths } {
+    let conf = config.get("packet")
+    let label_size = geo.js.round(look.size * 0.875)
+    let bit_size = geo.js.round(look.size * 0.625)
+    let row_height = bounded_setting(conf, "rowHeight", 32.0, 1.0, 400.0)
+    let bit_width = bounded_setting(conf, "bitWidth", 32.0, 1.0, 400.0)
+    let padding_y = bounded_setting(conf, "paddingY", 5.0, 0.0, 400.0)
+    let show_bits = !conf.get("showBits").is_false()
+    let descending = conf.get("bitOrder").text() == .Some("descending")
+    // The numbers of the bits are above each row and need room of their own.
+    let numbers = if show_bits { bit_size + 4.0 } else { 0.0 }
+    let count = db.rows.len().to_f64()
+    let pitch = numbers + row_height + padding_y
+    let rows_height: f64 = 0.0
+    let tops: Vec<f64> = []
+    for _ in 0..db.rows.len() {
+        tops.push(rows_height)
+        rows_height += pitch
+    }
+    if count > 0.0 { rows_height -= padding_y }
+    let gap = geo.js.min(bounded_setting(conf, "paddingX", 5.0, 0.0, 400.0), bit_width - 1.0)
+    let width = if count > 0.0 { db.bits_per_row * bit_width - gap } else { 0.0 }
+    let title = title_label(db.heading.title, look.face, look.size, 4000.0)
+    let title_height = if title.height > 0.0 { title.height + (if rows_height > 0.0 { 12.0 } else { 0.0 }) } else { 0.0 }
+    let left = PAD + geo.js.max(0.0, (title.width - width) / 2.0)
+
+    // The pieces of a field split across rows share its label, so each width is fitted once.
+    let fits: Map<str, Option<Fitted>> = Map.new()
+    let fields = ""
+    let bits = ""
+    for i in 0..db.rows.len() {
+        let y = PAD + tops[i] + numbers
+        for block in db.rows[i] {
+            let r = block.range
+            let n = r.end - r.start + 1.0
+            let first = r.start % db.bits_per_row
+            let x = left + (if descending { db.bits_per_row - first - n } else { first }) * bit_width
+            let w = n * bit_width - gap
+            let key = "${number_text(w)} ${block.label}"
+            if !fits.contains(key) { fits.insert(key.clone(), fit_text(trim(decode_entities(block.label)), w - 6.0, label_size, geo.js.round(look.size * 0.5), look.face)) }
+            let text = ""
+            if fits.lookup(key) is .Some(.Some(t)) && t.size <= row_height {
+                let own = if t.size == label_size { "" } else { " font-size=\"${num(t.size)}\"" }
+                text = "<text x=\"${num(x + w / 2.0)}\" y=\"${num(y + row_height / 2.0 + t.size * 0.35)}\"$own>${esc(t.text)}</text>"
+            }
+            let box = "<rect x=\"${num(x)}\" y=\"${num(y)}\" width=\"${num(w)}\" height=\"${num(row_height)}\" fill=\"var(--_s)\" stroke=\"var(--_b)\"$ROUNDED/>"
+            fields.push("<g class=\"pele-node\" data-id=\"${number_text(r.start)}-${number_text(r.end)}\">$box$text</g>")
+            if !show_bits { continue }
+            let leading = number_text(if descending { r.end } else { r.start })
+            if n == 1.0 {
+                bits.push("<text x=\"${num(x + w / 2.0)}\" y=\"${num(y - 4.0)}\" text-anchor=\"middle\">$leading</text>")
+            } else {
+                bits.push("<text x=\"${num(x)}\" y=\"${num(y - 4.0)}\">$leading</text><text x=\"${num(x + w)}\" y=\"${num(y - 4.0)}\" text-anchor=\"end\">${number_text(if descending { r.start } else { r.end })}</text>")
+            }
+        }
+    }
+    let total_w = std.f64.ceil(geo.js.max(width, title.width) + 2.0 * PAD)
+    let total_h = std.f64.ceil(rows_height + title_height + 2.0 * PAD)
+    let content = cat([
+        group_svg("class=\"pele-packet-fields\" font-size=\"${number_text(label_size)}\" text-anchor=\"middle\"", fields)
+        group_svg("class=\"pele-packet-bits\" font-size=\"${number_text(bit_size)}\" fill=\"var(--_m)\"", bits)
+        // Mermaid puts a packet's title under it.
+        label_svg(title, total_w / 2.0, total_h - PAD - title.height / 2.0, " class=\"pele-title\" font-weight=\"var(--_tw)\"")
+    ])
+    svg_document("packet", total_w, total_h, look, db.heading.acc, content)
+}

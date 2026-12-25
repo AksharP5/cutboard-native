@@ -1,0 +1,74 @@
+/// The panel with every control on style, on the side where reading starts. Port of `SelectedShapeActions` in
+/// `components/Actions.tsx`; the narrow layouts are in `styles_narrow.blood`.
+namespace chrome
+
+/// The width that a picker of colors needs. Without one the panel is as wide as its widest list.
+priv const PANEL_WIDTH: f64 = 171.0
+
+fn describe_styles_panel(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, style: widget.Style) {
+    let r = p.regions
+    let s = Styles.of(p, mut e)
+    let is_bucket = e.state.active_tool.ty is .BucketFill
+    let has_color = is_bucket || s.sections.stroke_color || s.sections.background_color
+    let look = widget.Style { base: widget.Look { fill: ui.theme.island_bg, ..style.base }, radii: raster.Radii.all(8.0), shadow: .Island, ..style }
+    let place = widget.Pin { l: r.area.x1, t: r.side_top }
+    let b = widget.Box { key: "styles", role: .Region, name: p.t("headings.selectedShapeActions"), pin: .Some(place), max_h: r.side_bottom - r.side_top, style: .Some(look), is_solid: true }
+    let usual = ui.metrics.button
+    ui.metrics.button = 32.0
+    ui.column(b) { ui =>
+        ui.scroll(widget.Box { key: "inside", shrink: true, pad: widget.Pad.all(12.0) }, false) { ui =>
+            ui.column(gap: 8.0, w: if has_color { .Px(PANEL_WIDTH) } else { .Hug }) { ui =>
+                if is_bucket {
+                    s.color_section(mut p, mut e, mut ui, .ElementBackground)
+                    s.fill(mut p, mut e, mut ui)
+                    s.opacity(mut p, mut e, mut ui)
+                } else {
+                    s.everything(mut p, mut e, mut ui)
+                }
+            }
+        }
+    }
+    p.styles_id = ui.last()
+    ui.metrics.button = usual
+    p.styles_reach = r.area.x1 + (if has_color { PANEL_WIDTH } else { 152.0 }) + 24.0
+    p.regions.covered.x1 = geo.js.max(p.regions.covered.x1, p.styles_reach)
+}
+
+priv fn Styles.everything(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let x = s.sections
+    // Upstream leaves the gap of the color where there is none.
+    if x.stroke_color { s.color_section(mut p, mut e, mut ui, .ElementStroke) } else { ui.block(h: .Px(0.0)) }
+    if x.background_color { s.color_section(mut p, mut e, mut ui, .ElementBackground) }
+    if x.fill { s.fill(mut p, mut e, mut ui) }
+    if x.stroke_width { s.stroke_width(mut p, mut e, mut ui) }
+    if x.stroke_style { s.stroke_style(mut p, mut e, mut ui) }
+    if x.freedraw_mode { s.pressure(mut p, mut e, mut ui) }
+    if x.sloppiness { s.sloppiness(mut p, mut e, mut ui) }
+    if x.roundness { s.roundness(mut p, mut e, mut ui) }
+    if x.arrow_type { s.arrow_type(mut p, mut e, mut ui) }
+    if x.text {
+        fieldset(mut ui, p.t("labels.fontFamily")) { ui => font_picker(mut p, mut e, mut ui) }
+        s.font_size(mut p, mut e, mut ui)
+        if x.text_align { s.text_align(mut p, mut e, mut ui) }
+    }
+    if x.vertical_align { s.vertical_align(mut p, mut e, mut ui) }
+    if x.arrowheads { s.arrowheads(mut p, mut e, mut ui) }
+    if x.opacity { s.opacity(mut p, mut e, mut ui) }
+    if x.layers { s.layers(mut p, mut e, mut ui) }
+    if x.align { s.align(mut p, mut e, mut ui) }
+    if x.extra_actions { s.actions(mut p, mut e, mut ui, Extras { has_duplicate: true, has_delete: true, duplicates_last: false, link: x.link, line_editor: x.line_editor }) }
+}
+
+/// A picker below what it colors. The label is for reading only, since the picker is called the same.
+priv fn Styles.color_section(s: Styles, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, popup: model.Popup) {
+    let k = p.picker_for(mut e, popup, s.values)
+    ui.column(w: .Fill, gap: 4.0) { ui =>
+        ui.text(k.label, size: 12.0, is_hidden: true)
+        color_control(mut p, mut e, mut ui, k)
+    }
+}
+
+/// The picker, and the change of what is picked.
+fn color_control(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, k: Picker) {
+    if describe_picker(mut p, mut e, mut ui, k) is .Some(color) { p.take_color(mut e, k.popup, color) }
+}

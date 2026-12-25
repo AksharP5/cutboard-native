@@ -1,0 +1,78 @@
+/// The pen. Port of the freehand parts of `App.tsx`. A point costs the same however long the stroke already is.
+namespace editor
+
+/// The extent of the stroke being drawn, so that its size needs no second look at its points.
+pub struct Freedraw {
+    priv id: str = ""
+    priv points: u64 = 0
+    priv bounds: geo.Bounds = geo.Bounds {}
+}
+
+/// `handleFreeDrawElementOnPointerDown`: puts the stroke in the scene and in `state.new_element`.
+pub fn freedraw_pointer_down(mut e: Editor, mut p: Press, event: Pointer) {
+    let at = p.origin
+    let frame: Option<str> = if e.get_top_layer_frame_at(at) is .Some(f) { .Some(e.scene.elements[f].id.clone()) } else { .None }
+    let x = e.styled_element(.Freedraw, at)
+    // Half is what a device without a sensor says.
+    let is_simulated = event.pressure == 0.5
+    x.roundness = .None
+    x.frame_id = move frame
+    x.simulate_pressure = is_simulated
+    x.stroke_variability = e.state.current_item_stroke_variability
+    x.streamline = if event.device is .Mouse { model.DEFAULT_STROKE_STREAMLINE } else { model.DEFAULT_STROKE_STREAMLINE_PRECISE }
+    x.points = [geo.Point.ZERO]
+    x.pressures = if is_simulated { [] } else { [event.pressure] }
+    let stroke = model.new_free_draw_element(move x, mut e.scene.env)
+    let id = stroke.id.clone()
+    e.insert_new_element(move stroke)
+    e.state.selected_element_ids.remove(id)
+    e.state.new_element = .Some(move id)
+    e.state.suggested_binding = .None
+}
+
+/// Adds the pointer, and `event.samples`, to the stroke.
+pub fn freedraw_pointer_move(mut e: Editor, new_element: u64, event: Pointer) {
+    let added = false
+    if event.samples.is_empty() { added = extend_stroke(mut e, new_element, event.x, event.y, event.pressure) }
+    for s in event.samples {
+        if extend_stroke(mut e, new_element, s.x, s.y, s.pressure) { added = true }
+    }
+    if added { e.scene.touch(new_element) }
+}
+
+/// Adds the last point and finishes.
+pub fn freedraw_pointer_up(mut e: Editor, new_element: u64, event: Pointer) {
+    let at = e.state.to_scene(event.x, event.y)
+    let x = e.scene.elements[new_element]
+    let p = geo.pt(at.x - x.x, at.y - x.y)
+    // A dot has to have some size, or it would count as nothing.
+    if p == x.points[0] { p = geo.pt(p.x + 0.0001, p.y + 0.0001) }
+    // A pen that has left the paper presses with nothing, whatever its last report says: the stroke ends in a taper.
+    push_point(mut e, new_element, p, if event.buttons == 0 { 0.0 } else { event.pressure })
+    e.scene.touch(new_element)
+}
+
+/// `false` when the pointer did not leave the last point.
+priv fn extend_stroke(mut e: Editor, i: u64, x: f64, y: f64, pressure: f64) -> bool {
+    let at = e.state.to_scene(x, y)
+    let stroke = e.scene.elements[i]
+    let p = geo.pt(at.x - stroke.x, at.y - stroke.y)
+    if stroke.points.len() > 0 && stroke.points[stroke.points.len() - 1] == p { return false }
+    push_point(mut e, i, p, pressure)
+    true
+}
+
+priv fn push_point(mut e: Editor, i: u64, p: geo.Point, pressure: f64) {
+    if e.freedraw.id != e.scene.elements[i].id || e.freedraw.points != e.scene.elements[i].points.len() {
+        let stroke = e.scene.elements[i]
+        e.freedraw = Freedraw { id: stroke.id.clone(), points: stroke.points.len(), bounds: geo.Bounds.of_points(stroke.points) }
+    }
+    let b = e.freedraw.bounds
+    b = geo.Bounds { x1: geo.js.min(b.x1, p.x), y1: geo.js.min(b.y1, p.y), x2: geo.js.max(b.x2, p.x), y2: geo.js.max(b.y2, p.y) }
+    e.freedraw.bounds = b
+    e.freedraw.points += 1
+    e.scene.elements[i].points.push(p)
+    if !e.scene.elements[i].simulate_pressure { e.scene.elements[i].pressures.push(pressure) }
+    e.scene.elements[i].width = b.width()
+    e.scene.elements[i].height = b.height()
+}

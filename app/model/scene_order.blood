@@ -1,0 +1,102 @@
+/// Whole-scene hashes and z-order repairs. Port of `element/src/sceneElements.ts` and `sortElements.ts`. The
+/// orders are lists of positions for `permute`.
+namespace model
+
+/// `hashElementsVersion`: a hash of every element's version nonce, in order.
+@overflow(wrap)
+pub fn hash_elements_version(elements: [Element]) -> u32 {
+    let hash: u32 = 5381
+    for e in elements { hash = (hash << 5) + hash + e.version_nonce }
+    hash
+}
+
+/// `hashString`: djb2 over UTF-16 code units.
+@overflow(wrap)
+pub fn hash_string(text: str) -> u32 {
+    let hash: u32 = 5381
+    for unit in utf16_units(text) { hash = (hash << 5) + hash + unit.to_u32() }
+    hash
+}
+
+/// The sum of the elements' versions (`getSceneVersion`).
+pub fn get_scene_version(elements: [Element]) -> u64 {
+    let sum: u64 = 0
+    for e in elements { sum += e.version }
+    sum
+}
+
+/// `defragmentGroups`: the members of a group follow its first member, at every level of nesting.
+priv fn push_level(mut out: Vec<u64>, elements: [Element], level_elements: [u64], level: u64) {
+    let slot_of: Map<str, u64> = Map.new()
+    let slots: Vec<Vec<u64>> = []
+    let grouped: Vec<bool> = []
+    for i in level_elements {
+        let groups = elements[i].group_ids.view_of()
+        if groups.len() <= level {
+            slots.push([i])
+            grouped.push(false)
+            continue
+        }
+        let id = groups[groups.len() - level - 1]
+        if slot_of.lookup(id) is .Some(slot) {
+            slots[slot].push(i)
+        } else {
+            slot_of.insert(id.clone(), slots.len())
+            slots.push([i])
+            grouped.push(true)
+        }
+    }
+    for s in 0..slots.len() {
+        if grouped[s] { push_level(mut out, elements, slots[s].view_of(), level + 1) } else { out.push(slots[s][0]) }
+    }
+}
+
+/// `normalizeBoundElementsOrder` of the elements in `order`: a container's bound text comes right after it.
+/// Returns `order` unchanged when a duplicate id would lose an element.
+pub fn normalize_bound_elements_order(elements: [Element], order: [u64]) -> Vec<u64> {
+    let by_id: Map<str, u64> = Map.with_capacity(order.len())
+    for i in order { by_id.insert(elements[i].id.clone(), i) }
+    let placed: Vec<bool> = [false for _ in 0..elements.len()]
+    let out: Vec<u64> = Vec.with_capacity(order.len())
+    for i in order {
+        if placed[i] { continue }
+        let e = elements[i]
+        if e.bound_elements is .Some(bound) {
+            if bound.len() > 0 {
+                placed[i] = true
+                out.push(i)
+                for b in bound {
+                    if !(b.ty is .Text) { continue }
+                    let child = by_id.lookup(b.id) ?? { continue }
+                    if placed[child] { continue }
+                    placed[child] = true
+                    out.push(child)
+                }
+                continue
+            }
+        }
+        if e.ty is .Text && is_listed_by_container(elements, by_id, e) { continue }
+        placed[i] = true
+        out.push(i)
+    }
+    if out.len() == order.len() { out } else { order.to_vec() }
+}
+
+priv fn is_listed_by_container(elements: [Element], by_id: Map<str, u64>, text: Element) -> bool {
+    let .Some(container_id) = text.container_id else { return false }
+    let at = by_id.lookup(container_id) ?? { return false }
+    if elements[at].bound_elements is .Some(bound) {
+        for b in bound {
+            if b.id == text.id { return true }
+        }
+    }
+    false
+}
+
+/// `normalizeElementOrder`: group members together, then bound text after its container.
+pub fn normalize_element_order(elements: [Element]) -> Vec<u64> {
+    let all: Vec<u64> = [i for i in 0..elements.len()]
+    let order: Vec<u64> = Vec.with_capacity(all.len())
+    push_level(mut order, elements, all.view_of(), 0)
+    normalize_bound_elements_order(elements, order.view_of())
+}

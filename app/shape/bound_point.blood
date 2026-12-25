@@ -1,0 +1,106 @@
+/// Where the bound ends of an arrow go. Port of `updateBoundPoint` of `element/src/binding.ts`.
+namespace shape
+
+/// Upstream's `FOCUS_POINT_SIZE`.
+pub const FOCUS_POINT_SIZE: f64 = 10.0 / 1.5
+
+/// An arrow as far as placing its ends goes: one of the scene, or one being dragged whose new points and bindings
+/// are not written yet.
+priv struct PlacedArrow {
+    at: geo.Point
+    spin: Rotation
+    unspin: Rotation
+    points: [geo.Point]
+    start: Option<view model.Binding>
+    end: Option<view model.Binding>
+    start_arrowhead: bool
+    end_arrowhead: bool
+}
+
+priv fn placed_arrow(e: model.Element) -> PlacedArrow from e {
+    let center = turning_point(e)
+    PlacedArrow {
+        at: geo.pt(e.x, e.y)
+        spin: rotation(center, e.angle)
+        unspin: rotation(center, -e.angle)
+        points: e.points.view_of()
+        start: if e.start_binding is .Some(b) { .Some(b) } else { .None }
+        end: if e.end_binding is .Some(b) { .Some(b) } else { .None }
+        start_arrowhead: e.start_arrowhead.is_some()
+        end_arrowhead: e.end_arrowhead.is_some()
+    }
+}
+
+priv fn PlacedArrow.local(a: PlacedArrow, p: geo.Point) -> geo.Point { a.unspin.apply(p).sub(a.at) }
+
+/// `a || b` of JavaScript, for numbers.
+priv fn truthy_or(a: f64, b: f64) -> f64 { if a == 0.0 || a.is_nan() { b } else { a } }
+
+priv fn area(e: model.Element) -> f64 { e.width * e.height }
+
+/// `updateBoundPoint`: where the end goes, relative to the arrow, for `binding` to `bindable`; `.None` if it stays.
+/// The end stops a binding gap off the outline, on the line from what it aims at in the element to what the other
+/// end aims at, unless that would turn a short arrow around. `dragging` says the end follows the pointer.
+pub fn update_bound_point(
+    arrow: model.Element,
+    end: model.ArrowEnd,
+    binding: Option<model.Binding>,
+    bindable: model.Element,
+    scene: model.Scene,
+    dragging: bool = false,
+) -> Option<geo.Point> {
+    let .Some(b) = binding else { return .None }
+    bound_end_point(placed_arrow(arrow), end, b, bindable, scene, dragging)
+}
+
+priv fn bound_end_point(
+    arrow: PlacedArrow,
+    end: model.ArrowEnd,
+    binding: model.Binding,
+    bindable: model.Element,
+    scene: model.Scene,
+    dragging: bool,
+) -> Option<geo.Point> {
+    let n = arrow.points.len()
+    if n == 0 || binding.element_id != bindable.id && n > 2 { return .None }
+    // An arrow just created has nowhere to point yet.
+    if geo.points_equal(arrow.points[n - 1], geo.Point.ZERO) { return .None }
+
+    let focus = get_global_fixed_point_for_bindable_element(binding.fixed_point, bindable, scene)
+    if binding.mode is .Inside { return .Some(arrow.local(focus)) }
+
+    let other_binding = if end is .Start { arrow.end } else { arrow.start }
+    let other: Option<view model.Element> = .None
+    let other_focus: Option<geo.Point> = .None
+    if other_binding is .Some(b) {
+        if scene.get(b.element_id) is .Some(e) {
+            other = .Some(e)
+            other_focus = .Some(get_global_fixed_point_for_bindable_element(b.fixed_point, e, scene))
+        }
+    }
+    let beside: i64 = if end is .Start { 1 } else { n.to_i64() - 2 }
+    let adjacent = arrow.spin.apply(if beside >= 0 && beside < n.to_i64() { arrow.at.add(arrow.points[beside.to_u64()]) } else { arrow.at })
+    let aim = if n == 2 { other_focus ?? adjacent } else { adjacent }
+    let line = geo.line_segment(focus, aim)
+    let outline = nearest_crossing(bindable, scene, line, get_binding_gap(bindable.stroke_width), aim)
+
+    let .Some(across) = other else {
+        let target = outline ?? focus
+        // A shorter arrow would point the other way.
+        if geo.point_distance(adjacent, target) <= BASE_ARROW_MIN_LENGTH { target = focus }
+        return .Some(arrow.local(target))
+    }
+
+    let has_arrowhead = if end is .Start { arrow.start_arrowhead } else { arrow.end_arrowhead }
+    let bare = !arrow.start_arrowhead && !arrow.end_arrowhead
+    let resolved = if bare || has_arrowhead { focus } else { outline ?? focus }
+    let gap = get_binding_gap(across.stroke_width)
+
+    if outline is .Some(p) && !dragging && area(across) < area(bindable) * 2.0 && hit_element_itself(p, across, scene, gap, .None, true) {
+        return .Some(arrow.local(resolved))
+    }
+    let other_outline = nearest_crossing(across, scene, line, gap, focus)
+    let other_target = other_outline ?? other_focus ?? adjacent
+    let target = if geo.point_distance(other_target, outline ?? focus) <= BASE_ARROW_MIN_LENGTH { resolved } else { outline ?? focus }
+    .Some(arrow.local(geo.pt(truthy_or(target.x, focus.x), truthy_or(target.y, focus.y))))
+}

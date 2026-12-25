@@ -1,0 +1,172 @@
+/// `cutboard --measure [ELEMENTS ...]`: how fast the program is on this computer. Opens the real window at 2560 by
+/// 1440 pixels, gives the editor the input of someone who draws, and times each event until its frame is handed to the
+/// screen, without waiting for the screen to refresh.
+namespace cutboard
+
+/// One gesture, and how long each of its frames took, in milliseconds.
+priv struct Timing { name: str, spent: Vec<f64> }
+
+priv const MEASURED_WIDTH: f64 = 2560.0
+priv const MEASURED_HEIGHT: f64 = 1440.0
+priv const STEPS: u64 = 120
+
+/// `started` is when the program did, on the clock of `std.sys.Clock.now`.
+pub fn measure(counts: [u64], started: u64) needs { std.sys.Process, platform.Sdl, web.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks } fails { platform.Error } {
+    let steps: Vec<(str, u64)> = [("main", started)]
+    let app = platform.App.open(platform.AppInfo { name: "Cutboard", version: VERSION, id: APP_ID })?
+    steps.push(("connected", std.sys.Clock.now()))
+    let window = app.open_window(platform.WindowOptions { title: "Cutboard", width: MEASURED_WIDTH, height: MEASURED_HEIGHT, vsync: false })?
+    steps.push(("window made", std.sys.Clock.now()))
+    let folder = service.join(std.sys.Env.var("TMPDIR") ?? std.sys.Env.var("TEMP") ?? "/tmp", "cutboard-measure-${std.sys.Process.pid()}")
+    let desk = Desk.open(move window, Settings { path: service.join(folder, "settings.json"), known: std.json.object().finish() }, service.Places.inside(folder), "")?
+    steps.push(("editor made", std.sys.Clock.now()))
+    let outcome = try desk.measure_all(mut app, counts, mut steps)
+    desk.close()
+    app.close()
+    let _ = try std.sys.Fs.remove_tree(folder)
+    outcome?
+}
+
+priv fn Desk.measure_all(mut d: Desk, mut app: platform.App, counts: [u64], mut steps: Vec<(str, u64)>) needs { platform.Sdl, web.Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks } fails { platform.Error } {
+    let _ = d.show(mut app)?
+    steps.push(("first frame", std.sys.Clock.now()))
+    for (name, at) in steps[1..] { say("$name ${number((at - steps[0].1).to_f64() / 1e6)} ms after main began") }
+    d.settle(mut app)?
+    let size = d.window.metrics()
+    say("${platform.driver_name()}, ${d.window.renderer_name()}, ${size.pixel_width} x ${size.pixel_height} pixels, scale ${size.scale}, ${std.tasks.Tasks.width()} threads")
+    for count in counts {
+        let text = sample_drawing(count)
+        let made = std.sys.Clock.now()
+        d.send(mut app, .OpenFile(editor.File { name: "sample.excalidraw", bytes: std.bytes.of_str(text) }))
+        let _ = d.show(mut app)?
+        say("\n$count elements: opened and drawn in ${number((std.sys.Clock.now() - made).to_f64() / 1e6)} ms")
+        d.measure_view(mut app, "")?
+        let _ = d.run(mut app, .Do(.ZoomToFit))
+        d.settle(mut app)?
+        d.measure_view(mut app, ", all in view")?
+        say("memory ${memory()}")
+    }
+}
+
+priv fn Desk.measure_view(mut d: Desk, mut app: platform.App, note: str) needs { platform.Sdl, web.Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks } fails { platform.Error } {
+    let middle = geo.pt(d.editor.state.width / 2.0, d.editor.state.height / 2.0)
+    say("  ms per frame$note           median    p95    max")
+
+    d.editor.set_active_tool(.Selection)
+    d.time_steps(mut app, "hover", { i => .Pointer(editor.Pointer { x: middle.x - 300.0 + i.to_f64() * 5.0, y: middle.y - 120.0 + i.to_f64() * 2.0 }) })?
+
+    d.editor.set_active_tool(.Rectangle)
+    d.press(mut app, middle)?
+    d.time_steps(mut app, "draw a rectangle", { i => .Pointer(editor.Pointer { x: middle.x + 20.0 + i.to_f64() * 3.0, y: middle.y + 20.0 + i.to_f64() * 2.0, buttons: 1 }) })?
+    d.release(mut app, geo.pt(middle.x + 380.0, middle.y + 260.0))?
+
+    let edge = geo.pt(middle.x + 100.0, middle.y)
+    d.press(mut app, edge)?
+    d.time_steps(mut app, "drag one element", { i => .Pointer(editor.Pointer { x: edge.x + i.to_f64() * 4.0, y: edge.y + i.to_f64(), buttons: 1 }) })?
+    d.release(mut app, geo.pt(edge.x + 480.0, edge.y + 120.0))?
+
+    d.editor.set_active_tool(.Freedraw)
+    if d.editor.state.active_tool.ty is .Freedraw {
+        d.press(mut app, geo.pt(middle.x - 400.0, middle.y))?
+        d.time_steps(mut app, "freehand", { i =>
+            let t = i.to_f64()
+            let from = editor.Sample { x: middle.x - 400.0 + t * 6.0 - 3.0, y: middle.y + geo.js.sin(t / 9.0) * 150.0, pressure: 0.5 }
+            let to = editor.Sample { x: middle.x - 400.0 + t * 6.0, y: middle.y + geo.js.sin((t + 0.5) / 9.0) * 150.0, pressure: 0.5 }
+            .Pointer(editor.Pointer { x: to.x, y: to.y, buttons: 1, pressure: 0.5, samples: [from, to] })
+        })?
+        d.release(mut app, geo.pt(middle.x + 320.0, middle.y))?
+    }
+
+    d.editor.set_active_tool(.Selection)
+    d.time_steps(mut app, "pan", { i => .Wheel(editor.Wheel { x: middle.x, y: middle.y, dx: 7.0, dy: if i % 40 < 20 { 9.0 } else { -9.0 } }) })?
+    d.time_steps(mut app, "zoom", { i => .Wheel(editor.Wheel { x: middle.x, y: middle.y, dy: if i % 40 < 20 { 4.0 } else { -4.0 }, mods: editor.Mods { ctrl: true, meta: true } }) })?
+    d.settle(mut app)?
+}
+
+/// Sends each event and shows its frame, as fast as it goes.
+priv fn Desk.time_steps(mut d: Desk, mut app: platform.App, name: str, event: |u64| -> editor.Event) needs { platform.Sdl, web.Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks } fails { platform.Error } {
+    let spent: Vec<f64> = []
+    for i in 0..STEPS {
+        let next = event(i)
+        let before = std.sys.Clock.now()
+        d.send(mut app, move next)
+        let _ = d.show(mut app)?
+        spent.push((std.sys.Clock.now() - before).to_f64() / 1e6)
+    }
+    std.slice.sort(mut spent)
+    let padded = name.clone()
+    while padded.len() < 28 { padded.push(" ") }
+    say("  $padded ${number(spent[STEPS / 2])} ${number(spent[STEPS * 95 / 100])} ${number(spent[STEPS - 1])}")
+}
+
+priv fn Desk.press(mut d: Desk, mut app: platform.App, at: geo.Point) needs { platform.Sdl, web.Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { platform.Error } {
+    d.send(mut app, .Pointer(editor.Pointer { x: at.x, y: at.y }))
+    d.send(mut app, .Pointer(editor.Pointer { phase: .Down, x: at.x, y: at.y, buttons: 1, clicks: 1, pressure: 0.5 }))
+    let _ = d.show(mut app)?
+}
+
+priv fn Desk.release(mut d: Desk, mut app: platform.App, at: geo.Point) needs { platform.Sdl, web.Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { platform.Error } {
+    d.send(mut app, .Pointer(editor.Pointer { phase: .Up, x: at.x, y: at.y, clicks: 1 }))
+    let _ = d.show(mut app)?
+}
+
+/// Shows frames until nothing is left to do by itself.
+priv fn Desk.settle(mut d: Desk, mut app: platform.App) needs { platform.Sdl, web.Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.tasks.Tasks } fails { platform.Error } {
+    let _ = d.show(mut app)?
+    while d.editor.is_animating() || d.editor.next_deadline().is_some() {
+        std.sys.Clock.sleep(std.time.millis(5))
+        d.tick(mut app)
+        let _ = d.show(mut app)?
+    }
+}
+
+/// A drawing of shapes, lines and texts on a grid, the same every time.
+priv fn sample_drawing(count: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":\"excalidraw\",\"version\":2,\"source\":\"cutboard\",\"elements\":[")
+    let columns = std.f64.ceil(count.to_f64().sqrt() * 1.2).to_u64()
+    let colors: [str; 5] = ["transparent", "#ffc9c9", "#b2f2bb", "#a5d8ff", "#ffec99"]
+    for i in 0..count {
+        let x = (i % columns).to_f64() * 130.0
+        let y = (i / columns).to_f64() * 110.0
+        if i > 0 { out.push_byte(',') }
+        let color = colors[i * 7 % 5].clone()
+        let common = "\"id\":\"sample$i\",\"x\":$x,\"y\":$y,\"seed\":${i * 7919 + 1},\"version\":1,\"versionNonce\":${i + 1},\"strokeColor\":\"#1e1e1e\",\"backgroundColor\":\"$color\",\"fillStyle\":\"hachure\",\"strokeWidth\":2,\"strokeStyle\":\"solid\",\"roughness\":1,\"opacity\":100,\"angle\":0,\"groupIds\":[]"
+        let line = "\"width\":100,\"height\":60,\"points\":[[0,0],[45,60],[100,20]]"
+        let rest = match i % 8 {
+            0 => "\"type\":\"rectangle\",\"width\":100,\"height\":70,\"roundness\":{\"type\":3}"
+            1 => "\"type\":\"ellipse\",\"width\":100,\"height\":70"
+            2 => "\"type\":\"diamond\",\"width\":100,\"height\":70"
+            3 => "\"type\":\"arrow\",$line,\"endArrowhead\":\"arrow\",\"roundness\":{\"type\":2}"
+            4 => "\"type\":\"line\",$line"
+            5 | 6 => "\"type\":\"text\",\"width\":100,\"height\":50,\"text\":\"Sample $i\\nof text\",\"originalText\":\"Sample $i\\nof text\",\"fontSize\":20,\"fontFamily\":5,\"textAlign\":\"left\",\"verticalAlign\":\"top\",\"lineHeight\":1.25"
+            _ => "\"type\":\"freedraw\",\"width\":100,\"height\":40,\"simulatePressure\":true,\"pressures\":[],\"points\":[${scribble()}]"
+        }
+        out.push_str("{$common,$rest}")
+    }
+    out.push_str("],\"appState\":{},\"files\":{}}")
+    out.to_str() ?? ""
+}
+
+priv fn scribble() -> str {
+    let points: Vec<str> = []
+    for i in 0..40u64 { points.push("[${i.to_f64() * 2.5},${20.0 + geo.js.sin(i.to_f64() / 3.0) * 20.0}]") }
+    std.text.join(points, ",")
+}
+
+priv fn number(x: f64) -> str {
+    let hundredths = std.f64.floor(x * 100.0 + 0.5).to_u64()
+    let rest = hundredths % 100
+    let text = "${hundredths / 100}.${if rest < 10 { "0" } else { "" }}$rest"
+    while text.len() < 6 { text = " $text" }
+    text
+}
+
+/// What the program holds, where the system tells in a file.
+priv fn memory() -> str needs { std.sys.Fs } {
+    let status = std.sys.Fs.read_text("/proc/self/status") catch { _ => return "unknown" }
+    for line in status.lines() { if line.starts_with("VmRSS:") { return line[6..].trim().clone() } }
+    "unknown"
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }

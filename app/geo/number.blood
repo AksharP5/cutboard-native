@@ -1,0 +1,99 @@
+/// Port of `math/src/{utils,angle,range}.ts` and the arithmetic helpers of `common/src/utils.ts`.
+namespace geo
+
+pub const PRECISION: f64 = 10e-5
+
+pub fn clamp(value: f64, min: f64, max: f64) -> f64 { geo.js.min(geo.js.max(value, min), max) }
+
+/// Upstream's `func: "round" | "floor" | "ceil"` argument.
+@derive(Copy, Eq, Show)
+pub enum Rounding { Round, Floor, Ceil }
+
+pub fn Rounding.apply(r: Rounding, x: f64) -> f64 {
+    match r {
+        .Round => geo.js.round(x)
+        .Floor => std.f64.floor(x)
+        .Ceil => std.f64.ceil(x)
+    }
+}
+
+pub fn round(value: f64, precision: f64, func: Rounding = .Round) -> f64 {
+    let multiplier = std.f64.pow(10.0, precision)
+    func.apply((value + std.f64.EPSILON) * multiplier) / multiplier
+}
+
+pub fn round_to_step(value: f64, step: f64, func: Rounding = .Round) -> f64 {
+    let factor = 1.0 / step
+    func.apply(value * factor) / factor
+}
+
+pub fn average(a: f64, b: f64) -> f64 { (a + b) / 2.0 }
+pub fn is_close_to(a: f64, b: f64, precision: f64 = PRECISION) -> bool { (a - b).abs() < precision }
+/// `distance` of `common/src/utils.ts`: the gap between two numbers.
+pub fn distance(x: f64, y: f64) -> f64 { (x - y).abs() }
+pub fn ease_out(k: f64) -> f64 { 1.0 - std.f64.pow(1.0 - k, 4.0) }
+
+/// An angle in `[0, 2π)`.
+pub fn normalize_radians(angle: f64) -> f64 {
+    let turn = angle % std.f64.TAU
+    if angle < 0.0 { turn + std.f64.TAU } else { turn }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Polar { pub radius: f64, pub angle: f64 }
+
+pub fn cartesian_to_polar(p: Point) -> Polar {
+    Polar { radius: geo.js.hypot(p.x, p.y), angle: normalize_radians(geo.js.atan2(p.y, p.x)) }
+}
+
+pub fn degrees_to_radians(degrees: f64) -> f64 { degrees * std.f64.PI / 180.0 }
+pub fn radians_to_degrees(radians: f64) -> f64 { radians * 180.0 / std.f64.PI }
+/// Whether the angle is a multiple of a quarter turn.
+pub fn is_right_angle_rads(rads: f64) -> bool { geo.js.sin(2.0 * rads).abs() < PRECISION }
+
+pub fn radians_between_angles(a: f64, min: f64, max: f64) -> bool {
+    let at = normalize_radians(a)
+    let lo = normalize_radians(min)
+    let hi = normalize_radians(max)
+    if lo < hi { at >= lo && at <= hi } else { at >= lo || at <= hi }
+}
+
+pub fn radians_difference(a: f64, b: f64) -> f64 {
+    let diff = normalize_radians(a) - normalize_radians(b)
+    if diff < -std.f64.PI { return (diff + std.f64.TAU).abs() }
+    if diff > std.f64.PI { return (diff - std.f64.TAU).abs() }
+    diff.abs()
+}
+
+/// Upstream `InclusiveRange`.
+@derive(Copy, Eq, Show)
+pub struct Range { pub start: f64, pub end: f64 }
+
+pub fn range_inclusive(start: f64, end: f64) -> Range { Range { start, end } }
+
+pub fn ranges_overlap(a: Range, b: Range) -> bool {
+    if a.start <= b.start { return a.end >= b.start }
+    if a.start >= b.start { return b.end >= a.start }
+    false
+}
+
+pub fn range_intersection(a: Range, b: Range) -> Option<Range> {
+    let start = geo.js.max(a.start, b.start)
+    let end = geo.js.min(a.end, b.end)
+    if start <= end { .Some(Range { start, end }) } else { .None }
+}
+
+pub fn range_includes_value(value: f64, r: Range) -> bool { value >= r.start && value <= r.end }
+
+/// `Random` of `math/src/random.ts`, the generator behind rough shapes. Upstream falls back to `Math.random()` for
+/// seed 0; this package has no randomness, so seed 0 behaves as seed 1.
+@derive(Copy)
+pub struct Random { priv seed: i32 }
+
+/// Seeds are reduced to 32 bits by `Math.imul`, as upstream's are.
+pub fn Random.new(seed: u32) -> Random { Random { seed: if seed == 0 { 1 } else { seed.to_i32() } } }
+
+pub fn Random.next(mut r: Random) -> f64 {
+    r.seed = r.seed.wrapping_mul(48271)
+    (r.seed & 0x7fff_ffff).to_f64() / 2_147_483_648.0
+}

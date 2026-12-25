@@ -1,0 +1,100 @@
+/// Port of `math/src/ellipse.ts`: axis-aligned ellipses.
+namespace geo
+
+@derive(Copy, Eq, Show)
+pub struct Ellipse { pub center: Point, pub half_width: f64, pub half_height: f64 }
+
+pub fn ellipse(center: Point, half_width: f64, half_height: f64) -> Ellipse { Ellipse { center, half_width, half_height } }
+
+pub fn ellipse_includes_point(p: Point, e: Ellipse) -> bool {
+    let x = (p.x - e.center.x) / e.half_width
+    let y = (p.y - e.center.y) / e.half_height
+    x * x + y * y <= 1.0
+}
+
+pub fn ellipse_touches_point(p: Point, e: Ellipse, threshold: f64 = PRECISION) -> bool {
+    ellipse_distance_from_point(p, e) <= threshold
+}
+
+/// The distance to the outline: exact for circles, three fixed-point steps otherwise.
+pub fn ellipse_distance_from_point(p: Point, e: Ellipse) -> f64 {
+    let a = e.half_width
+    let b = e.half_height
+    let at = pt(p.x + e.center.x * -1.0, p.y + e.center.y * -1.0)
+    if a == b { return (geo.js.hypot(at.x, at.y) - a).abs() }
+    let px = at.x.abs()
+    let py = at.y.abs()
+    let tx: f64 = 0.707
+    let ty: f64 = 0.707
+    for _ in 0..3u64 {
+        let ex = (a * a - b * b) * (tx * tx * tx) / a
+        let ey = (b * b - a * a) * (ty * ty * ty) / b
+        let qx = px - ex
+        let qy = py - ey
+        let r = geo.js.hypot(b * ty - ey, a * tx - ex)
+        let q = geo.js.hypot(qy, qx)
+        if q == 0.0 { break }
+        tx = geo.js.min(1.0, geo.js.max(0.0, (qx * r / q + ex) / a))
+        ty = geo.js.min(1.0, geo.js.max(0.0, (qy * r / q + ey) / b))
+        let t = geo.js.hypot(ty, tx)
+        tx /= t
+        ty /= t
+    }
+    let closest = pt(
+        a * tx * (if at.x < 0.0 { -1.0 } else { 1.0 }),
+        b * ty * (if at.y < 0.0 { -1.0 } else { 1.0 }),
+    )
+    point_distance(at, closest)
+}
+
+/// Appends at most two crossings, nearest to `s.a` first.
+pub fn ellipse_segment_intercept_points(e: Ellipse, s: LineSegment, mut out: Vec<Point>) {
+    let rx2 = e.half_width * e.half_width
+    let ry2 = e.half_height * e.half_height
+    let dir = vector_from_point(s.b, s.a)
+    let diff = pt(s.a.x - e.center.x, s.a.y - e.center.y)
+    let m_dir = pt(dir.x / rx2, dir.y / ry2)
+    let m_diff = pt(diff.x / rx2, diff.y / ry2)
+    let a = vector_dot(dir, m_dir)
+    let b = vector_dot(dir, m_diff)
+    let c = vector_dot(diff, m_diff) - 1.0
+    let d = b * b - a * c
+    if d > 0.0 {
+        let root = d.sqrt()
+        let near = (-b - root) / a
+        let far = (-b + root) / a
+        if 0.0 <= near && near <= 1.0 { out.push(line_segment_along(s, near)) }
+        if 0.0 <= far && far <= 1.0 { out.push(line_segment_along(s, far)) }
+        return
+    }
+    if d == 0.0 {
+        let t = -b / a
+        if 0.0 <= t && t <= 1.0 { out.push(line_segment_along(s, t)) }
+    }
+}
+
+priv fn line_segment_along(s: LineSegment, t: f64) -> Point {
+    pt(s.a.x + (s.b.x - s.a.x) * t, s.a.y + (s.b.y - s.a.y) * t)
+}
+
+/// Appends at most two crossings of an infinite line, farthest along the line first; one for a tangent.
+pub fn ellipse_line_intersection_points(e: Ellipse, l: LineSegment, mut out: Vec<Point>) {
+    let w2 = e.half_width * e.half_width
+    let h2 = e.half_height * e.half_height
+    let x1 = l.a.x - e.center.x
+    let y1 = l.a.y - e.center.y
+    let dx = (l.b.x - e.center.x) - x1
+    let dy = (l.b.y - e.center.y) - y1
+    let a = dx * dx / w2 + dy * dy / h2
+    let b = 2.0 * (x1 * dx / w2 + y1 * dy / h2)
+    let c = x1 * x1 / w2 + y1 * y1 / h2 - 1.0
+    let root = (b * b - 4.0 * a * c).sqrt()
+    let t1 = (-b + root) / (2.0 * a)
+    let t2 = (-b - root) / (2.0 * a)
+    let p1 = pt(x1 + t1 * dx + e.center.x, y1 + t1 * dy + e.center.y)
+    let p2 = pt(x1 + t2 * dx + e.center.x, y1 + t2 * dy + e.center.y)
+    let has1 = !p1.x.is_nan() && !p1.y.is_nan()
+    let has2 = !p2.x.is_nan() && !p2.y.is_nan()
+    if has1 { out.push(p1) }
+    if has2 && !(has1 && points_equal(p1, p2)) { out.push(p2) }
+}

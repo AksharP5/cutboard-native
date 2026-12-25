@@ -1,0 +1,77 @@
+/// What the Mermaid dialog says about mistakes and what it tries instead, against upstream (`oracle/chrome-mermaid.ts`).
+namespace chrome
+
+test "mistakes in diagrams" { provide { std.sys.SystemFs } {
+    let source = std.sys.Fs.read_text("app/chrome/fixtures/mermaid_mistakes.json")?
+    let cases = std.json.Cursor.new(source)
+    let seen: u64 = 0
+    let off = ""
+    while cases.next_elem()? is .Some(c) {
+        let text = c.field("text")?.as_str()?
+        let message = c.field("message")?.as_str()?
+        let line = c.field("line")?
+        let expected = (try line.as_u64()).ok()
+        let wrong: Vec<str> = []
+        if is_fixable(message) != c.field("fixable")?.as_bool()? { wrong.push("fixable") }
+        if error_line(message, text) != expected { wrong.push("line") }
+        if short_message(message) != c.field("short")?.as_str()? { wrong.push("short") }
+        let carets = c.field("carets")?
+        for shown in lines_of(message) {
+            let .Some(is_caret) = carets.next_elem()? else { break }
+            if is_caret_line(shown) != is_caret.as_bool()? { wrong.push("caret") }
+        }
+        let given = c.field("guidance")?
+        if (try given.field("summary")).is_err() { if guidance_of(message, text) is .Some(_) { wrong.push("guidance") } } else {
+            let causes = texts(given.field("likelyCauses")?)?
+            let ours = guidance_of(message, text) ?? Guidance { summary: "", causes: [] }
+            if ours.summary != given.field("summary")?.as_str()? || ours.causes != causes { wrong.push("guidance: ${std.text.join(ours.causes, " / ")}") }
+        }
+        let fixes = texts(c.field("fixes")?)?
+        let ours = fixes_of(text, message)
+        if ours != fixes { wrong.push("fixes, expected:\n${std.text.join(fixes, "\n~~\n")}\ngot:\n${std.text.join(ours, "\n~~\n")}") }
+        if !wrong.is_empty() && off.len() < 4000 { off.push("\n#$seen ${std.text.join(wrong, ", ")}\nof:\n$text\nmessage: $message\n") }
+        seen += 1
+    }
+    if !off.is_empty() { std.test.fail_msg(off) }
+    assert seen == 410
+} }
+
+priv fn texts(list: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let list = list
+    let out: Vec<str> = []
+    while list.next_elem()? is .Some(x) { out.push(x.as_str()?) }
+    out
+}
+
+/// Against `oracle/chrome-mermaid-words.ts`.
+test "words of a definition" { provide { std.sys.SystemFs } {
+    let source = std.sys.Fs.read_text("app/chrome/fixtures/mermaid_words.json")?
+    let cases = std.json.Cursor.new(source)
+    let off = ""
+    let seen: u64 = 0
+    while cases.next_elem()? is .Some(c) {
+        let text = c.field("text")?.as_str()?
+        let expected: Vec<str> = []
+        let words = c.field("words")?
+        while words.next_elem()? is .Some(w) { expected.push("${w.index(0)?.as_str()?} ${w.index(1)?.as_str()?}") }
+        let ours: Vec<str> = []
+        let end: u64 = 0
+        let last: Option<Word> = .None
+        for w in code_words(text) {
+            if last is .Some(before) && end == w.from && before.kind == w.kind { last = .Some(Word { from: before.from, ..w }) } else {
+                if last is .Some(before) { ours.push("${text[before.from..before.to]} ${kind_name(before.kind)}") }
+                last = .Some(w)
+            }
+            end = w.to
+        }
+        if last is .Some(before) { ours.push("${text[before.from..before.to]} ${kind_name(before.kind)}") }
+        if ours != expected && off.len() < 3000 { off.push("\n$text\nexpected ${std.text.join(expected, " | ")}\ngot      ${std.text.join(ours, " | ")}\n") }
+        seen += 1
+    }
+    if !off.is_empty() { std.test.fail_msg(off) }
+    assert seen > 200
+} }
+
+priv fn kind_name(k: WordKind) -> str {
+    match k { .Comment => "comment", .String => "string", .Keyword => "keyword", .Operator => "operator", .Bracket => "bracket", .Variable => "variableName", .Number => "number", .Punctuation => "punctuation" }
+}

@@ -1,0 +1,90 @@
+/// The command palette used as a person uses it.
+namespace chrome
+
+priv fn Stage.open_palette(mut s: Stage) {
+    s.key("/", CTRL)
+    s.wait(300.0)
+}
+
+priv fn Stage.is_palette_open(s: Stage) -> bool { s.e.state.open_dialog is .Some(.CommandPalette) }
+
+/// The command that Enter would run.
+priv fn Stage.current_command(s: Stage) -> str {
+    for a in s.c.ui.access() { if a.role is .ListItem && a.checked == .Some(true) { return a.name.clone() } }
+    ""
+}
+
+test "typing finds a command and Enter runs it" { provide { std.sys.Host } {
+    let s = Stage.open()?
+    defer s.close()
+    s.open_palette()
+    s.type_text("rectang")
+    assert s.current_command() == "Rectangle"
+    s.key("Enter")
+    assert !s.is_palette_open()
+    assert s.e.state.active_tool.ty is .Rectangle
+
+    // It is the first of the recently used the next time.
+    s.open_palette()
+    assert s.has(.List, "Command palette")
+    assert s.current_command() == "Rectangle"
+    s.key("ArrowDown")
+    assert s.current_command() == "Dark mode"
+    s.key("Enter")
+    assert s.e.state.theme is .Dark
+    s.open_palette()
+    assert s.current_command() == "Light mode"
+} }
+
+test "the arrow keys go around, and a click runs what is under the pointer" { provide { std.sys.Host } {
+    let s = Stage.open()?
+    defer s.close()
+    s.open_palette()
+    s.type_text("zoom")
+    let first = s.current_command()
+    s.key("ArrowUp")
+    let last = s.current_command()
+    assert last != first
+    s.key("ArrowDown")
+    assert s.current_command() == first
+    s.click(.ListItem, "Zoom in")?
+    assert !s.is_palette_open()
+    s.wait(500.0)
+    assert s.e.state.zoom > 1.0
+} }
+
+test "a pointer that rests chooses nothing" { provide { std.sys.Host } {
+    let s = Stage.open()?
+    defer s.close()
+    s.point(.Move, 700.0, 330.0)
+    s.open_palette()
+    s.type_text("zoom")
+    // Now one of the rows that were found is under the pointer.
+    s.wait(300.0)
+    let rows = [a.clone() for a in s.c.ui.access() if a.role is .ListItem]
+    assert rows.any({ a => a.bounds.y1 < 330.0 && a.bounds.y2 > 330.0 && a.checked == .Some(false) })
+    assert rows[0].checked == .Some(true)
+    s.point(.Move, 700.0, 331.0)
+    s.wait(100.0)
+    assert s.c.ui.access().any({ a => a.role is .ListItem && a.bounds.y1 < 330.0 && a.bounds.y2 > 330.0 && a.checked == .Some(true) })
+} }
+
+test "commands for a selection are offered only with one, and nothing is found for nonsense" { provide { std.sys.Host } {
+    let s = Stage.open()?
+    defer s.close()
+    s.open_palette()
+    assert !s.has(.ListItem, "Duplicate selection")
+    s.type_text("qqqqzzz")
+    assert s.current_command() == ""
+    s.key("Enter")
+    assert s.is_palette_open()
+    s.key("Escape")
+    s.wait(300.0)
+    assert !s.is_palette_open()
+    s.draw("r")
+    s.open_palette()
+    assert s.has(.ListItem, "Delete")
+    s.type_text("change background")
+    s.key("Enter")
+    assert s.e.state.open_popup is .Some(.ElementBackground)
+} }

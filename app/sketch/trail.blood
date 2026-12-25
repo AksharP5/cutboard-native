@@ -1,0 +1,126 @@
+/// `getSvgPathFromStroke` in `common/src/utils.ts`, and `excalidraw/animatedTrail.ts` without its DOM and clock.
+namespace sketch
+
+priv fn push_fixed_pair(mut out: str, p: geo.Point) {
+    push_fixed(mut out, p.x, 2)
+    out.push(",")
+    push_fixed(mut out, p.y, 2)
+}
+
+/// `getSvgPathFromStroke`: smooths a polygon of at least four points.
+pub fn stroke_svg_path(points: [geo.Point], closed: bool) -> str {
+    let len = points.len()
+    let out = ""
+    if len < 4 { return out }
+    out.push("M")
+    push_fixed_pair(mut out, points[0])
+    out.push(" Q")
+    push_fixed_pair(mut out, points[1])
+    out.push(" ")
+    push_fixed_pair(mut out, halfway(points[1], points[2]))
+    out.push(" T")
+    for i in 2..len - 1 {
+        push_fixed_pair(mut out, halfway(points[i], points[i + 1]))
+        out.push(" ")
+    }
+    if closed { out.push("Z") }
+    out
+}
+
+/// Appends the path that string describes, its `T` commands written out as quadratic curves.
+pub fn push_stroke_path(mut out: geo.Path, points: [geo.Point], closed: bool) {
+    let len = points.len()
+    if len < 4 { return }
+    out.segs.push(.Move(to_cents(points[0])))
+    let c = to_cents(points[1])
+    let p = to_cents(halfway(points[1], points[2]))
+    out.segs.push(.Quad { c, p })
+    for i in 2..len - 1 {
+        c = reflect(p, c)
+        p = to_cents(halfway(points[i], points[i + 1]))
+        out.segs.push(.Quad { c, p })
+    }
+    if closed { out.segs.push(.Close) }
+}
+
+priv fn to_cents(p: geo.Point) -> geo.Point { geo.pt(cents(p.x), cents(p.y)) }
+
+/// What `sceneCoordsToViewportCoords` reads from the app state.
+@derive(Copy, Eq, Show)
+pub struct TrailView {
+    pub zoom: f64 = 1.0
+    pub scroll_x: f64 = 0.0
+    pub scroll_y: f64 = 0.0
+    pub offset_left: f64 = 0.0
+    pub offset_top: f64 = 0.0
+}
+
+/// `sceneCoordsToViewportCoords`.
+pub fn TrailView.to_viewport(v: TrailView, p: geo.Point) -> geo.Point {
+    geo.pt((p.x + v.scroll_x) * v.zoom + v.offset_left, (p.y + v.scroll_y) * v.zoom + v.offset_top)
+}
+
+/// `AnimatedTrail`: the trail being drawn and the finished ones still fading.
+pub struct AnimatedTrail {
+    pub options: LaserOptions
+    pub current: Option<LaserPointer> = .None
+    pub past: Vec<LaserPointer> = []
+}
+
+pub fn AnimatedTrail.new(options: LaserOptions) -> AnimatedTrail { AnimatedTrail { options } }
+
+/// `startPath`. `now` is in milliseconds, on the clock `frame` is given.
+pub fn AnimatedTrail.start_path(mut t: AnimatedTrail, x: f64, y: f64, now: f64) {
+    let pointer = LaserPointer.new(t.options)
+    pointer.add_point(LaserPoint { x, y, r: now })
+    t.current = .Some(move pointer)
+}
+
+/// `addPointToPath`.
+pub fn AnimatedTrail.add_point(mut t: AnimatedTrail, x: f64, y: f64, now: f64) {
+    let .Some(pointer) = std.mem.replace(mut t.current, .None) else { return }
+    pointer.add_point(LaserPoint { x, y, r: now })
+    t.current = .Some(move pointer)
+}
+
+/// `endPath`.
+pub fn AnimatedTrail.end_path(mut t: AnimatedTrail) {
+    let .Some(pointer) = std.mem.replace(mut t.current, .None) else { return }
+    pointer.close()
+    pointer.options.keep_head = false
+    t.past.push(move pointer)
+}
+
+/// `clearTrails`.
+pub fn AnimatedTrail.clear(mut t: AnimatedTrail) {
+    t.past.clear()
+    t.current = .None
+}
+
+/// `hasLastPoint`.
+pub fn AnimatedTrail.has_last_point(t: AnimatedTrail, x: f64, y: f64) -> bool {
+    if t.current is .Some(pointer) {
+        let last = pointer.original_points[pointer.original_points.len() - 1]
+        return last.x == x && last.y == y
+    }
+    false
+}
+
+/// `onFrame`: draws every trail into `out` in viewport coordinates and forgets those that have faded away.
+/// False once nothing is left to animate.
+pub fn AnimatedTrail.frame(mut t: AnimatedTrail, view: TrailView, now: f64, mut out: geo.Path) -> bool {
+    if t.past.len() == 0 && t.current.is_none() { return false }
+    t.past.retain { pointer => draw_trail(pointer, view, now, mut out) }
+    if t.current is .Some(pointer) {
+        let _ = draw_trail(pointer, view, now, mut out)
+    }
+    true
+}
+
+/// `drawTrail`. False when there was nothing to draw.
+priv fn draw_trail(pointer: LaserPointer, view: TrailView, now: f64, mut out: geo.Path) -> bool {
+    let outline = pointer.get_stroke_outline(.Some(pointer.options.size / view.zoom), now)
+    for p in mut outline { p = view.to_viewport(p) }
+    push_stroke_path(mut out, outline, true)
+    outline.len() > 0
+}

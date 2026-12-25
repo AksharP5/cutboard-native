@@ -1,0 +1,230 @@
+/// Port of `element/src/groups.ts`. Elements are positions in `scene.elements`; the app state fields a function
+/// reads or changes are passed one by one. A group id missing from `selected_group_ids` is upstream's `false`.
+namespace shape
+
+/// Selects a group and its members among `elements`. A group of fewer than two is deselected instead.
+pub fn select_group(
+    group_id: str,
+    scene: model.Scene,
+    elements: [u64],
+    mut editing_group_id: Option<str>,
+    mut selected_group_ids: Set<str>,
+    mut selected_element_ids: Set<str>,
+) {
+    let members = get_elements_in_group_among(scene, elements, group_id)
+    if members.len() < 2 {
+        if selected_group_ids.contains(group_id) || is_group(editing_group_id, group_id) {
+            selected_group_ids.shift_remove(group_id)
+            editing_group_id = .None
+        }
+        return
+    }
+    selected_group_ids.insert(group_id.clone())
+    for i in members { selected_element_ids.insert(scene.elements[i].id.clone()) }
+}
+
+priv fn is_group(id: Option<str>, group_id: str) -> bool {
+    if id is .Some(current) { current == group_id } else { false }
+}
+
+/// Whether the element is selected as part of a group, and so gets no selection border of its own.
+pub fn is_selected_via_group(e: model.Element, editing_group_id: Option<str>, selected_group_ids: Set<str>) -> bool {
+    get_selected_group_for_element(e, editing_group_id, selected_group_ids).is_some()
+}
+
+/// The innermost selected group of the element other than the one being edited.
+pub fn get_selected_group_for_element(
+    e: model.Element,
+    editing_group_id: Option<str>,
+    selected_group_ids: Set<str>,
+) -> Option<view str> {
+    for id in e.group_ids {
+        if !is_group(editing_group_id, id) && selected_group_ids.contains(id) { return .Some(id) }
+    }
+    .None
+}
+
+/// The innermost selected group of the element.
+pub fn get_selected_group_id_for_element(e: model.Element, selected_group_ids: Set<str>) -> Option<view str> {
+    for id in e.group_ids {
+        if selected_group_ids.contains(id) { return .Some(id) }
+    }
+    .None
+}
+
+/// The group ids to mark as selected when `elements` are.
+pub fn select_groups_from_given_elements(scene: model.Scene, elements: [u64], editing_group_id: Option<str>) -> Set<str> {
+    let selected: Set<str> = Set.new()
+    for i in elements {
+        let ids = scene.elements[i].group_ids.view_of()
+        let end = editing_position(ids, editing_group_id) ?? ids.len()
+        if end == 0 || selected.contains(ids[end - 1]) { continue }
+        let members: u64 = 0
+        for j in elements {
+            if is_element_in_group(scene.elements[j], ids[end - 1]) { members += 1 }
+            if members == 2 { break }
+        }
+        if members == 2 { selected.insert(ids[end - 1].clone()) }
+    }
+    selected
+}
+
+priv fn editing_position(ids: [str], editing_group_id: Option<str>) -> Option<u64> {
+    if editing_group_id is .Some(id) {
+        for i in 0..ids.len() {
+            if ids[i] == id { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Starts editing the element's innermost group, with only that element selected.
+pub fn edit_group_for_selected_element(
+    e: model.Element,
+    mut editing_group_id: Option<str>,
+    mut selected_group_ids: Set<str>,
+    mut selected_element_ids: Set<str>,
+) {
+    editing_group_id = if e.group_ids.len() > 0 { .Some(e.group_ids[0].clone()) } else { .None }
+    selected_group_ids.clear()
+    selected_element_ids.clear()
+    let _ = selected_element_ids.insert(e.id.clone())
+}
+
+pub fn is_element_in_group(e: model.Element, group_id: str) -> bool {
+    for id in e.group_ids {
+        if id == group_id { return true }
+    }
+    false
+}
+
+/// The members of a group in the whole scene.
+pub fn get_elements_in_group(scene: model.Scene, group_id: str, include_deleted: bool = false) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..scene.elements.len() {
+        let e = scene.elements[i]
+        if (include_deleted || !e.is_deleted) && is_element_in_group(e, group_id) { out.push(i) }
+    }
+    out
+}
+
+/// The members of a group among `elements`.
+pub fn get_elements_in_group_among(scene: model.Scene, elements: [u64], group_id: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in elements {
+        if is_element_in_group(scene.elements[i], group_id) { out.push(i) }
+    }
+    out
+}
+
+/// `addToGroup`: the new id goes just inside the group being edited, or outermost.
+pub fn add_to_group(group_ids: [str], new_group_id: str, editing_group_id: Option<str>) -> Vec<str> {
+    let at = editing_position(group_ids, editing_group_id) ?? group_ids.len()
+    let out: Vec<str> = Vec.with_capacity(group_ids.len() + 1)
+    for i in 0..at { out.push(group_ids[i].clone()) }
+    out.push(new_group_id.clone())
+    for i in at..group_ids.len() { out.push(group_ids[i].clone()) }
+    out
+}
+
+pub fn remove_from_selected_groups(group_ids: [str], selected_group_ids: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in group_ids {
+        if !selected_group_ids.contains(id) { out.push(id.clone()) }
+    }
+    out
+}
+
+/// Splits `elements` by outermost group; every ungrouped element is its own entry, and labels come before the
+/// element they are bound to.
+pub fn get_maximum_groups(scene: model.Scene, elements: [u64]) -> Vec<Vec<u64>> {
+    let slots: Map<str, u64> = Map.new()
+    let groups: Vec<Vec<u64>> = []
+    for i in elements {
+        let e = scene.elements[i]
+        let key = if e.group_ids.len() == 0 { e.id.clone() } else { e.group_ids[e.group_ids.len() - 1].clone() }
+        let slot = slot_for(mut slots, mut groups, move key)
+        if bound_text_position(e, scene) is .Some(label) { groups[slot].push(label) }
+        groups[slot].push(i)
+    }
+    groups
+}
+
+priv fn slot_for(mut slots: Map<str, u64>, mut groups: Vec<Vec<u64>>, move key: str) -> u64 {
+    if slots.lookup(key) is .Some(slot) { return slot }
+    let slot = groups.len()
+    slots.insert(move key, slot)
+    groups.push([])
+    slot
+}
+
+/// The position of the element's live label.
+priv fn bound_text_position(e: model.Element, scene: model.Scene) -> Option<u64> {
+    if model.get_bound_text_element_id(e) is .Some(id) {
+        if scene.position(id) is .Some(i) { return if scene.elements[i].is_deleted { .None } else { .Some(i) } }
+    }
+    .None
+}
+
+pub fn get_non_deleted_group_ids(scene: model.Scene) -> Set<str> {
+    let ids: Set<str> = Set.new()
+    for e in scene.elements {
+        if e.is_deleted { continue }
+        for id in e.group_ids {
+            if !ids.contains(id) { ids.insert(id.clone()) }
+        }
+    }
+    ids
+}
+
+/// Whether some group holds all of `elements`.
+pub fn elements_are_in_same_group(scene: model.Scene, elements: [u64]) -> bool {
+    if elements.len() == 0 { return true }
+    for id in scene.elements[elements[0]].group_ids {
+        if elements.all({ i => is_element_in_group(scene.elements[i], id) }) { return true }
+    }
+    false
+}
+
+pub fn is_in_group(e: model.Element) -> bool { e.group_ids.len() > 0 }
+
+/// The group ids of a copy: `mapper` renames those inside the group being edited, or all of them.
+pub fn get_new_group_ids_for_duplication(group_ids: [str], editing_group_id: Option<str>, mapper: |str| -> str) -> Vec<str> {
+    let end = editing_position(group_ids, editing_group_id) ?? group_ids.len()
+    let out: Vec<str> = Vec.with_capacity(group_ids.len())
+    for i in 0..group_ids.len() { out.push(if i < end { mapper(group_ids[i]) } else { group_ids[i].clone() }) }
+    out
+}
+
+/// Splits the selection by selected group, each label after its container. With one group selected and nothing
+/// outside it, by that group's inner groups.
+pub fn get_selected_elements_by_group(
+    scene: model.Scene,
+    selected: [u64],
+    editing_group_id: Option<str>,
+    selected_group_ids: Set<str>,
+) -> Vec<Vec<u64>> {
+    let single = selected_group_ids.len() == 1
+        && selected.all({ i => is_selected_via_group(scene.elements[i], editing_group_id, selected_group_ids) })
+    let slots: Map<str, u64> = Map.new()
+    let buckets: Vec<Vec<u64>> = []
+    for i in selected {
+        let e = scene.elements[i]
+        // Appended after their container instead.
+        if e.is_bound_to_container() { continue }
+        let slot = slot_for(mut slots, mut buckets, bucket_key(e, selected_group_ids, single))
+        buckets[slot].push(i)
+        if bound_text_position(e, scene) is .Some(label) { buckets[slot].push(label) }
+    }
+    buckets
+}
+
+priv fn bucket_key(e: model.Element, selected_group_ids: Set<str>, single: bool) -> str {
+    for i in 0..e.group_ids.len() {
+        if !selected_group_ids.contains(e.group_ids[i]) { continue }
+        if !single { return "${e.group_ids[i]}_group" }
+        if i > 0 { return "${e.group_ids[i - 1]}_group" }
+        break
+    }
+    "${e.id}_element"
+}

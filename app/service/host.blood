@@ -1,0 +1,353 @@
+/// The process that has a drawing open, whether it has a window or not: it holds the drawing's lock, says where it can
+/// be reached, answers what comes through the `Door`, and tells subscribers what changed.
+namespace service
+
+pub linear struct Host {
+    pub session: Session
+    /// What clients ask of the window. Its owner takes them after every `turn`.
+    pub wishes: Vec<Wish> = []
+    /// Calls about web pages. The window takes them after every `turn`, and answers each with `answer_page`.
+    pub page_calls: Vec<PageCall> = []
+    /// Another process has the drawing now. Only a host without a window gives it away; it should end.
+    pub is_released: bool = false
+    /// The process should end.
+    pub is_ending: bool = false
+    priv claim: Option<Claim> = .None
+    priv path: Option<str> = .None
+    priv address: str = ""
+    priv is_window: bool
+    /// The call that waits for fonts, which a window has a thread to look for.
+    priv waiting: Option<Arrival> = .None
+    priv listeners: Vec<Listener> = []
+    priv awaited: Vec<Awaited>
+    priv last_errand: u64 = 0
+    /// What came of the errands of the window, by their number. Its owner takes them after every `turn`.
+    pub outcomes: Vec<(u64, std.Result<Outcome, Failure>)> = []
+    /// Goes up when an asset was saved.
+    pub assets_version: u64 = 0
+}
+
+pub enum Wish {
+    /// Come to the front. `token` is that of the program that asked (`XDG_ACTIVATION_TOKEN`).
+    Raise { token: Option<str> }
+    /// Add the library that this link or path is about (`is_library`).
+    AddLibrary { link: str }
+}
+
+/// A client that wants to hear about changes, and what it knows.
+priv struct Listener { client: u64, revision: u64, versions: Map<str, u64> }
+
+/// How many requests to answer before the window gets a chance to draw.
+priv const PER_TURN: u64 = 32
+/// How long to wait for a process that is about to let go of a drawing.
+priv const PATIENCE_NS: u64 = 3_000_000_000
+
+/// `address` is that of the door. A window keeps its drawing; a host without one saves by itself and gives the drawing
+/// away when a window wants it.
+pub fn Host.new(places: Places, font_path: str, pid: u64, address: str, is_window: bool) -> Host needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    sweep_sockets(places)
+    let session = Session.new(places, font_path, pid)
+    session.looks_by_itself = !is_window
+    session.has_window = is_window
+    Host { session: move session, address: address.clone(), is_window, awaited: Vec.new_linear<Awaited>() }
+}
+
+/// Shows another drawing, or without a path the untitled one. What was open is saved or kept first. Fails `BUSY` when
+/// another window has it: `raise_other` brings that one to the front.
+pub fn Host.show(mut h: Host, mut e: editor.Editor, path: Option<str>, now: f64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks } fails { Failure }
+{
+    let wanted = whole_path(path.clone() ?? h.session.places.untitled()) catch { why => fail failure("UNREADABLE", "$why") }
+    if h.path is .Some(own) && is_same_file(own, wanted) { return }
+    let claim = h.session.open_patiently(mut e, path, wanted, now)?
+    h.let_go()
+    h.take_over(move claim, wanted)
+    if !h.is_window { h.session.file.saves_itself = true }
+}
+
+/// Opens a drawing, asking a host without a window for it if there is one.
+fn Session.open_patiently(mut s: Session, mut e: editor.Editor, path: Option<str>, wanted: str, now: f64) -> Claim
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks } fails { Failure }
+{
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    while true {
+        let opened = try s.open(mut e, path, now)
+        match move opened {
+            .Ok(claim) => return move claim
+            .Err(why) => if why.code != "BUSY" || std.sys.Clock.now() > until { fail why }
+        }
+        if ask_other(s.places, .Some(wanted.clone()), "hand_over", "{}") is .Some(.Err(why)) { if why.code == "BUSY" { fail why } }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail failure("BUSY", "$wanted is open in another Cutboard.")
+}
+
+/// Asks the process that has a drawing something; nothing when there is none.
+priv fn ask_other(places: Places, path: Option<str>, method: str, params: str) -> Option<std.Result<str, Failure>> needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    let address = find_address(places, path) ?? return .None
+    let reached = try Wire.open(address)
+    let .Ok(wire) = move reached else { return .None }
+    let answer = try wire.ask(method, params, path)
+    wire.close()
+    if answer is .Err(why) { if why.code == "DISCONNECTED" { return .None } }
+    .Some(move answer)
+}
+
+/// Brings the window that has this drawing to the front, or without a path the window that was used last. Returns
+/// whether there is one. `link` is the element to show there.
+pub fn raise_other(places: Places, path: Option<str>, token: Option<str>, link: Option<str> = .None) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    let params = std.json.object()
+    if token is .Some(word) { params.push("token", .Str(word.clone())) }
+    if link is .Some(url) { params.push("link", .Str(url.clone())) }
+    ask_other(places, path, "raise", (move params).finish().encode()) is .Some(.Ok(_))
+}
+
+fn Host.take_over(mut h: Host, move claim: Claim, path: str) needs { std.sys.Fs } {
+    let old = std.mem.replace<Option<Claim>>(mut h.claim, .Some(move claim))
+    if move old is .Some(left) { left.release() }
+    h.path = .Some(path.clone())
+    write_address(h.session.places, h.path, h.address)
+    if h.is_window { write_address(h.session.places, .None, h.address) }
+}
+
+fn Host.let_go(mut h: Host) needs { std.sys.Fs } {
+    if h.path is .Some(_) { remove_address(h.session.places, h.path, h.address) }
+    h.path = .None
+    let old = std.mem.replace<Option<Claim>>(mut h.claim, .None)
+    if move old is .Some(left) { left.release() }
+}
+
+/// The window has the focus: commands without `--file` go to it from now on.
+pub fn Host.is_used(h: Host) needs { std.sys.Fs } { write_address(h.session.places, .None, h.address) }
+
+/// Answers what arrived, saves what is due, and tells subscribers. Call it whenever the doorbell rang, something was
+/// edited, or the time it returned has come, which is in milliseconds since 1970.
+pub fn Host.turn(mut h: Host, mut e: editor.Editor, door: Door, now: f64) -> Option<f64> needs { std.sys.Fs, std.tasks.Tasks } {
+    let done: u64 = 0
+    while done < PER_TURN {
+        let next = std.mem.take(mut h.waiting)
+        if next.is_none() { next = door.take() }
+        if h.is_window && next is .Some(.Asked { params, .. }) {
+            h.session.look_for_fonts(mut e, params)
+            if e.fonts.is_waiting() {
+                h.waiting = move next
+                break
+            }
+        }
+        let .Some(a) = move next else { break }
+        h.meet(mut e, door, move a, now)
+        done += 1
+    }
+    let due = h.session.tick(mut e, now)
+    h.follow_file()
+    h.tell_listeners(e, door)
+    if done == PER_TURN { .Some(now) } else { due }
+}
+
+/// Saving can give the drawing a file.
+fn Host.follow_file(mut h: Host) needs { std.sys.Fs } {
+    let path = h.session.file.path.clone() ?? return
+    if h.is_released || h.path is .Some(own) && is_same_file(own, path) { return }
+    let claimed = try claim_drawing(h.session.places, path)
+    let claim: Option<Claim> = match move claimed { .Ok(c) => move c, .Err(_) => .None }
+    if move claim is .Some(own) {
+        h.let_go()
+        h.take_over(move own, path)
+    } else {
+        h.session.file.error = .Some("$path is open in another Cutboard too.")
+    }
+}
+
+fn Host.meet(mut h: Host, mut e: editor.Editor, door: Door, move a: Arrival, now: f64) needs { std.sys.Fs, std.tasks.Tasks } {
+    match move a {
+        .Asked { client, id, method, params, file } => {
+            if is_errand(method) {
+                let sent = try {
+                    h.check_place(file)?
+                    h.send_off(e, door, client, id, method, params)?
+                }
+                if sent is .Err(why) { door.answer(client, reply(id.encode(), .Err(why))) }
+                return
+            }
+            if h.is_window && h.session.commands.is_about_pages(method) {
+                let done = try {
+                    h.check_place(file)?
+                    h.take_page_call(mut e, PageCall { client, id: id.clone(), method, params: move params }, now)?
+                }
+                match move done {
+                    .Ok(.Some(value)) => h.answer_page(door, client, id, .Ok(move value))
+                    .Ok(.None) => {}
+                    .Err(why) => h.answer_page(door, client, id, .Err(why))
+                }
+                return
+            }
+            door.answer(client, reply(id.encode(), try h.answer(mut e, client, method, move params, file, now)))
+        }
+        .Done { errand, outcome } => h.come_back(mut e, door, errand, move outcome, now)
+        .Left { client } => {
+            h.stop_errands { a => a.request.is_some() && a.client == client }
+            h.listeners.retain { l => l.client != client }
+            h.session.forget_client(mut e, client, now)
+        }
+        .Stop => { h.is_ending = true }
+    }
+}
+
+/// The line that answers a request, without its end.
+priv fn reply(id: str, done: std.Result<str, Failure>) -> str {
+    match done {
+        .Ok(result) => "{\"id\":$id,\"result\":$result}"
+        .Err(why) => "{\"id\":$id,${error_json(why)}}"
+    }
+}
+
+priv fn error_json(why: Failure) -> str {
+    "\"error\":{\"code\":${std.json.Value.Str(why.code.clone()).encode()},\"message\":${std.json.Value.Str(why.message.clone()).encode()}}"
+}
+
+/// Fails when the client means another drawing than the one that is here.
+priv fn Host.check_place(h: Host, file: Option<str>) needs { std.sys.Fs } fails { Failure } {
+    if h.is_released { fail failure("RELEASED", "This process no longer has the drawing. Connect again.") }
+    if file is .Some(wanted) {
+        if !(h.path is .Some(own) && is_same_file(own, wanted)) { fail failure("WRONG_DOCUMENT", "This Cutboard owns ${h.path.clone() ?? "a drawing without a file"}, not $wanted. Use --file without --socket, or another --socket.") }
+    }
+}
+
+/// Carries out one call. Besides the commands of the session there are a few about the process itself.
+fn Host.answer(mut h: Host, mut e: editor.Editor, client: u64, method: str, move params: std.json.Value, file: Option<str>, now: f64) -> str
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Failure }
+{
+    h.check_place(file)?
+    match method {
+        "asset_cancel" => h.cancel_search(params)?
+        "subscribe" => {
+            let state = h.session.call(mut e, Call { client, method: "get_state" }, now)?
+            h.listeners.retain { l => l.client != client }
+            h.listeners.push(Listener { client, revision: h.session.revision, versions: versions_of(e) })
+            state
+        }
+        "unsubscribe" => {
+            h.listeners.retain { l => l.client != client }
+            "{\"subscribed\":false}"
+        }
+        "raise" => {
+            if !h.is_window { fail failure("NO_WINDOW", "This Cutboard has no window.") }
+            if text_if(params, "link") is .Some(url) {
+                if is_library(url) { h.wishes.push(.AddLibrary { link: url }) } else { let _ = h.session.go_to(mut e, url, now)? }
+            }
+            h.wishes.push(.Raise { token: text_if(params, "token") })
+            "{\"raised\":true}"
+        }
+        "hand_over" => {
+            if h.is_window { fail failure("BUSY", "${h.path.clone() ?? "This drawing"} is open in another window.") }
+            h.session.leave(mut e, now)
+            h.let_go()
+            h.is_released = true
+            "{\"released\":true}"
+        }
+        _ => h.session.call(mut e, Call { client, method: method.clone(), params: move params }, now)?
+    }
+}
+
+@overflow(wrap)
+priv fn versions_of(e: editor.Editor) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for x in e.scene.elements { if !x.is_deleted { out.insert(x.id.clone(), x.version * 4294967296 + x.version_nonce.to_u64()) } }
+    out
+}
+
+/// `{"event":"changed"}` with what is different: the ids of new and changed elements, and of those that are gone.
+fn Host.tell_listeners(mut h: Host, e: editor.Editor, door: Door) {
+    if h.listeners.all({ l => l.revision == h.session.revision }) { return }
+    let versions = versions_of(e)
+    for i in 0..h.listeners.len() {
+        if h.listeners[i].revision == h.session.revision { continue }
+        let changed = [x.id.clone() for x in e.scene.elements if !x.is_deleted && h.listeners[i].versions.get_cloned_str(x.id) != versions.get_cloned_str(x.id)]
+        let removed = [id.clone() for id in h.listeners[i].versions.keys_view() if versions.get_cloned_str(id).is_none()]
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("event", "changed")
+        w.field_u64("revision", h.session.revision)
+        write_ids(mut w, "elements", changed)
+        write_ids(mut w, "deleted", removed)
+        write_ids(mut w, "selection", [id.clone() for id in e.state.selected_element_ids.items_view()])
+        put_file_state(mut w, h.session, e)
+        w.end_object()
+        door.tell(h.listeners[i].client, (move w).finish())
+        h.listeners[i].revision = h.session.revision
+        h.listeners[i].versions = versions.clone()
+    }
+}
+
+/// Saves the drawing to a file that is its own from then on. Fails `FILE_EXISTS` when something is there and `replaces`
+/// is false, and `FILE_CONFLICT` when something else changed its file and `is_sure` is false.
+pub fn Host.save_to(mut h: Host, mut e: editor.Editor, path: str, replaces: bool, is_sure: bool, now: f64) needs { std.sys.Fs } fails { Failure } {
+    let wanted = whole_path(path) catch { why => fail failure("UNREADABLE", "$why") }
+    h.session.finish_typing(mut e, now)
+    h.session.finish_interaction(mut e, now)
+    h.session.revision += 1
+    if h.session.file.path is .Some(own) && is_same_file(own, wanted) {
+        h.session.file.save(h.session.places, e, is_sure)?
+        return
+    }
+    if !replaces && ((try std.sys.Fs.exists(wanted)).ok() ?? true) { fail failure("FILE_EXISTS", "File already exists: $wanted") }
+    let .Some(claim) = claim_drawing(h.session.places, wanted)? else { fail failure("BUSY", "$wanted is open in another Cutboard.") }
+    let file = DrawingFile { path: .Some(wanted.clone()), extras: h.session.file.extras.clone() }
+    let saved = try file.save(h.session.places, e, true)
+    if saved is .Err(why) {
+        claim.release()
+        fail failure(why.code, why.message)
+    }
+    let old = std.mem.replace(mut h.session.file, move file)
+    if old.path is .Some(left) {
+        // What it had that its file didn't is in the new file now.
+        let _ = try std.sys.Fs.remove(h.session.places.journal(left))
+        if old.saves_itself { put_away(h.session.places, left, now) }
+    }
+    h.let_go()
+    h.take_over(move claim, wanted)
+}
+
+/// The untitled drawing got a name, so the next untitled one starts empty. The file stays among the backups.
+priv fn put_away(places: Places, path: str, now: f64) needs { std.sys.Fs } {
+    let backups = join(places.state, "backups")
+    let _ = try {
+        make_private_folder(places.state)?
+        make_private_folder(backups)?
+        std.sys.Fs.write(join(backups, "${now.to_u64()}-${base_name(path)}"), std.sys.Fs.read(path)?)?
+        std.sys.Fs.remove(path)?
+    }
+}
+
+/// Whether closing the drawing now would lose something. A drawing that saves itself is saved here, and only counts
+/// when that fails.
+pub fn Host.has_unsaved_work(mut h: Host, mut e: editor.Editor, now: f64) -> bool needs { std.sys.Fs } {
+    h.session.finish_typing(mut e, now)
+    h.session.finish_interaction(mut e, now)
+    h.session.file.check_dirty(e)
+    if !h.session.file.is_dirty { return false }
+    if h.session.file.path.is_none() { return e.scene.elements.any({ x => !x.is_deleted }) }
+    if h.session.file.saves_itself { return (try h.session.file.save(h.session.places, e, false)).is_err() }
+    true
+}
+
+/// Forgets the unsaved work that was kept for a drawing which isn't open any more.
+pub fn forget_unsaved_work(places: Places, path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(places.journal(path)) }
+
+/// Lets go of unsaved work: nothing is saved or kept when the drawing closes.
+pub fn Host.forget_changes(mut h: Host) needs { std.sys.Fs } {
+    if h.session.file.path is .Some(path) { forget_unsaved_work(h.session.places, path) }
+    h.session.file = DrawingFile {}
+}
+
+/// Before the process ends: saves or keeps the drawing, and gives it back. Nothing may be writing drafts any more.
+pub fn Host.close(move h: Host, mut e: editor.Editor, now: f64) needs { std.sys.Fs } {
+    if !h.is_released { h.session.leave(mut e, now) }
+    for aside in h.session.asides { drop_draft(aside) }
+    h.let_go()
+    if h.is_window { remove_address(h.session.places, .None, h.address) }
+    h.stop_errands { _ => true }
+    let Host { claim, awaited, .. } = move h
+    Vec.drain_with(move awaited) { move a => a.close() }
+    if move claim is .Some(left) { left.release() }
+}

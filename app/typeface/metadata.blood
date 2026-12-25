@@ -1,0 +1,49 @@
+/// Font families by the number a `Font` has, and which way text runs. Port of `isRTL` and `hasRTLChars` in
+/// `packages/common/src/utils.ts`; the metrics themselves are `model`'s.
+namespace typeface
+
+/// Metrics of a `Font.family`; a family upstream doesn't know has Excalifont's.
+pub fn font_metrics(family: u32) -> model.FontMetadata { model.get_font_metadata(.BuiltIn(family)) }
+
+/// `getLineHeight`: the unitless line height of a family.
+pub fn get_line_height(family: u32) -> f64 { font_metrics(family).line_height }
+
+pub fn get_line_height_in_px(font_size: f64, line_height: f64) -> f64 { font_size * line_height }
+
+/// `getVerticalOffset`: how far below the top of a line its baseline is.
+pub fn get_vertical_offset(family: u32, font_size: f64, line_height_px: f64) -> f64 {
+    font_metrics(family).vertical_offset(font_size, line_height_px)
+}
+
+/// `getFontFamilyString`: the CSS `font-family` value, with fallbacks.
+pub fn get_font_family_string(family: model.FontFamily) -> str { model.get_font_family_string(family) }
+
+@inline
+priv fn is_rtl_char(c: u32) -> bool { c >= 0x591 && c <= 0x7FF || c >= 0xFB1D && c <= 0xFDFD || c >= 0xFE70 && c <= 0xFEFC }
+
+@inline
+priv fn is_ltr_char(c: u32) -> bool {
+    c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= 0xC0 && c <= 0x2B8 && c != 0xD7 && c != 0xF7
+        || c >= 0x300 && c <= 0x590 || c >= 0x800 && c <= 0x1FFF || c >= 0x2C00 && c <= 0xFB1C
+        || c >= 0xFDFE && c <= 0xFE6F || c >= 0xFEFD
+}
+
+/// `isRTL`: whether the first character with a direction runs right to left.
+pub fn is_rtl(text: str) -> bool { first_direction_is_rtl(text) ?? false }
+
+/// `isRTL`, or `.None` when no character has a direction.
+pub fn first_direction_is_rtl(text: str) -> Option<bool> {
+    for c in text.chars() {
+        if is_rtl_char(c) { return .Some(true) }
+        if is_ltr_char(c) { return .Some(false) }
+    }
+    .None
+}
+
+/// `hasRTLChars`
+pub fn has_rtl_chars(text: str) -> bool {
+    for c in text.chars() {
+        if is_rtl_char(c) { return true }
+    }
+    false
+}

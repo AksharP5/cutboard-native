@@ -1,0 +1,32 @@
+/// Elements described in part against `oracle/text-skeletons.ts`.
+namespace shape
+
+test "descriptions become the elements upstream makes of them" {
+    provide { std.sys.SystemFs } {
+        let cases = read_fixture("skeletons")?
+        let fonts = open_test_fonts()?
+        defer fonts.close()
+        let r = Report {}
+        let refused: u64 = 0
+        for i in 0..cases.len() {
+            let c = nth(cases, i)?
+            let skeletons = read_skeletons(at(c, "skeletons")?.encode())?
+            let env = model.Env.for_tests(1)
+            let outcome = try convert_to_excalidraw_elements(skeletons, mut env, mut fonts, flag_of(at(c, "regenerateIds")?))
+            let is_refused = c.get_view("error").is_some()
+            r.same("scene $i refused", outcome.is_err(), is_refused)
+            if is_refused { refused += 1 }
+            let .Ok(elements) = move outcome else { continue }
+            if is_refused { continue }
+            let want = at(c, "elements")?
+            r.same("scene $i count", elements.len(), want.len())
+            for k in 0..std.num.min<u64>(want.len(), elements.len()) {
+                let blank = model.Element { ty: elements[k].ty, simulate_pressure: elements[k].simulate_pressure, seed: elements[k].seed }
+                r.same_element("scene $i", elements[k], blank, .Some(nth(want, k)?), WIDTH_SLACK)
+            }
+        }
+        r.verify()
+        assert cases.len() == 293
+        assert refused > 0
+    }
+}

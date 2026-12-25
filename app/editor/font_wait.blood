@@ -1,0 +1,44 @@
+/// Text that comes in before the fonts for its characters are found would be stored as wide as the boxes of missing
+/// characters. The editor can't look for fonts, so whoever gives it events has it look at each one first.
+namespace editor
+
+/// Whether an event has to wait until `fonts` has the answer to what it is still looking for, and every later event
+/// with it. Notes for `Fonts.take_missing` what the event brings.
+pub fn Editor.waits_for_fonts(mut e: Editor, event: Event) -> bool {
+    match event {
+        .Text { text } => e.fonts.look_for(text)
+        .Compose(composition) => e.fonts.look_for(composition.text)
+        .Drop(drop) => {
+            let waits = e.fonts.look_for(drop.text)
+            look_in_files(mut e, drop.files) || waits
+        }
+        .OpenFile(file) => look_in_files(mut e, [file.clone()])
+        .Reply(.Files { files, .. }) => look_in_files(mut e, files)
+        .Reply(.Clipboard { content, .. }) => {
+            let waits = false
+            for text in [content.text.clone(), content.html.clone(), content.elements.clone()] { if e.fonts.look_for(text) { waits = true } }
+            waits
+        }
+        // A key or a press may measure again what is selected or typed into.
+        .Key(key) => key.down && e.fonts.is_waiting() && has_rare_text(mut e)
+        .Pointer(pointer) => pointer.phase is .Down && e.fonts.is_waiting() && has_rare_text(mut e)
+        _ => false
+    }
+}
+
+/// Drawings and libraries say their texts as they are.
+priv fn look_in_files(mut e: Editor, files: [File]) -> bool {
+    let waits = false
+    for file in files {
+        if !(file.name.ends_with(".excalidraw") || file.name.ends_with(".excalidrawlib") || file.name.ends_with(".json")) { continue }
+        if (try std.text.from_utf8_slice(file.bytes)) is .Ok(text) { if e.fonts.look_for(text) { waits = true } }
+    }
+    waits
+}
+
+/// Whether a text that is selected or edited has more than the plainest characters.
+priv fn has_rare_text(mut e: Editor) -> bool {
+    let chosen = e.selection(model.SelectionOptions { include_bound_text_element: true, include_elements_in_frames: true })
+    if e.find(e.state.editing_text_element) is .Some(i) { chosen.push(i) }
+    chosen.any({ i => std.bytes.of_str(e.scene.elements[i].text).any({ b => b >= 0x80 }) })
+}

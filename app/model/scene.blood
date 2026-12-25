@@ -1,0 +1,175 @@
+/// The live document: every element in z-order including deleted ones, plus an id index. Port of
+/// `element/src/Scene.ts`. Elements are named by id or by position in `elements`; a position holds until elements are
+/// inserted, removed or reordered.
+namespace model
+
+pub struct Scene {
+    pub elements: Vec<Element> = []
+    priv by_id: Map<str, u64> = Map.new()
+    priv frame_positions: Vec<u64> = []
+    /// Bumped on every change (`sceneNonce`); renderers and caches key off it.
+    pub nonce: u64 = 0
+    /// Bumped when the set or order of elements changes, or which of them are deleted or in a frame.
+    pub structure: u64 = 0
+    /// Where new ids, nonces and timestamps come from. The editor replaces this one, which counts ids from `id0`.
+    pub env: Env = Env.for_tests(1)
+    /// Whether every index is known to be valid and in order.
+    priv indices_synced: bool = false
+}
+
+/// A scene of `elements` exactly as they are. `Scene.replace_all_elements` also repairs their indices.
+pub fn Scene.new(move elements: Vec<Element>) -> Scene {
+    let scene = Scene { elements: move elements }
+    scene.reindex()
+    scene
+}
+
+/// Call after inserting, removing or reordering `elements` directly.
+pub fn Scene.reindex(mut s: Scene) {
+    s.by_id.clear()
+    s.frame_positions.clear()
+    for i in 0..s.elements.len() {
+        s.by_id.insert(s.elements[i].id.clone(), i)
+        if s.elements[i].is_frame_like() { s.frame_positions.push(i) }
+    }
+    s.indices_synced = false
+    s.nonce += 1
+    s.structure += 1
+}
+
+/// `getElementIndex`.
+pub fn Scene.position(s: Scene, id: str) -> Option<u64> { s.by_id.lookup(id) }
+
+/// The element, deleted or not (`getElement`).
+pub fn Scene.get_any(s: Scene, id: str) -> Option<view Element> {
+    match s.by_id.lookup(id) {
+        .Some(i) => s.elements.get_view(i)
+        .None => .None
+    }
+}
+
+/// The element unless it is deleted (`getNonDeletedElement`).
+pub fn Scene.get(s: Scene, id: str) -> Option<view Element> {
+    match s.by_id.lookup(id) {
+        .Some(i) => if s.elements[i].is_deleted { .None } else { s.elements.get_view(i) }
+        .None => .None
+    }
+}
+
+/// Appends an element exactly as it is. `Scene.insert_element` also gives it an index.
+pub fn Scene.push(mut s: Scene, move e: Element) {
+    s.by_id.insert(e.id.clone(), s.elements.len())
+    if e.is_frame_like() { s.frame_positions.push(s.elements.len()) }
+    s.elements.push(move e)
+    s.indices_synced = false
+    s.nonce += 1
+    s.structure += 1
+}
+
+/// `replaceAllElements`: takes the new elements in array order and repairs their indices.
+pub fn Scene.replace_all_elements(mut s: Scene, move elements: Vec<Element>) {
+    s.elements = move elements
+    sync_invalid_indices(mut s.elements, mut s.env)
+    s.reindex()
+    s.indices_synced = true
+}
+
+/// `insertElementsAtIndex`; `.None` is the end.
+pub fn Scene.insert_elements_at_index(mut s: Scene, move elements: Vec<Element>, index: Option<u64>) {
+    if elements.is_empty() { return }
+    let at = std.num.min<u64>(index ?? s.elements.len(), s.elements.len())
+    if at == s.elements.len() && s.indices_synced && s.append_after_last(mut elements) { return }
+    let moved: Set<str> = Set.new()
+    for e in elements { moved.insert(e.id.clone()) }
+    let end = s.elements.len()
+    s.elements.append_move(move elements)
+    if at < end {
+        let order: Vec<u64> = [i for i in 0..at]
+        for i in end..s.elements.len() { order.push(i) }
+        for i in at..end { order.push(i) }
+        permute(mut s.elements, order.view_of())
+    }
+    sync_moved_indices(mut s.elements, moved, mut s.env)
+    s.replace_all_elements(std.mem.take(mut s.elements))
+}
+
+/// The usual case of `insert_elements_at_index`, without looking at the rest of the scene. Returns whether it applied.
+priv fn Scene.append_after_last(mut s: Scene, mut elements: Vec<Element>) -> bool {
+    let last: Option<str> = if s.elements.is_empty() { .None } else { s.elements[s.elements.len() - 1].index.clone() }
+    let keys = generate_n_keys_between(last, .None, elements.len()) ?? { return false }
+    let from = std.mem.take(mut elements)
+    let i: u64 = 0
+    for e in move from {
+        let added = move e
+        mutate_element(mut added, ElementUpdate { index: .Some(.Some(keys[i].clone())) }, mut s.env)
+        s.push(move added)
+        i += 1
+    }
+    s.indices_synced = true
+    true
+}
+
+/// `insertElement`: on top of everything else. Constant time once the scene's indices are in order.
+pub fn Scene.insert_element(mut s: Scene, move e: Element) { s.insert_elements_at_index([move e], .None) }
+
+/// `mutateElement`, apart from routing elbow arrows (see `mutate_element`). Returns whether the element changed.
+pub fn Scene.mutate(mut s: Scene, i: u64, move update: ElementUpdate) -> bool {
+    let regroups = update.is_deleted.is_some() || update.frame_id.is_some() || update.container_id.is_some()
+    let reorders = update.index.is_some()
+    if !mutate_element(mut s.elements[i], move update, mut s.env) { return false }
+    s.nonce += 1
+    if regroups { s.structure += 1 }
+    if reorders { s.indices_synced = false }
+    true
+}
+
+/// Records that `elements[i]` was written to directly: bumps its version, nonce and timestamp. After changing
+/// `is_deleted`, `frame_id` or `container_id` this way, also call `Scene.trigger_restructure`.
+pub fn Scene.touch(mut s: Scene, i: u64) {
+    bump_version(mut s.elements[i], mut s.env)
+    s.nonce += 1
+}
+
+/// `triggerUpdate`: something outside the elements' versions changed what they look like.
+pub fn Scene.trigger_update(mut s: Scene) { s.nonce += 1 }
+
+pub fn Scene.trigger_restructure(mut s: Scene) {
+    s.nonce += 1
+    s.structure += 1
+}
+
+/// `getFramesIncludingDeleted`, as positions.
+pub fn Scene.frames(s: Scene) -> [u64] { s.frame_positions.view_of() }
+
+/// `getNonDeletedFramesLikes`, as positions.
+pub fn Scene.get_non_deleted_frames_likes(s: Scene) -> Vec<u64> {
+    [i for i in s.frame_positions if !s.elements[i].is_deleted]
+}
+
+/// `getContainerElement`, deleted or not.
+pub fn Scene.get_container_element(s: Scene, e: Element) -> Option<view Element> {
+    if e.container_id is .Some(id) { s.get_any(id) } else { .None }
+}
+
+/// `getBoundTextElement`, deleted or not.
+pub fn Scene.get_bound_text_element(s: Scene, e: Element) -> Option<view Element> {
+    if get_bound_text_element_id(e) is .Some(id) { s.get_any(id) } else { .None }
+}
+
+/// `getElementsFromId`: the element with this id, or the members of the group with it. Deleted ones are left out.
+pub fn Scene.get_elements_from_id(s: Scene, id: str) -> Vec<u64> {
+    if s.by_id.lookup(id) is .Some(i) {
+        if !s.elements[i].is_deleted { return [i] }
+    }
+    [i for i in 0..s.elements.len() if !s.elements[i].is_deleted && s.elements[i].group_ids.contains(id)]
+}
+
+test "scene finds live elements by id and hides deleted ones" {
+    let s = Scene.new([Element { id: "a" }, Element { id: "b", is_deleted: true }])
+    s.push(Element { id: "c", ty: .Text, text: "hi" })
+    assert s.get("a").is_some() && s.get("b").is_none() && s.get_any("b").is_some()
+    assert (if s.get("c") is .Some(e) { e.text.len() } else { 0 }) == 2
+    let at = s.position("a") ?? 99
+    s.elements[at].x = 12.0
+    assert s.elements[0].x == 12.0
+}

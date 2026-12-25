@@ -1,0 +1,181 @@
+/// The library: adding the selection to it, putting its items on the canvas, and its files. Port of `data/library.ts`,
+/// `actions/actionAddToLibrary.ts` and what `components/LibraryMenu*.tsx` do with it. It is kept by the outside, which
+/// gets it whole with `Request.StoreLibrary` after every change and gives it back with `LibraryEdit.Restore`.
+namespace editor
+
+/// What a person does in the library menu.
+pub enum LibraryEdit {
+    /// The library as it was stored.
+    Restore { text: str }
+    /// Puts items in the middle of the canvas.
+    Insert { ids: Vec<str> }
+    Remove { ids: Vec<str> }
+    /// Adds the items of a file, which is asked for.
+    Open
+    /// Saves these items to a file, or all when there are none.
+    Save { ids: Vec<str> }
+    Clear
+}
+
+/// `AddToLibrary`: the selection becomes the first item.
+pub fn action_library(mut e: Editor, move action: Action) -> ActionResult {
+    let selected = e.selection(model.SelectionOptions { include_bound_text_element: true, include_elements_in_frames: true })
+    for (ty, name) in [(model.ElementType.Iframe, "iframe"), (model.ElementType.Embeddable, "embeddable"), (model.ElementType.Image, "image")] {
+        if selected.any({ i => e.scene.elements[i].ty == ty }) {
+            e.state.error_message = .Some("errors.libraryElementTypeError.$name")
+            return .Done(.Eventually)
+        }
+    }
+    let items: Vec<model.LibraryItem> = [model.LibraryItem { id: e.scene.env.random_id(), created: e.now, elements: [e.scene.elements[i].clone() for i in selected] }]
+    items.append_move(std.mem.take(mut e.library))
+    e.library = move items
+    store_library(mut e)
+    e.toast(model.Toast { message: "toast.addedToLibrary" })
+    .Done(.Eventually)
+}
+
+priv fn store_library(mut e: Editor) { e.request(.StoreLibrary { text: model.serialize_library_as_json(e.library, model.EXPORT_SOURCE) }) }
+
+priv fn on_library_edit(mut e: Editor, move edit: LibraryEdit) {
+    match move edit {
+        .Restore { text } => {
+            if (try model.read_library(text, .Unpublished)) is .Ok(library) {
+                e.library = shape.restore_library_items(library.items.clone(), mut e.scene.env, mut e.fonts)
+            } else if text != "" {
+                e.state.error_message = .Some("errors.importLibraryError")
+            }
+        }
+        .Insert { ids } => {
+            let items = [item.clone() for item in e.library if ids.contains(item.id)]
+            insert_library_items(mut e, move items, .Center)
+        }
+        .Remove { ids } => {
+            e.library.retain { item => !ids.contains(item.id) }
+            store_library(mut e)
+        }
+        .Open => {
+            let id = e.next_id()
+            e.request(.OpenFiles { id, purpose: .Library })
+        }
+        .Save { ids } => save_library(mut e, ids)
+        .Clear => {
+            e.library.clear()
+            store_library(mut e)
+        }
+    }
+}
+
+/// `saveLibraryAsJSON`.
+priv fn save_library(mut e: Editor, ids: Vec<str>) {
+    let items = [item.clone() for item in e.library if ids.is_empty() || ids.contains(item.id)]
+    let job = e.file_job(.SaveLibrary)
+    job.bytes = bytes_of(model.serialize_library_as_json(items, model.EXPORT_SOURCE))
+    job.extension = "excalidrawlib"
+    ask_save_path(mut e, move job, "library.excalidrawlib")
+}
+
+/// The file chosen for `LibraryEdit.Open`.
+priv fn on_library_chosen(mut e: Editor, files: [File]) {
+    if files.is_empty() { return }
+    open_library_menu(mut e)
+    let read = try read_drawing_file(files[0])
+    if move read is .Ok(.Library(library)) {
+        merge_into_library(mut e, library.items.clone())
+    } else {
+        e.state.error_message = .Some("errors.importLibraryError")
+    }
+}
+
+priv fn open_library_menu(mut e: Editor) {
+    e.state.open_sidebar = .Some(model.OpenSidebar { tab: .Some(.Library) })
+}
+
+/// `updateLibrary` with `merge`: items that are not there yet come first (`mergeLibraryItems`).
+priv fn merge_into_library(mut e: Editor, move items: Vec<model.LibraryItem>) {
+    let merged: Vec<model.LibraryItem> = []
+    for item in shape.restore_library_items(move items, mut e.scene.env, mut e.fonts) {
+        if !e.library.any({ kept => is_same_item(kept, item) }) { merged.push(item.clone()) }
+    }
+    if merged.is_empty() { return }
+    merged.append_move(std.mem.take(mut e.library))
+    e.library = move merged
+    store_library(mut e)
+}
+
+/// `isUniqueItem`, the other way round: the same elements at the same version, in the same order.
+priv fn is_same_item(a: model.LibraryItem, b: model.LibraryItem) -> bool {
+    if a.elements.len() != b.elements.len() { return false }
+    for i in 0..a.elements.len() {
+        if a.elements[i].id != b.elements[i].id || a.elements[i].version_nonce != b.elements[i].version_nonce { return false }
+    }
+    true
+}
+
+/// Puts copies of the items on the canvas, side by side. Each is copied by itself, so that items with the same ids do
+/// not get mixed up.
+priv fn insert_library_items(mut e: Editor, move items: Vec<model.LibraryItem>, at: InsertAt) {
+    if items.is_empty() { return }
+    let copies: Vec<model.Scene> = []
+    for item in mut items {
+        let source = model.Scene.new(std.mem.take(mut item.elements))
+        std.mem.swap(mut source.env, mut e.scene.env)
+        let made = shape.duplicate_elements(mut source, .Everything { preserve_frame_children_order: true }, true).copies
+        std.mem.swap(mut source.env, mut e.scene.env)
+        copies.push(model.Scene.new(std.mem.take(mut made.elements)))
+    }
+    e.insert_elements(on_square_grid(move copies), model.Files.new(), InsertOptions { at })
+}
+
+priv const LIBRARY_GRID_PADDING: f64 = 50.0
+
+/// `distributeLibraryItemsOnSquareGrid`: every item in the middle of a cell as wide as its column and as high as its row.
+priv fn on_square_grid(move items: Vec<model.Scene>) -> Vec<model.Element> {
+    let columns = std.f64.ceil(items.len().to_f64().sqrt()).to_u64()
+    let widths: Vec<f64> = [0.0 for _ in 0..columns]
+    let heights: Vec<f64> = [0.0 for _ in 0..items.len() / columns + 1]
+    let boxes: Vec<geo.Bounds> = []
+    for i in 0..items.len() {
+        let everything = [k for k in 0..items[i].elements.len()]
+        let b = shape.get_common_bounds(items[i], everything)
+        widths[i % columns] = geo.js.max(widths[i % columns], b.x2 - b.x1)
+        heights[i / columns] = geo.js.max(heights[i / columns], b.y2 - b.y1)
+        boxes.push(b)
+    }
+    let out: Vec<model.Element> = []
+    let left: f64 = 0.0
+    let top: f64 = 0.0
+    for i in 0..items.len() {
+        let column = i % columns
+        let row = i / columns
+        if i > 0 && column == 0 {
+            top += heights[row - 1] + LIBRARY_GRID_PADDING
+            left = 0.0
+        }
+        let b = boxes[i]
+        let dx = (widths[column] - (b.x2 - b.x1)) / 2.0
+        let dy = (heights[row] - (b.y2 - b.y1)) / 2.0
+        for x in move std.mem.take(mut items[i].elements) {
+            let placed = move x
+            placed.x = placed.x + left + dx - b.x1
+            placed.y = placed.y + top + dy - b.y1
+            out.push(move placed)
+        }
+        left += widths[column] + LIBRARY_GRID_PADDING
+    }
+    out
+}
+
+/// Items dragged out of the menu, or a library that another program put on the drag.
+priv fn drop_library(mut e: Editor, drop: Drop) {
+    let place: InsertAt = .Window(geo.pt(drop.x, drop.y))
+    if drop.library_items.len() > 0 {
+        let items = [item.clone() for item in e.library if drop.library_items.contains(item.id)]
+        insert_library_items(mut e, move items, place)
+        return
+    }
+    if (try model.read_library(drop.library, .Unpublished)) is .Ok(library) {
+        insert_library_items(mut e, shape.restore_library_items(library.items.clone(), mut e.scene.env, mut e.fonts), place)
+    } else {
+        e.state.error_message = .Some("Invalid library")
+    }
+}

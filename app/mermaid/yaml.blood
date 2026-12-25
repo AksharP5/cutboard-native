@@ -1,0 +1,534 @@
+/// Port of Pele's `util/yaml.ts`: the YAML Mermaid reads with js-yaml's JSON schema, that is block and flow collections,
+/// quoted and plain scalars, and block scalars.
+namespace mermaid
+
+/// `incomplete` marks a quoted scalar or flow collection that runs past the text read so far.
+pub struct YamlFault { pub message: str, priv incomplete: bool = false }
+
+const YAML_DEPTH: u64 = 64
+
+struct YamlReader { lines: Vec<str>, i: u64 = 0 }
+
+fn YamlReader.skip_blank(mut r: YamlReader) {
+    while r.i < r.lines.len() {
+        let t = trim_view(r.lines[r.i])
+        if !t.is_empty() && !t.starts_with("#") && t != "---" { break }
+        r.i += 1
+    }
+}
+
+fn YamlReader.indent(r: YamlReader) -> u64 fails { YamlFault } {
+    let line: [u8] = r.lines[r.i]
+    let k: u64 = 0
+    while at(line, k) == ' ' { k += 1 }
+    if at(line, k) == '\t' { fail YamlFault { message: "YAML: tabs are not allowed for indentation" } }
+    k
+}
+
+priv fn yaml_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+@derive(Copy)
+struct YamlKey { end: u64, len: u64 }
+
+/// Splits `key: rest` at the start of a line: where the raw key ends and where the value starts.
+priv fn split_key(line: str) -> Option<YamlKey> {
+    let b: [u8] = line
+    if b.len() == 0 { return .None }
+    let first = b[0]
+    let end: u64 = 0
+    let colon: u64 = 0
+    if first == '"' || first == '\'' {
+        let i: u64 = 1
+        while true {
+            if i >= b.len() { return .None }
+            if first == '"' && b[i] == '\\' {
+                i += 2
+            } else if b[i] == first {
+                if first == '"' || at(b, i + 1) != '\'' { break }
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+        end = i + 1
+        colon = end
+        while yaml_blank(at(b, colon)) { colon += 1 }
+        if at(b, colon) != ':' { return .None }
+    } else {
+        if is_space(b, 0) || "#:,[]{}&*!|>'\"%@`".contains(line[..char_len(b, 0)]) { return .None }
+        if first == '-' && (b.len() < 2 || yaml_blank(b[1]) || b[1] == ':' || b[1] == '#') { return .None }
+        colon = char_len(b, 0)
+        while colon < b.len() && b[colon] != ':' && b[colon] != '#' { colon += 1 }
+        if at(b, colon) != ':' { return .None }
+        end = colon
+        while yaml_blank(b[end - 1]) { end -= 1 }
+    }
+    let len = colon + 1
+    if len < b.len() && !yaml_blank(b[len]) { return .None }
+    while yaml_blank(at(b, len)) { len += 1 }
+    .Some(YamlKey { end, len })
+}
+
+/// `[-+]?` and digits in a base, after `0x`, `0o` or `0b`.
+priv fn yaml_based(b: [u8], from: u64) -> bool {
+    if at(b, from) != '0' || b.len() < from + 3 { return false }
+    for i in from + 2..b.len() {
+        let c = b[i]
+        let ok = match b[from + 1] {
+            'x' => is_hex(c)
+            'o' => c >= '0' && c <= '7'
+            'b' => c == '0' || c == '1'
+            _ => false
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn yaml_decimal(b: [u8], from: u64) -> bool {
+    let i = from
+    if is_digit(at(b, i)) {
+        while is_digit(at(b, i)) { i += 1 }
+        if at(b, i) == '.' { i += 1 }
+    } else {
+        if at(b, i) != '.' || !is_digit(at(b, i + 1)) { return false }
+        i += 1
+    }
+    while is_digit(at(b, i)) { i += 1 }
+    if at(b, i) == 'e' || at(b, i) == 'E' {
+        i += 1
+        if at(b, i) == '-' || at(b, i) == '+' { i += 1 }
+        if !is_digit(at(b, i)) { return false }
+        while is_digit(at(b, i)) { i += 1 }
+    }
+    i == b.len()
+}
+
+priv fn yaml_scalar(raw: str) -> Conf {
+    let s = trim(raw)
+    match s {
+        "" | "~" | "null" | "Null" | "NULL" => return .Null
+        "true" | "True" | "TRUE" => return .Bool(true)
+        "false" | "False" | "FALSE" => return .Bool(false)
+        _ => {}
+    }
+    let b: [u8] = s
+    let signed = b[0] == '-' || b[0] == '+'
+    if !signed && b[0] != '.' && !is_digit(b[0]) { return .Text(s.clone()) }
+    let from: u64 = if signed { 1 } else { 0 }
+    if yaml_decimal(b, from) { return .Number(to_number(s)) }
+    if yaml_based(b, from) {
+        let v = to_number(s[from..])
+        return .Number(if b[0] == '-' { -v } else { v })
+    }
+    match s[from..] {
+        ".inf" | ".Inf" | ".INF" => return .Number(if b[0] == '-' { std.f64.NEG_INFINITY } else { std.f64.INFINITY })
+        ".nan" | ".NaN" | ".NAN" => if !signed { return .Number(std.f64.NAN) }
+        _ => {}
+    }
+    .Text(s.clone())
+}
+
+/// Folds the line breaks of a scalar: blanks around a break go, one break becomes a space, and each further break stays.
+priv fn yaml_fold(text: str) -> str {
+    if !text.contains("\n") { return text[..].clone() }
+    let lines = split(text, "\n")
+    let out = ""
+    let breaks: u64 = 0
+    for i in 0..lines.len() {
+        let line: [u8] = lines[i]
+        let from: u64 = 0
+        let to = line.len()
+        if i > 0 { while from < to && is_blank(line[from]) { from += 1 } }
+        if i + 1 < lines.len() { while to > from && is_blank(line[to - 1]) { to -= 1 } }
+        if i > 0 { breaks += 1 }
+        if from == to { continue }
+        out.push(if breaks == 1 { " " } else { repeat("\n", breaks.saturating_sub(1)) })
+        breaks = 0
+        out.push(lines[i][from..to])
+    }
+    out.push(if breaks == 1 { " " } else { repeat("\n", breaks.saturating_sub(1)) })
+    out
+}
+
+priv fn unquote_double(body: str) -> str fails { YamlFault } {
+    if !body.contains("\\") { return yaml_fold(body) }
+    let s = yaml_fold(rx("\\\\\\n[ \\t]*").replace_all(body, ""))
+    let b: [u8] = s
+    let out = ""
+    let i: u64 = 0
+    while i < b.len() {
+        let len = char_len(b, i)
+        if b[i] != '\\' {
+            out.push(s[i..i + len])
+            i += len
+            continue
+        }
+        i += 1
+        let e = at(b, i)
+        i += 1
+        let digits: u64 = match e {
+            'x' => 2
+            'u' => 4
+            'U' => 8
+            _ => 0
+        }
+        if digits > 0 {
+            let code: u32 = 0
+            for k in 0..digits {
+                let c = at(b, i + k)
+                if !is_hex(c) { fail YamlFault { message: "Invalid code point NaN" } }
+                code = code * 16 + (if c <= '9' { c - '0' } else { (c | 32) - 'a' + 10 }).to_u32()
+            }
+            std.text.push_scalar(mut out, code)
+            i += digits
+            continue
+        }
+        out.push(match e {
+            '0' => "\0"
+            'a' => "\u{7}"
+            'b' => "\u{8}"
+            't' => "\t"
+            'n' => "\n"
+            'v' => "\u{b}"
+            'f' => "\u{c}"
+            'r' => "\r"
+            'e' => "\u{1b}"
+            ' ' => " "
+            '"' => "\""
+            '/' => "/"
+            '\\' => "\\"
+            'N' => "\u{85}"
+            '_' => "\u{a0}"
+            'L' => "\u{2028}"
+            'P' => "\u{2029}"
+            _ => fail YamlFault { message: "YAML: unknown escape sequence" }
+        })
+    }
+    out
+}
+
+/// White space and comments.
+priv fn yaml_skip(b: [u8], from: u64) -> u64 {
+    let pos = from
+    while pos < b.len() {
+        if yaml_blank(b[pos]) {
+            pos += 1
+        } else if b[pos] == '#' && (pos == 0 || space_before(b, pos)) {
+            while pos < b.len() && b[pos] != '\n' { pos += 1 }
+        } else {
+            break
+        }
+    }
+    pos
+}
+
+/// Whether the character that ends at `i` is white space.
+pub fn space_before(b: [u8], i: u64) -> bool {
+    let k = i - 1
+    while b[k] & 0xc0 == 0x80 { k -= 1 }
+    is_space(b, k)
+}
+
+/// Entries of a flow collection are separated by exactly one comma, as js-yaml requires.
+priv fn entry_start(c: u8, separated: bool) fails { YamlFault } {
+    if !separated { fail YamlFault { message: "YAML: missed comma between flow collection entries" } }
+    if c == ',' { fail YamlFault { message: "YAML: expected the node content, but found ','" } }
+}
+
+priv fn unfinished(what: str) -> YamlFault {
+    YamlFault { message: "YAML: unexpected end of the stream within a $what", incomplete: true }
+}
+
+/// Parses a flow value that starts at `pos`, which is moved past it.
+priv fn yaml_flow(s: str, mut pos: u64, stops: str, depth: u64) -> Conf fails { YamlFault } {
+    if depth > YAML_DEPTH { fail YamlFault { message: "YAML: nesting is too deep" } }
+    let b: [u8] = s
+    pos = yaml_skip(b, pos)
+    let ch = at(b, pos)
+    if ch == '{' || ch == '[' {
+        let close: u8 = if ch == '{' { '}' } else { ']' }
+        let map = Conf.empty()
+        let list: Vec<Conf> = []
+        pos += 1
+        let separated = true
+        while true {
+            pos = yaml_skip(b, pos)
+            if pos >= b.len() { fail unfinished("flow collection") }
+            if b[pos] == close {
+                pos += 1
+                return if ch == '{' { map } else { .List(move list) }
+            }
+            entry_start(b[pos], separated)?
+            if ch == '{' {
+                let key = yaml_flow(s, mut pos, ":,}", depth + 1)?
+                pos = yaml_skip(b, pos)
+                let value = Conf.Null
+                if at(b, pos) == ':' {
+                    pos += 1
+                    value = yaml_flow(s, mut pos, ",}", depth + 1)?
+                }
+                map.set(key.show(), move value)
+            } else {
+                list.push(yaml_flow(s, mut pos, ",]", depth + 1)?)
+            }
+            pos = yaml_skip(b, pos)
+            separated = at(b, pos) == ','
+            if separated { pos += 1 }
+        }
+    }
+    if ch == '"' {
+        let end = pos + 1
+        while end < b.len() && b[end] != '"' { end += if b[end] == '\\' { 1 + char_len(b, end + 1) } else { 1 } }
+        if end >= b.len() { fail unfinished("double quoted scalar") }
+        let body = unquote_double(s[pos + 1..end].clone())?
+        pos = end + 1
+        return .Text(move body)
+    }
+    if ch == '\'' {
+        let end = pos + 1
+        while end < b.len() {
+            if b[end] == '\'' {
+                if at(b, end + 1) != '\'' { break }
+                end += 1
+            }
+            end += 1
+        }
+        if end >= b.len() { fail unfinished("single quoted scalar") }
+        let body = yaml_fold(s[pos + 1..end].clone()).replace("''", "'")
+        pos = end + 1
+        return .Text(move body)
+    }
+    let start = pos
+    let end = pos
+    let stop: [u8] = stops
+    while end < b.len() {
+        let c = b[end]
+        if has_byte(stop, c) && (c != ':' || end + 1 >= b.len() || is_space(b, end + 1) || flow_mark(b[end + 1])) { break }
+        if c == '#' && end > start && space_before(b, end) {
+            pos = index_or_end(s, "\n", end)
+            return yaml_scalar(yaml_fold(trim(s[start..end])))
+        }
+        end += 1
+    }
+    pos = end
+    yaml_scalar(yaml_fold(trim(s[start..end])))
+}
+
+priv fn flow_mark(c: u8) -> bool { c == ',' || c == '[' || c == ']' || c == '{' || c == '}' }
+
+priv fn strip_comment(s: str) -> view str {
+    let b: [u8] = s
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if quote != 0 {
+            if c == '\\' && quote == '"' { i += 1 } else if c == quote { quote = 0 }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '#' && (i == 0 || is_blank(b[i - 1])) {
+            return s[0..i]
+        }
+        i += 1
+    }
+    s
+}
+
+priv fn leading(line: str) -> u64 { skip_space(line, 0) }
+
+priv fn block_scalar(mut r: YamlReader, header: str, parent: i64) -> str {
+    let h: [u8] = header
+    let folded = h[0] == '>'
+    let chomp: u8 = if header.contains("-") { '-' } else if header.contains("+") { '+' } else { 0 }
+    let indent: i64 = -1
+    for c in h {
+        if c >= '1' && c <= '9' {
+            indent = parent + (c - '0').to_i64()
+            break
+        }
+    }
+    let out: Vec<str> = []
+    while r.i < r.lines.len() {
+        if is_blank_text(r.lines[r.i]) {
+            out.push("")
+            r.i += 1
+            continue
+        }
+        let k = leading(r.lines[r.i]).to_i64()
+        if indent == -1 {
+            if k <= parent { break }
+            indent = k
+        }
+        if k < indent { break }
+        out.push(r.lines[r.i][std.num.max<i64>(indent, 0).to_u64()..].clone())
+        r.i += 1
+    }
+    let trailing: u64 = 0
+    while !out.is_empty() && out[out.len() - 1].is_empty() {
+        out.truncate(out.len() - 1)
+        trailing += 1
+    }
+    if out.is_empty() { return if chomp == '+' { repeat("\n", trailing) } else { "" } }
+    let text = ""
+    if folded {
+        for i in 0..out.len() {
+            if i > 0 {
+                if out[i].is_empty() {
+                    text.push("\n")
+                } else if !out[i - 1].is_empty() {
+                    text.push(if is_blank(at(out[i - 1], 0)) || is_blank(at(out[i], 0)) { "\n" } else { " " })
+                }
+            }
+            text.push(out[i])
+        }
+    } else {
+        text = join(out, "\n")
+    }
+    if chomp == '-' { return text }
+    text.push(if chomp == '+' { repeat("\n", trailing + 1) } else { "\n" })
+    text
+}
+
+priv fn inline_value(mut r: YamlReader, rest: str, indent: i64) -> Conf fails { YamlFault } {
+    let first = at(rest, 0)
+    if (first == '|' || first == '>') && rx("^[|>][-+0-9]*\\s*(?:#.*)?$").test(rest) { return .Text(block_scalar(mut r, rest, indent)) }
+    if first == '{' || first == '[' || first == '"' || first == '\'' {
+        // The value may go on over later lines, which are read in growing batches until it closes.
+        let start = r.i
+        let text = rest.clone()
+        let taken: u64 = 0
+        let batch: u64 = 1
+        while true {
+            let end: u64 = 0
+            let got = try yaml_flow(text, mut end, "", 0)
+            match move got {
+                .Ok(value) => {
+                    let used: u64 = 0
+                    let bytes: [u8] = text
+                    for k in 0..std.num.min<u64>(end, bytes.len()) { if bytes[k] == '\n' { used += 1 } }
+                    if !is_blank_text(strip_comment(text[end..index_or_end(text, "\n", end)])) {
+                        fail YamlFault { message: "YAML: unexpected content after a value" }
+                    }
+                    r.i = start + used
+                    return value
+                }
+                .Err(e) => {
+                    if !e.incomplete || start + taken >= r.lines.len() { fail YamlFault { message: e.message.clone() } }
+                    let stop = std.num.min<u64>(start + taken + batch, r.lines.len())
+                    for k in start + taken..stop {
+                        text.push("\n")
+                        text.push(r.lines[k])
+                    }
+                    taken = stop - start
+                    batch *= 2
+                }
+            }
+        }
+    }
+    let text = trim(strip_comment(rest))
+    while r.i < r.lines.len() {
+        if is_blank_text(r.lines[r.i]) {
+            let j = r.i
+            while j < r.lines.len() && is_blank_text(r.lines[j]) { j += 1 }
+            if j >= r.lines.len() || leading(r.lines[j]).to_i64() <= indent { break }
+            text.push(repeat("\n", j - r.i))
+            r.i = j
+            continue
+        }
+        if leading(r.lines[r.i]).to_i64() <= indent { break }
+        if !text.ends_with("\n") { text.push(" ") }
+        text.push(trim_view(strip_comment(r.lines[r.i])))
+        r.i += 1
+    }
+    yaml_scalar(text)
+}
+
+priv fn is_item(line: str) -> bool { line == "-" || line.starts_with("- ") }
+
+priv fn yaml_block(mut r: YamlReader, min_indent: u64, depth: u64) -> Conf fails { YamlFault } {
+    if depth > YAML_DEPTH { fail YamlFault { message: "YAML: nesting is too deep" } }
+    r.skip_blank()
+    if r.i >= r.lines.len() { return .Null }
+    let indent = r.indent()?
+    if indent < min_indent { return .Null }
+    let line = r.lines[r.i][indent..].clone()
+    if is_item(line) {
+        let out: Vec<Conf> = []
+        while r.i < r.lines.len() {
+            r.skip_blank()
+            if r.i >= r.lines.len() || r.indent()? != indent { break }
+            let cur = r.lines[r.i][indent..].clone()
+            if !is_item(cur) { break }
+            let rest: view str = cur[1..]
+            let pad = leading(rest) + 1
+            let body = trim(strip_comment(rest))
+            if body.is_empty() {
+                r.i += 1
+                out.push(yaml_block(mut r, indent + 1, depth + 1)?)
+            } else if split_key(body) is .Some(_) {
+                let moved = repeat(" ", indent + pad)
+                moved.push(rest[leading(rest)..])
+                r.lines[r.i] = move moved
+                out.push(yaml_block(mut r, indent + pad, depth + 1)?)
+            } else {
+                r.i += 1
+                out.push(inline_value(mut r, trim_view(rest), indent.to_i64())?)
+            }
+        }
+        return .List(move out)
+    }
+    if split_key(line) is .None {
+        r.i += 1
+        return inline_value(mut r, trim_view(line), indent.to_i64() - 1)?
+    }
+    let out = Conf.empty()
+    while r.i < r.lines.len() {
+        r.skip_blank()
+        if r.i >= r.lines.len() { break }
+        let k = r.indent()?
+        if k < indent { break }
+        if k > indent { fail YamlFault { message: "YAML: bad indentation of a mapping entry" } }
+        let cur = r.lines[r.i][indent..].clone()
+        let .Some(km) = split_key(cur) else { fail YamlFault { message: "YAML: can not read a block mapping entry" } }
+        let start: u64 = 0
+        let key = yaml_flow(cur[0..km.end], mut start, "", 0)?.show()
+        let rest: view str = cur[std.num.min<u64>(km.len, cur.len())..]
+        r.i += 1
+        if !is_blank_text(strip_comment(rest)) {
+            out.set(key, inline_value(mut r, trim_view(rest), indent.to_i64())?)
+            continue
+        }
+        r.skip_blank()
+        let value = Conf.Null
+        if r.i < r.lines.len() {
+            let next = r.indent()?
+            let seq = is_item(r.lines[r.i][next..])
+            if next > indent || seq && next == indent { value = yaml_block(mut r, if seq { indent } else { indent + 1 }, depth + 1)? }
+        }
+        out.set(key, move value)
+    }
+    out
+}
+
+pub fn parse_yaml(src: str) -> Conf fails { YamlFault } {
+    let trimmed = trim_view(src)
+    if trimmed.starts_with("{") || trimmed.starts_with("[") {
+        let end: u64 = 0
+        let value = yaml_flow(trimmed, mut end, "", 0)?
+        if yaml_skip(trimmed, end) == trimmed.len() { return value }
+    }
+    let r = YamlReader { lines: split(normalize_breaks(src), "\n") }
+    let value = yaml_block(mut r, 0, 0)?
+    r.skip_blank()
+    if r.i < r.lines.len() && trim_view(r.lines[r.i]) != "..." {
+        fail YamlFault { message: "YAML: end of the stream or a document separator is expected" }
+    }
+    value
+}
+
+/// Every line break as `\n`.
+pub fn normalize_breaks(text: str) -> str {
+    if !text.contains("\r") { return text[..].clone() }
+    text.replace("\r\n", "\n").replace("\r", "\n")
+}

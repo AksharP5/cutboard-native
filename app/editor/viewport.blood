@@ -1,0 +1,232 @@
+/// Moving the viewport: by the person, by the program, and back inside its constraints. Port of
+/// `components/App.viewport.ts`; the geometry is in `viewport_math.blood`.
+namespace editor
+
+pub struct ViewportMotion {
+    /// The program is taking the viewport somewhere (`activeTransition`).
+    priv transition: Option<Transition> = .None
+    priv snap_back: Option<Rubberband> = .None
+    /// Drags outside of the canvas that move the viewport, such as on the minimap (`beginGesture`).
+    priv external_gestures: u32 = 0
+}
+
+/// Time since an animation began. The first step takes none.
+@derive(Copy)
+priv struct Clock { last: Option<f64> = .None, elapsed: f64 = 0.0 }
+
+priv struct Transition { from: View, target: View, constraints: Option<model.ScrollConstraints>, duration: f64, clock: Clock = Clock {} }
+
+/// The distance past the constraints when let go, in screen pixels.
+@derive(Copy)
+priv struct Rubberband { x: f64, y: f64, clock: Clock = Clock {} }
+
+/// What `Editor.set_viewport` shows.
+pub enum ViewportTarget {
+    Area(geo.Bounds)
+    Elements(Vec<str>)
+    /// An element or a group.
+    Id(str)
+    /// A link to an element of this drawing.
+    Link(str)
+}
+
+@derive(Copy, Eq, Show)
+pub struct ViewportLock { pub scroll: bool = false, pub zoom: bool = false, pub overscroll: f64 = DEFAULT_OVERSCROLL }
+
+pub struct SetViewport {
+    pub target: ViewportTarget
+    pub fit: Fit = .ScaleDown
+    pub lock: Option<ViewportLock> = .None
+    /// In milliseconds; `.None` goes there at once.
+    pub animation: Option<f64> = .Some(DEFAULT_SCROLL_ANIMATION_DURATION)
+    pub offsets: model.Offsets = model.Offsets {}
+}
+
+pub const DEFAULT_SCROLL_ANIMATION_DURATION: f64 = 500.0
+priv const SNAP_BACK_ANIMATION_DURATION: f64 = 250.0
+priv const SCROLL_CONSTRAINTS_SNAP_BACK_DELAY: f64 = 200.0
+
+pub fn ViewportMotion.is_animating(v: ViewportMotion) -> bool { v.transition.is_some() || v.snap_back.is_some() }
+
+/// The program is moving into a locked viewport, and the person cannot pan or zoom until it is there.
+pub fn ViewportMotion.is_locked_transition_pending(v: ViewportMotion) -> bool {
+    if v.transition is .Some(t) { t.constraints.is_some() } else { false }
+}
+
+/// `getOffsets`: the canvas behind panels, with some room around the rest.
+pub fn Editor.ui_offsets(e: Editor, padding: f64 = 24.0) -> model.Offsets {
+    let i = e.ui.insets
+    model.Offsets { top: i.top + padding, right: i.right + padding, bottom: i.bottom + padding, left: i.left + padding }
+}
+
+/// `setViewport`.
+pub fn Editor.set_viewport(mut e: Editor, move options: SetViewport) {
+    let SetViewport { target, fit, lock, animation, offsets } = move options
+    let is_link = target is .Link(_)
+    let found = target_bounds(e, move target)
+    let .Some(b) = found else {
+        if is_link { e.toast(model.Toast { message: "elementLink.notFound", duration: .Some(3000.0), closable: true }) }
+        return
+    }
+    let to = e.zoom_to_fit_bounds(b, fit, offsets)
+    let constraints: Option<model.ScrollConstraints> = .None
+    if lock is .Some(l) {
+        if l.scroll || l.zoom {
+            constraints = .Some(model.ScrollConstraints {
+                x: b.x1, y: b.y1, width: b.x2 - b.x1, height: b.y2 - b.y1
+                lock_scroll: l.scroll, lock_zoom: l.zoom, zoom: to.zoom, overscroll: geo.js.max(l.overscroll, 0.0), offsets
+            })
+            to = constrain_view(to, constraints, e.state.width, e.state.height)
+        }
+    }
+    e.stop_viewport()
+    let .Some(duration) = animation else {
+        e.set_view(to)
+        e.state.scroll_constraints = move constraints
+        e.state.should_cache_ignore_zoom = false
+        return
+    }
+    e.state.scroll_constraints = .None
+    e.viewport.transition = .Some(Transition { from: e.view(), target: to, constraints: move constraints, duration })
+    step_transition(mut e)
+}
+
+/// Lifts the constraints and stops where the viewport is (`setViewport(null)`).
+pub fn Editor.release_viewport(mut e: Editor) {
+    e.stop_viewport()
+    e.state.scroll_constraints = .None
+    e.state.should_cache_ignore_zoom = false
+}
+
+priv fn Editor.stop_viewport(mut e: Editor) {
+    e.viewport.transition = .None
+    e.viewport.snap_back = .None
+    e.clear_timer(.SnapBack)
+}
+
+priv fn target_bounds(e: Editor, move target: ViewportTarget) -> Option<geo.Bounds> {
+    let elements: Vec<u64> = match move target {
+        .Area(b) => { return .Some(b) }
+        .Id(id) => e.scene.get_elements_from_id(id)
+        .Link(url) => if shape.parse_element_link_from_url(url) is .Some(id) { e.scene.get_elements_from_id(id) } else { [] }
+        .Elements(ids) => {
+            let found: Vec<u64> = []
+            for id in ids {
+                if e.scene.position(id) is .Some(i) { if !e.scene.elements[i].is_deleted { found.push(i) } }
+            }
+            found
+        }
+    }
+    if elements.is_empty() { .None } else { .Some(shape.get_common_bounds(e.scene, elements)) }
+}
+
+/// What moves the viewport. A pinch and a zoom have kept to the constraints on the zoom themselves, and a viewport
+/// that is on its way back within its constraints goes on with it through a zoom.
+@derive(Copy, Eq, Show) pub enum ViewChange { Pan, Pinch, Zoom }
+
+/// `translate`: the person moves the viewport to `to`, or tries to when there is none. `false` when the program has it.
+/// A viewport that went past its constraints returns after a while.
+pub fn Editor.translate(mut e: Editor, to: Option<View>, change: ViewChange = .Pan) -> bool {
+    if e.viewport.is_locked_transition_pending() { return false }
+    if e.viewport.transition.is_some() {
+        e.state.should_cache_ignore_zoom = false
+        e.viewport.transition = .None
+    }
+    if !(change is .Zoom) { e.viewport.snap_back = .None }
+    let .Some(v) = to else { return true }
+    let .Some(c) = e.state.scroll_constraints else {
+        e.set_view(v)
+        return true
+    }
+    let zoomed = change is .Pan && v.zoom != e.state.zoom
+    let overscroll = if zoomed { 0.0 } else { c.overscroll }
+    if overscroll > 0.0 { e.set_timer(.SnapBack, SCROLL_CONSTRAINTS_SNAP_BACK_DELAY) }
+    e.set_view(e.constrained(v, overscroll))
+    true
+}
+
+/// `constrain`.
+pub fn Editor.constrain_viewport(mut e: Editor) { e.set_view(e.constrained(e.view())) }
+
+/// `beginGesture`: something outside of the canvas starts to drag the viewport. Ends with `end_viewport_gesture`.
+pub fn Editor.begin_viewport_gesture(mut e: Editor) {
+    e.viewport.external_gestures += 1
+    e.viewport.snap_back = .None
+}
+
+pub fn Editor.end_viewport_gesture(mut e: Editor) {
+    if e.viewport.external_gestures > 0 { e.viewport.external_gestures -= 1 }
+    e.release_overscroll()
+}
+
+/// `releaseOverscroll`.
+pub fn Editor.release_overscroll(mut e: Editor) {
+    if e.state.scroll_constraints.is_none() { return }
+    e.clear_timer(.SnapBack)
+    snap_back(mut e)
+}
+
+priv fn snap_back(mut e: Editor) {
+    if e.touch.pointers.len() >= 2 || e.pan.is_active() || e.viewport.external_gestures > 0 { return }
+    let now = e.view()
+    let resting = e.constrained(now)
+    if resting == now || e.viewport.transition.is_some() || e.viewport.snap_back.is_some() { return }
+    e.viewport.snap_back = .Some(Rubberband { x: (now.scroll_x - resting.scroll_x) * now.zoom, y: (now.scroll_y - resting.scroll_y) * now.zoom })
+    step_snap_back(mut e)
+}
+
+priv fn animate_viewport(mut e: Editor) {
+    advance_viewport(mut e)
+    if e.viewport.transition.is_some() { step_transition(mut e) }
+    if e.viewport.snap_back.is_some() { step_snap_back(mut e) }
+}
+
+priv fn advance_viewport(mut e: Editor) {
+    let now = e.now
+    if std.mem.take(mut e.viewport.transition) is .Some(t) {
+        t.clock.advance(now)
+        e.viewport.transition = .Some(move t)
+    }
+    if std.mem.take(mut e.viewport.snap_back) is .Some(s) {
+        let moving = s
+        moving.clock.advance(now)
+        e.viewport.snap_back = .Some(moving)
+    }
+}
+
+priv fn Clock.advance(mut c: Clock, now: f64) {
+    if c.last is .Some(last) { c.elapsed += now - last }
+    c.last = .Some(now)
+}
+
+priv fn progress(elapsed: f64, duration: f64) -> f64 { geo.js.min(elapsed / duration, 1.0) }
+
+priv fn step_transition(mut e: Editor) {
+    let .Some(t) = std.mem.take(mut e.viewport.transition) else { return }
+    let at = progress(t.clock.elapsed, t.duration)
+    if at < 1.0 {
+        e.set_view(interpolate(t.from, t.target, geo.ease_out(geo.clamp(at, 0.0, 1.0))))
+        e.state.should_cache_ignore_zoom = true
+        e.viewport.transition = .Some(move t)
+        return
+    }
+    let Transition { target, constraints, .. } = move t
+    e.set_view(target)
+    e.state.scroll_constraints = move constraints
+    e.state.should_cache_ignore_zoom = false
+}
+
+priv fn step_snap_back(mut e: Editor) {
+    let .Some(s) = e.viewport.snap_back else { return }
+    let at = progress(s.clock.elapsed, SNAP_BACK_ANIMATION_DURATION)
+    let remaining = 1.0 - geo.ease_out(geo.clamp(at, 0.0, 1.0))
+    if e.state.scroll_constraints.is_some() {
+        let resting = e.constrained(e.view())
+        e.set_view(View {
+            scroll_x: resting.scroll_x + s.x * remaining / resting.zoom
+            scroll_y: resting.scroll_y + s.y * remaining / resting.zoom
+            zoom: resting.zoom
+        })
+    }
+    if at >= 1.0 { e.viewport.snap_back = .None }
+}

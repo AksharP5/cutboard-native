@@ -1,0 +1,58 @@
+/// Showing the selection in another style until it is chosen or not. The drawing itself, its file and its history don't
+/// change.
+namespace service
+
+priv struct Preview {
+    client: u64
+    id: str
+    /// The elements as they really are.
+    before: Vec<model.Element>
+}
+
+/// Takes the preview back.
+fn Session.end_preview(mut s: Session, mut e: editor.Editor) {
+    let shown = std.mem.take(mut s.preview) ?? return
+    let Preview { before, .. } = move shown
+    for x in move before {
+        if e.scene.position(x.id) is .Some(i) { e.scene.elements[i] = move x }
+    }
+    e.scene.trigger_restructure()
+}
+
+/// Shows the selected elements that `is_shown` picks, and their labels, with other fields.
+fn Session.preview_fields(mut s: Session, mut e: editor.Editor, client: u64, id: str, write: (mut Fields) -> (), is_shown: |model.Element| -> bool) fails { Failure } {
+    s.refuse_while_typing(e)?
+    if e.state.view_mode_enabled || e.press.is_some() || e.state.multi_element.is_some() {
+        fail failure("BUSY", "Finish the current interaction and leave view mode before previewing.")
+    }
+    let chosen = targets_of(e, .None, true)?
+    let before: Vec<model.Element> = [x.clone() for x in e.scene.elements if !x.is_deleted]
+    for i in chosen {
+        if !is_shown(e.scene.elements[i]) { continue }
+        let fields = Fields {}
+        write(mut fields)
+        write_fields(mut e, i, (move fields).finish(), true)?
+    }
+    s.preview = .Some(Preview { client, id: id.clone(), before: move before })
+}
+
+fn Session.preview_opacity(mut s: Session, mut e: editor.Editor, client: u64, id: str, opacity: Option<f64>, expected: Option<Vec<str>>) fails { Failure } {
+    if s.preview is .Some(shown) {
+        if shown.client != client || shown.id != id {
+            if opacity.is_none() { return }
+            fail failure("BUSY", "Finish the existing property preview before previewing opacity.")
+        }
+    }
+    if expected is .Some(ids) { refuse_other_selection(e, ids)? }
+    s.end_preview(mut e)
+    if opacity is .Some(n) { s.preview_fields(mut e, client, id, { mut f => f.set_number("opacity", n) }, { _x => true })? }
+}
+
+/// Fails unless exactly these elements are selected.
+priv fn refuse_other_selection(e: editor.Editor, ids: [str]) fails { Failure } {
+    let wanted: Set<str> = Set.new()
+    for id in ids { wanted.insert(id.clone()) }
+    let same = wanted.len() == e.state.selected_element_ids.len()
+    for id in wanted.items_view() { if !e.state.selected_element_ids.contains(id) { same = false } }
+    if !same { fail failure("SELECTION_CONFLICT", "The selection changed since you read it.") }
+}

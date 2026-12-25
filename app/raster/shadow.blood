@@ -1,0 +1,182 @@
+/// Blurred rounded rectangles. The blur is computed once per shape into a small patch whose middle row and column
+/// stand for the straight sides, then stretched to any size.
+namespace raster
+
+/// `left` and `top` are the columns and rows before the repeated one. The shape's corner sits `reach` pixels in.
+priv struct Patch {
+    radii: [i64; 4]
+    sigma: i64
+    w: i32
+    h: i32
+    full_w: i32
+    full_h: i32
+    left: i32
+    top: i32
+    reach: i32
+    alpha: Vec<u8>
+}
+
+priv struct ShadowCache { patches: Vec<Patch> = [] }
+
+priv const MAX_PATCHES: u64 = 64
+/// The softest blur worked out at full size, in device pixels.
+priv const MAX_SIGMA: f64 = 24.0
+
+/// Key resolution, in steps per pixel.
+priv const SHADOW_STEPS: f64 = 16.0
+
+priv fn shadow_cache_trim(mut c: ShadowCache) { if c.patches.len() > MAX_PATCHES { c.patches.clear() } }
+
+priv fn add_shadow_draw(mut f: Frame, mut c: ShadowCache, s: ShadowRec, m: geo.Affine) -> u32 {
+    let sx = std.f64.sqrt(m.a * m.a + m.b * m.b)
+    let sy = std.f64.sqrt(m.c * m.c + m.d * m.d)
+    // Very soft shadows are made small and enlarged.
+    let shrink = least(1.0, MAX_SIGMA / most(s.sigma * std.f64.sqrt(sx * sy), 1.0))
+    sx *= shrink
+    sy *= shrink
+    let straight = m.b == 0.0 && m.c == 0.0 && m.a > 0.0 && m.d > 0.0 && shrink == 1.0
+    let scale = std.f64.sqrt(sx * sy)
+    let rect = grow(s.rect, s.spread)
+    let rect = geo.Bounds { x1: rect.x1 + s.dx, y1: rect.y1 + s.dy, x2: rect.x2 + s.dx, y2: rect.y2 + s.dy }
+    let w = std.num.max((rect.width() * sx + 0.5).to_i32(), 0)
+    let h = std.num.max((rect.height() * sy + 0.5).to_i32(), 0)
+    let patch = patch_id(mut c, w, h, Radii { tl: spread_radius(s.radii.tl, s.spread, scale), tr: spread_radius(s.radii.tr, s.spread, scale), br: spread_radius(s.radii.br, s.spread, scale), bl: spread_radius(s.radii.bl, s.spread, scale) }, s.sigma * scale)
+    let reach = c.patches[patch].reach
+    let corner = m.apply(geo.pt(rect.x1, rect.y1))
+    // Viewport pixels to pixels of the unstretched shadow, whose shape starts at (reach, reach).
+    let inv = invert(m.then_inner(geo.Affine { a: 1.0 / sx, d: 1.0 / sy, e: rect.x1, f: rect.y1 }))
+    f.shadows.push(ShadowDraw {
+        patch
+        inv
+        straight
+        x: pixel(corner.x) - reach
+        y: pixel(corner.y) - reach
+        w: w + 2 * reach
+        h: h + 2 * reach
+    })
+    (f.shadows.len() - 1).to_u32()
+}
+
+priv fn spread_radius(r: f64, spread: f64, scale: f64) -> f64 { if r > 0.0 { most(r + spread, 0.0) * scale } else { 0.0 } }
+
+priv fn patch_id(mut c: ShadowCache, w: i32, h: i32, r: Radii, sigma: f64) -> u32 {
+    let key = [step_of(r.tl), step_of(r.tr), step_of(r.br), step_of(r.bl)]
+    let blur = step_of(sigma)
+    let reach = std.f64.ceil(sigma * SHADOW_REACH).to_i32() + 1
+    let left = std.f64.ceil(most(r.tl, r.bl)).to_i32() + reach
+    let right = std.f64.ceil(most(r.tr, r.br)).to_i32() + reach
+    let top = std.f64.ceil(most(r.tl, r.tr)).to_i32() + reach
+    let bottom = std.f64.ceil(most(r.bl, r.br)).to_i32() + reach
+    // Shapes too small to have a straight middle get a patch of their own size.
+    let inner_w = if w > left + right { left + right + 1 } else { w }
+    let inner_h = if h > top + bottom { top + bottom + 1 } else { h }
+    for i in 0..c.patches.len() {
+        let p = c.patches[i]
+        if p.radii == key && p.sigma == blur && p.full_w == inner_w && p.full_h == inner_h { return i.to_u32() }
+    }
+    let patch_w = inner_w + 2 * reach
+    let patch_h = inner_h + 2 * reach
+    let alpha = blurred_rrect(inner_w, inner_h, r, sigma, reach, patch_w.to_u64(), patch_h.to_u64())
+    c.patches.push(Patch {
+        radii: key
+        sigma: blur
+        w: patch_w
+        h: patch_h
+        full_w: inner_w
+        full_h: inner_h
+        left: if w > left + right { reach + left } else { patch_w }
+        top: if h > top + bottom { reach + top } else { patch_h }
+        reach
+        alpha
+    })
+    (c.patches.len() - 1).to_u32()
+}
+
+priv fn step_of(x: f64) -> i64 { (x * SHADOW_STEPS + 0.5).to_i64() }
+
+/// The patch column (or row) for position `x` of a shadow `full` wide.
+@inline(always)
+priv fn fold_in(x: i32, full: i32, size: i32, middle: i32) -> i32 {
+    if x < middle || full <= size { x } else if x >= full - (size - middle - 1) { x - (full - size) } else { middle }
+}
+
+/// Subsamples per pixel, down the rows, for the shape before blurring.
+priv const ROW_SAMPLES: u64 = 8
+
+priv fn blurred_rrect(w: i32, h: i32, r: Radii, sigma: f64, reach: i32, pw: u64, ph: u64) -> Vec<u8> {
+    let plane: Vec<f32> = Vec.filled<f32>(pw * ph, 0.0)
+    let fw = w.to_f64()
+    let fh = h.to_f64()
+    for y in 0..h.to_u64() {
+        for k in 0..ROW_SAMPLES {
+            let v = y.to_f64() + (k.to_f64() + 0.5) / ROW_SAMPLES.to_f64()
+            let x0 = inset(v, r.tl, r.bl, fh)
+            let x1 = fw - inset(v, r.tr, r.br, fh)
+            if x1 > x0 { add_span(mut plane, (y + reach.to_u64()) * pw + reach.to_u64(), x0, x1) }
+        }
+    }
+    let shape = plane
+    if sigma >= 0.1 {
+        let kernel = gauss(sigma)
+        shape = blur_columns(blur_rows(shape, kernel, pw, ph), kernel, pw, ph)
+    }
+    Vec.from_fn(pw * ph, { i => (clamp(shape[i].to_f64(), 0.0, 1.0) * 255.0 + 0.5).to_u8() })
+}
+
+/// How far the rounded side is moved in at height `v`.
+priv fn inset(v: f64, top: f64, bottom: f64, h: f64) -> f64 {
+    if v < top { return top - std.f64.sqrt(most(top * top - (top - v) * (top - v), 0.0)) }
+    if v > h - bottom {
+        let d = v - (h - bottom)
+        return bottom - std.f64.sqrt(most(bottom * bottom - d * d, 0.0))
+    }
+    0.0
+}
+
+priv fn add_span(mut plane: Vec<f32>, at: u64, x0: f64, x1: f64) {
+    let share = 1.0 / ROW_SAMPLES.to_f64()
+    let c0 = std.f64.floor(x0).to_u64()
+    let c1 = std.f64.ceil(x1).to_u64()
+    for c in c0..c1 {
+        let from = most(x0, c.to_f64())
+        let to = least(x1, c.to_f64() + 1.0)
+        plane[at + c] += ((to - from) * share).to_f32()
+    }
+}
+
+/// Half of the symmetric kernel, center first, summing to one over both sides.
+priv fn gauss(sigma: f64) -> Vec<f32> {
+    let n = std.f64.ceil(sigma * SHADOW_REACH).to_u64() + 1
+    let k: Vec<f64> = Vec.from_fn(n, { i => std.f64.exp(-(i.to_f64() * i.to_f64()) / (2.0 * sigma * sigma)) })
+    let sum: f64 = k[0]
+    for i in 1..n { sum += 2.0 * k[i] }
+    Vec.from_fn(n, { i => (k[i] / sum).to_f32() })
+}
+
+priv fn blur_rows(src: Vec<f32>, k: Vec<f32>, w: u64, h: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled<f32>(w * h, 0.0)
+    for y in 0..h {
+        for x in 0..w {
+            let sum = src[y * w + x] * k[0]
+            for i in 1..k.len() {
+                if x >= i { sum += src[y * w + x - i] * k[i] }
+                if x + i < w { sum += src[y * w + x + i] * k[i] }
+            }
+            out[y * w + x] = sum
+        }
+    }
+    out
+}
+
+priv fn blur_columns(src: Vec<f32>, k: Vec<f32>, w: u64, h: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled<f32>(w * h, 0.0)
+    for y in 0..h {
+        for i in 0..k.len() {
+            if y >= i { add_scaled(mut out.slice_mut(y * w, y * w + w), src.view_of()[(y - i) * w..(y - i) * w + w], k[i]) }
+            if i > 0 && y + i < h { add_scaled(mut out.slice_mut(y * w, y * w + w), src.view_of()[(y + i) * w..(y + i) * w + w], k[i]) }
+        }
+    }
+    out
+}
+
+priv fn add_scaled(mut out: [f32], src: [f32], k: f32) { for i in 0..out.len() { out[i] += src[i] * k } }

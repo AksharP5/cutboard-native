@@ -1,0 +1,76 @@
+namespace typeface
+
+test "text the bundled fonts lack is as wide as in Chromium" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let doc = std.json.Doc.parse(fixture("system_widths")?)?
+        let fonts = test_fonts()?
+        defer fonts.close()
+        let finder = FontFinder.new(["app/typeface/fixtures/color/NotoColorEmoji.ttf", "app/typeface/fixtures/fonts"], .None)
+        let report = Report {}
+        let root = doc.root()
+        for i in 0..root.len() {
+            let c = item(root, i)?
+            let text = text_of(field(c, "text")?)
+            let font = Font { family: num(c, "family").to_u32(), size: num(c, "size") }
+            let width = get_line_width(mut fonts, text, font)
+            if fonts.load_missing(mut finder) { width = get_line_width(mut fonts, text, font) }
+            if (width - num(c, "width")).abs() > 0.002 {
+                note(mut report, "family ${font.family} ${font.size}px '${text}': ${width}, not ${num(c, "width")}")
+            }
+        }
+        assert "${report.wrong} of ${root.len()}${report.sample}" == "0 of ${root.len()}"
+        assert !fonts.needs_system()
+    }
+}
+
+test "any font that has the characters is used when no well-known one does" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let fonts = test_fonts()?
+        defer fonts.close()
+        // Not one of the well-known fonts, and one that isn't there.
+        let finder = FontFinder.new(["app/typeface/fixtures/fonts/Gone-Regular.ttf", "app/typeface/fixtures/fonts/NotoNastaliqUrdu-Regular.ttf"], .None)
+        let font = Font { family: 5, size: 20.0 }
+        let _ = get_line_width(mut fonts, "hello", font)
+        assert !fonts.needs_system()
+        let without = get_line_width(mut fonts, "زندہ", font)
+        assert fonts.needs_system()
+        assert fonts.load_missing(mut finder)
+        assert get_line_width(mut fonts, "زندہ", font) != without
+        assert !fonts.needs_system()
+        // Nothing has Thai, and that is only found out once.
+        let _ = get_line_width(mut fonts, "ไทย", font)
+        assert !fonts.load_missing(mut finder)
+        let _ = get_line_width(mut fonts, "ไทย ไทย", font)
+        assert !fonts.needs_system()
+    }
+}
+
+test "the font for emoji is found even when text uses it already" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let fonts = test_fonts()?
+        defer fonts.close()
+        let finder = FontFinder.new(["app/typeface/fixtures/color/NotoColorEmoji.ttf"], .None)
+        assert fonts.add(finder.find(Wanted { chars: [0x1F600], emoji: false }))
+        assert fonts.emoji.is_none()
+        assert fonts.add(finder.find(Wanted { chars: [], emoji: true }))
+        assert fonts.emoji.is_some()
+    }
+}
+
+test "a text waits for its fonts until the search for them ends" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let fonts = test_fonts()?
+        defer fonts.close()
+        let finder = FontFinder.new(["app/typeface/fixtures/color/NotoColorEmoji.ttf", "app/typeface/fixtures/fonts/NotoSansThai-Regular.ttf"], .None)
+        assert !fonts.look_for("hello é 中") && !fonts.is_waiting()
+        // The last has characters that no font has.
+        for text in ["ไทย", "hello\n\u{1F600}", "ไทย កខគ"] {
+            assert fonts.look_for(text) && fonts.look_for(text)
+            let wanted = fonts.take_missing() ?? Wanted { chars: [], emoji: false }
+            assert fonts.look_for(text) && fonts.is_waiting()
+            assert !fonts.look_for("hello")
+            assert fonts.add(finder.find(wanted)) == !text.ends_with("គ")
+            assert !fonts.look_for(text) && !fonts.is_waiting()
+        }
+    }
+}

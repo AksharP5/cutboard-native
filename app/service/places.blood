@@ -1,0 +1,163 @@
+/// Where Cutboard keeps things on this computer, and how files are named.
+namespace service
+
+/// The folders of this person. Tests give their own.
+pub struct Places {
+    /// The untitled drawing, the library and the asset catalogue.
+    pub data: str
+    /// Copies of unsaved work.
+    pub state: str
+    /// Sockets and locks. Nobody else may look inside. The locks keep two processes from owning one drawing, so every
+    /// process of a person has to come to the same folder.
+    pub runtime: str
+    /// What the version of Cutboard before this one kept. Only ever read.
+    pub old_data: str
+    pub old_state: str
+    /// The folders with fonts, and the file that remembers which font has which characters.
+    pub fonts: Vec<str> = []
+    pub font_index: str
+    /// The Codex to ask when somebody wants a picture searched for: a name to look for in `PATH`, or a path.
+    pub codex: str = "codex"
+}
+
+/// The folders that the system sets aside, or those that `CUTBOARD_HOME` names.
+pub fn Places.find() -> Places needs { std.sys.Env, std.sys.Fs } {
+    let fonts = typeface.font_directories()
+    let codex = std.sys.Env.var("CODEX_BIN") ?? "codex"
+    if env_path("CUTBOARD_HOME") is .Some(home) { return Places { fonts, codex, ..Places.inside(home) } }
+    let home = env_path(if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }) ?? "."
+    match std.os.target() {
+        .Windows => {
+            let local = env_path("LOCALAPPDATA") ?? join(join(home, "AppData"), "Local")
+            let base = join(local, "Cutboard")
+            Places {
+                data: base.clone(), state: base.clone(), runtime: join(base, "run"), old_data: join(home, ".local/share/cutboard-native")
+                old_state: join(home, ".local/state/cutboard-native"), fonts, codex, font_index: join(base, "cache/fonts")
+            }
+        }
+        .MacOs => {
+            let base = join(home, "Library/Application Support/Cutboard")
+            Places {
+                data: base.clone(), state: base.clone(), runtime: join(base, "run"), old_data: join(home, ".local/share/cutboard-native")
+                old_state: join(home, ".local/state/cutboard-native"), fonts, codex, font_index: join(home, "Library/Caches/Cutboard/fonts")
+            }
+        }
+        _ => {
+            let share = env_path("XDG_DATA_HOME") ?? join(home, ".local/share")
+            let state = env_path("XDG_STATE_HOME") ?? join(home, ".local/state")
+            // Not in `XDG_RUNTIME_DIR` or anything else that some processes are told and others aren't: agents often
+            // start an MCP server with little more than `HOME`, and snaps get a runtime folder of their own.
+            let runtime = join(home, ".local/state/cutboard/run")
+            let cache = env_path("XDG_CACHE_HOME") ?? join(home, ".cache")
+            Places {
+                data: join(share, "cutboard"), state: join(state, "cutboard"), runtime, old_data: join(share, "cutboard-native")
+                old_state: join(state, "cutboard-native"), fonts, codex, font_index: join(cache, "cutboard/fonts")
+            }
+        }
+    }
+}
+
+/// Everything inside one folder, and no fonts.
+pub fn Places.inside(home: str) -> Places {
+    Places {
+        data: join(home, "data"), state: join(home, "state"), runtime: join(home, "run"), old_data: join(home, "old"), old_state: join(home, "old-state")
+        font_index: join(home, "cache/fonts")
+    }
+}
+
+/// Finds installed fonts for characters that the bundled ones lack.
+pub fn Places.font_finder(p: Places) -> typeface.FontFinder { typeface.FontFinder.new(p.fonts.clone(), .Some(p.font_index.clone())) }
+
+/// The drawing that is open when no other was asked for.
+pub fn Places.untitled(p: Places) -> str { join(p.data, "Untitled.excalidraw") }
+
+fn Places.library(p: Places) -> str { join(p.data, "library.excalidrawlib") }
+
+fn Places.journal(p: Places, path: str) -> str { join(join(p.state, "recovery"), "${file_key(path)}.json") }
+
+fn Places.backup(p: Places, path: str) -> str { join(join(p.state, "backups"), "${file_key(path)}-${base_name(path)}") }
+
+fn Places.lock(p: Places, path: str) -> str { join(p.runtime, "${file_key(path)}.lock") }
+
+/// Where the process that has this drawing open listens. `ending` is `sock` or `port`.
+fn Places.endpoint(p: Places, path: Option<str>, ending: str) -> str {
+    join(p.runtime, if path is .Some(file) { "${file_key(file)}.$ending" } else { "window.$ending" })
+}
+
+/// A variable that names a folder. Relative ones are ignored, as the XDG rules ask.
+priv fn env_path(name: str) -> Option<str> needs { std.sys.Env } {
+    let value = std.sys.Env.var(name) ?? return .None
+    if value != "" && is_whole_path(value) { .Some(move value) } else { .None }
+}
+
+/// Paths as this system spells them. The plain functions of `std.path` only know those of POSIX.
+pub fn is_whole_path(path: str) -> bool { std.path.is_abs_in(std.path.host_flavor(), path) }
+pub fn join(base: str, child: str) -> str { std.path.join_in(std.path.host_flavor(), base, child) }
+pub fn folder_of(path: str) -> Option<view str> { std.path.parent_view_in(std.path.host_flavor(), path) }
+priv fn tidy(path: str) -> str { std.path.normalize_in(std.path.host_flavor(), path) }
+
+/// Whether two whole paths, as `whole_path` gives them, name the same file.
+pub fn is_same_file(a: str, b: str) -> bool { folded_on(std.os.target(), a) == folded_on(std.os.target(), b) }
+
+/// The same for every way to write a path that this system takes for the same file. Windows and macOS find a file under
+/// any mix of capitals, and macOS under any way to write an accent: the Finder and a terminal differ in that.
+fn folded_on(system: std.os.Os, path: str) -> str {
+    match system {
+        .Windows => std.text.lower(path)
+        .MacOs => std.text.lower(typeface.nfc(path) ?? path)
+        _ => path.clone()
+    }
+}
+
+/// A short name for a file, the same for every way to write its path.
+priv fn file_key(path: str) -> str {
+    let digest = std.crypto.sha256(folded_on(std.os.target(), path))
+    std.enc.hex_str(digest[0..8])
+}
+
+priv fn content_hash(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    std.enc.hex_str(digest)
+}
+
+priv fn base_name(path: str) -> str { if std.path.file_name_view_in(std.path.host_flavor(), path) is .Some(name) { name.to_owned() } else { path.clone() } }
+
+/// `png`, `excalidraw`; lowercase, and empty when there is none.
+priv fn extension_of(path: str) -> str { if std.path.extension_view_in(std.path.host_flavor(), path) is .Some(e) { std.text.lower(e) } else { "" } }
+
+/// The whole path of a file named relative to this process's folder, with links in it followed. The file and folders
+/// at the end need not exist.
+pub fn whole_path(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = if is_whole_path(path) { tidy(path) } else { tidy(join(std.sys.Fs.resolve(".")?, path)) }
+    let missing: Vec<str> = []
+    let at = full.clone()
+    while true {
+        let found = try std.sys.Fs.resolve(at)
+        if found is .Ok(real) {
+            let out = real
+            for i in 0..missing.len() { out = join(out, missing[missing.len() - 1 - i]) }
+            return out
+        }
+        let .Some(up) = folder_of(at) else { return full }
+        missing.push(base_name(at))
+        at = up.to_owned()
+    }
+    full
+}
+
+/// Makes a folder that only this person can look into, with the folders above it.
+priv fn make_private_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { return }
+    if folder_of(path) is .Some(up) { std.sys.Fs.make_dir_all(up)? }
+    std.sys.Fs.create_dir_mode(path, 0o700) catch {
+        std.sys.IoError { kind: .Exists, .. } => {}
+        _ => ?
+    }
+}
+
+/// Whether nobody else can look into this folder, on systems that say.
+priv fn is_private(path: str) -> bool needs { std.sys.Fs } {
+    if std.os.target() is .Windows { return true }
+    let found = try std.sys.Fs.stat(path)
+    if found is .Ok(st) { st.kind is .Dir && st.mode & 0o077 == 0 } else { false }
+}

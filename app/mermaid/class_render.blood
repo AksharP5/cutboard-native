@@ -1,0 +1,545 @@
+/// Draws class diagrams. Port of Pele's `diagrams/class/render.ts`.
+namespace mermaid
+
+const CARD_PAD: f64 = 12.0
+const CARD_TITLE_PAD: f64 = 8.0
+const SECTION_PAD: f64 = 6.0
+const FOLD: f64 = 8.0
+
+struct MemberLine { text: str, width: f64, classifier: str }
+
+struct ClassCard {
+    style: ResolvedStyle = ResolvedStyle {}
+    label: Label
+    w: f64 = 0.0
+    h: f64 = 0.0
+    annotations: Vec<str> = []
+    attributes: Vec<MemberLine> = []
+    methods: Vec<MemberLine> = []
+    title_h: f64 = 0.0
+    attributes_h: f64 = 0.0
+    font_size: f64
+}
+
+/// Where an edge meets a side of a node.
+@derive(Copy)
+struct ClassMeeting {
+    edge: u64
+    /// Whether this is where the edge starts.
+    first: bool
+    toward: f64
+    room: f64
+    side: u64
+    /// Whether the text of this end goes on the right of, or below, its line.
+    after: bool
+}
+
+/// The text at an end of an edge.
+struct Cardinality { text: str, x: f64, y: f64 }
+
+/// A class diagram being drawn: its nodes and the edges between them, side by side with how each is laid out.
+struct ClassDrawing {
+    look: Look
+    small: f64
+    tiny: f64
+    tiny_height: f64
+    graph: ClassGraph
+    cards: Vec<ClassCard> = []
+    nodes: Vec<CNode> = []
+    edges: Vec<CEdge> = []
+    labels: Vec<Label> = []
+    /// How wide the text at the start and the end of each edge is.
+    start_room: Vec<f64> = []
+    end_room: Vec<f64> = []
+    starts: Vec<Option<ClassMeeting>> = []
+    ends: Vec<Option<ClassMeeting>> = []
+    /// The ends at each side of each node, in the order the sides were met.
+    sides: Vec<(u64, Vec<ClassMeeting>)> = []
+    texts: Vec<Cardinality> = []
+    x1: f64 = 0.0
+    y1: f64 = 0.0
+    x2: f64 = 0.0
+    y2: f64 = 0.0
+}
+
+priv fn member_lines(members: [ClassMember], size: f64, face: Face) -> Vec<MemberLine> needs { Widths } {
+    let out: Vec<MemberLine> = []
+    for m in members {
+        let text = trim(decode_entities(m.text))
+        out.push(MemberLine { width: text_width(text, size, if m.classifier == "*" { STYLE_ITALIC } else { 0 }, face), classifier: m.classifier.clone(), text })
+    }
+    out
+}
+
+/// The declarations a class is drawn with: those of its classDefs, then its own.
+priv fn drawn_class_styles(db: ClassDb, c: ClassNode) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in split(c.css, " ") {
+        for def in db.styles {
+            if def.id != name { continue }
+            for s in def.styles { for part in split(s, ",") { out.push(part.clone()) } }
+        }
+    }
+    for s in c.styles { out.push(s.clone()) }
+    out
+}
+
+fn ClassDrawing.class_card(d: ClassDrawing, db: ClassDb, c: ClassNode, hide_empty: bool) -> ClassCard needs { Widths } {
+    let face = d.look.face
+    let style = resolve_style(drawn_class_styles(db, c))
+    let font_size = style.font_size ?? d.look.size
+    let member_size = geo.js.round(font_size * 0.875)
+    let line_height = geo.js.round(member_size * 1.5)
+    // The generic type is escaped so that `<T>` is not read as a tag.
+    let generic = if c.type_name.is_empty() { "" } else { "&lt;${parse_generic_types(c.type_name).replace("<", "&lt;").replace(">", "&gt;")}&gt;" }
+    let label = layout_label("${c.label}$generic", false, face, font_size, 4000.0, STYLE_BOLD | (if style.italic { STYLE_ITALIC } else { 0 }))
+    let annotations: Vec<str> = []
+    for a in c.annotations { annotations.push("«${trim(decode_entities(a))}»") }
+    let attributes = member_lines(c.members, member_size, face)
+    let methods = member_lines(c.methods, member_size, face)
+    let inner = label.width
+    for a in annotations { inner = geo.js.max(inner, text_width(a, d.tiny, 0, face)) }
+    for line in attributes { inner = geo.js.max(inner, line.width) }
+    for line in methods { inner = geo.js.max(inner, line.width) }
+    let bare = hide_empty && attributes.is_empty() && methods.is_empty()
+    let empty = if bare { 0.0 } else { 10.0 }
+    let attributes_h = if attributes.is_empty() { empty } else { 2.0 * SECTION_PAD + attributes.len().to_f64() * line_height }
+    let methods_h = if methods.is_empty() { empty } else { 2.0 * SECTION_PAD + methods.len().to_f64() * line_height }
+    let title_h = 2.0 * CARD_TITLE_PAD + annotations.len().to_f64() * d.tiny_height + geo.js.max(label.height, geo.js.round(font_size * 1.5))
+    ClassCard { style, label, w: geo.js.max(inner + 2.0 * CARD_PAD, 64.0), h: title_h + attributes_h + methods_h, annotations, attributes, methods, title_h, attributes_h, font_size }
+}
+
+/// Measures the nodes. Namespaces that an edge may cross into are made wide enough for the title to sit beside it.
+fn ClassDrawing.add_nodes(mut d: ClassDrawing, db: ClassDb, hide_empty: bool) needs { Widths } {
+    let n = d.graph.nodes.len()
+    let filled: Vec<bool> = std.Vec.filled(n, false)
+    for node in d.graph.nodes { if node.parent != NONE { filled[node.parent] = true } }
+    let crossed: Vec<bool> = std.Vec.filled(n, false)
+    for e in d.graph.edges {
+        let a = d.graph.nodes[e.source].parent
+        let b = d.graph.nodes[e.target].parent
+        if a == b { continue }
+        for from in [a, b] {
+            let g = from
+            while g != NONE && !crossed[g] {
+                crossed[g] = true
+                g = d.graph.nodes[g].parent
+            }
+        }
+    }
+    let face = d.look.face
+    let size = d.look.size
+    for i in 0..n {
+        let node = d.graph.nodes[i].clone()
+        let c = CNode { w: 0.0, h: 0.0, parent: node.parent, seq: i.to_f64() }
+        let card = match node.shape {
+            .Class => d.class_card(db, db.classes[node.class], hide_empty)
+            .Note => {
+                let label = layout_label(node.label, true, face, d.small, 260.0)
+                ClassCard { w: geo.js.max(label.width + 2.0 * CARD_PAD, 40.0), h: label.height + 2.0 * CARD_TITLE_PAD, font_size: d.small, label }
+            }
+            .Interface => {
+                let label = layout_label(node.label, false, face, d.small, 200.0)
+                ClassCard { w: geo.js.max(label.width, 12.0) + 4.0, h: geo.js.max(label.height, 12.0), font_size: d.small, label }
+            }
+            .Namespace => {
+                let label = layout_label(node.label, false, face, size, 4000.0)
+                if filled[i] {
+                    c.is_group = true
+                    c.pad_x = GROUP_PAD
+                    c.pad_top = if label.height > 0.0 { label.height + 16.0 } else { GROUP_PAD }
+                    c.pad_bottom = GROUP_PAD
+                    c.min_w = label.width + 2.0 * GROUP_PAD - 12.0 + (if crossed[i] { geo.js.min(label.width + 24.0, 240.0) } else { 0.0 })
+                    ClassCard { font_size: size, label }
+                } else {
+                    ClassCard { w: geo.js.max(label.width + 2.0 * GROUP_PAD, 80.0), h: label.height + 2.0 * GROUP_PAD, font_size: size, label }
+                }
+            }
+        }
+        c.w = card.w
+        c.h = card.h
+        d.cards.push(card)
+        d.nodes.push(c)
+    }
+}
+
+/// Edges leave one side of a class and arrive at the other, so a class with many of them is widened until they, and the text at their
+/// ends, fit side by side.
+fn ClassDrawing.add_edges(mut d: ClassDrawing, down: bool) needs { Widths } {
+    let face = d.look.face
+    let count: Vec<u64> = std.Vec.filled(d.nodes.len() * 2, 0)
+    let widest: Vec<f64> = std.Vec.filled(d.nodes.len() * 2, 0.0)
+    for i in 0..d.graph.edges.len() {
+        let e = d.graph.edges[i].clone()
+        let label = layout_label(e.label, true, face, d.small, 200.0)
+        let start_w = if e.start_title.is_empty() { 0.0 } else { text_width(decode_entities(e.start_title), d.tiny, 0, face) }
+        let end_w = if e.end_title.is_empty() { 0.0 } else { text_width(decode_entities(e.end_title), d.tiny, 0, face) }
+        let label_w = if label.width > 0.0 { label.width + 12.0 } else { 0.0 }
+        if e.source == e.target {
+            d.nodes[e.source].w += 2.0 * (LOOP + label_w)
+        } else {
+            for (slot, room) in [(e.source * 2, start_w), (e.target * 2 + 1, end_w)] {
+                count[slot] += 1
+                widest[slot] = geo.js.max(widest[slot], room)
+            }
+        }
+        d.edges.push(CEdge { src: e.source, dst: e.target, label_w, label_h: if label.height > 0.0 { label.height + 4.0 } else { 0.0 } })
+        d.labels.push(label)
+        d.start_room.push(start_w)
+        d.end_room.push(end_w)
+    }
+    if !down { return }
+    for i in 0..d.nodes.len() {
+        if !(d.graph.nodes[i].shape is .Class) { continue }
+        let need = 0.0
+        for slot in [i * 2, i * 2 + 1] {
+            if count[slot] > 1 { need = geo.js.max(need, (count[slot] - 1).to_f64() * (if widest[slot] > 0.0 { widest[slot] + 24.0 } else { 14.0 }) + 24.0) }
+        }
+        need = geo.js.min(need, 480.0)
+        if need > d.cards[i].w {
+            d.nodes[i].w += need - d.cards[i].w
+            d.cards[i].w = need
+        }
+    }
+}
+
+/// Notes which side of a node an edge meets, and takes its end from the room kept for loops to the class itself.
+fn ClassDrawing.attach(mut d: ClassDrawing, edge: u64, first: bool) -> Option<ClassMeeting> {
+    let item = if first { d.edges[edge].src } else { d.edges[edge].dst }
+    let last = d.edges[edge].route.len() - 3
+    let at = if first { 0 } else { last }
+    let c = d.nodes[item]
+    let found = end_side(d.edges[edge].route, at, c)
+    if found < 0 { return .None }
+    let side = found.to_u64()
+    let slack = (c.w - d.cards[item].w) / 2.0
+    if side == 1 { d.edges[edge].route[at] -= slack }
+    if side == 3 { d.edges[edge].route[at] += slack }
+    let across = side & 1
+    let toward = d.edges[edge].route[(if first { 3 } else { at - 3 }) + across]
+    let bend = toward - d.edges[edge].route[at + across]
+    let out = ClassMeeting { edge, first, toward, room: if first { d.start_room[edge] } else { d.end_room[edge] }, side, after: if across == 1 { bend > 0.0 } else { bend >= 0.0 } }
+    let key = item * 4 + side
+    for i in 0..d.sides.len() {
+        if d.sides[i].0 == key {
+            d.sides[i].1.push(out)
+            return .Some(out)
+        }
+    }
+    d.sides.push((key, [out]))
+    .Some(out)
+}
+
+/// Whether a point lies on the border of one of the namespaces around a class.
+fn ClassDrawing.on_border(d: ClassDrawing, item: u64, x: f64, y: f64) -> bool {
+    let g = d.nodes[item].parent
+    while g != NONE {
+        let c = d.nodes[g]
+        let dx = (x - c.x).abs()
+        let dy = (y - c.y).abs()
+        if (dy - c.h / 2.0).abs() < 0.5 && dx <= c.w / 2.0 + 0.5 || (dx - c.w / 2.0).abs() < 0.5 && dy <= c.h / 2.0 + 0.5 { return true }
+        g = c.parent
+    }
+    false
+}
+
+/// Edges that share a side are spread along it, in the order of where they come from. An end with text runs straight for the length of the
+/// text, which sits beside it on the side the line then bends toward, away from the neighbors that bend the other way. Neighbors are set
+/// apart far enough for the text between them.
+fn ClassDrawing.spread(mut d: ClassDrawing, key: u64, move list: Vec<ClassMeeting>) {
+    let item = key / 4
+    let across = key & 1
+    let length = if across == 1 { d.cards[item].h } else { d.cards[item].w }
+    list.sort_by { a, b => compare(a.toward, b.toward) }
+    let gaps: Vec<f64> = []
+    let total = 0.0
+    for j in 0..list.len() - 1 {
+        let gap = if across == 1 { 20.0 } else { 24.0 }
+        for (room, between) in [(list[j].room, list[j].after), (list[j + 1].room, !list[j + 1].after)] {
+            if room > 0.0 && between { gap += if across == 1 { d.tiny_height + 6.0 } else { room } }
+        }
+        gaps.push(gap)
+        total += gap
+    }
+    gaps.push(0.0)
+    let scale = geo.js.min(1.0, (length - 24.0) / total)
+    if scale <= 0.0 { return }
+    let at = (if across == 1 { d.nodes[item].y } else { d.nodes[item].x }) - total * scale / 2.0
+    for j in 0..list.len() {
+        let edge = list[j].edge
+        let route = d.edges[edge].route.clone()
+        let n = route.len() / 3
+        // An edge that crosses the border of the class's namespace close by runs straight to it: the point where it crosses moves into line
+        // with its end.
+        let first = if list[j].first { 1 } else { n - 2 }
+        let line = route[first * 3 + across]
+        let border = NONE
+        for step in 0..n - 1 {
+            let k = if list[j].first { 1 + step } else { n - 2 - step }
+            if (route[k * 3 + across] - line).abs() >= 0.5 { break }
+            if d.on_border(item, route[k * 3], route[k * 3 + 1]) {
+                border = k
+                break
+            }
+        }
+        if border != NONE && (line - at).abs() <= 24.0 {
+            for k in std.num.min<u64>(first, border)..std.num.max<u64>(first, border) + 1 { route[k * 3 + across] = at }
+        }
+        route[(if list[j].first { 0 } else { n - 1 }) * 3 + across] = at
+        d.edges[edge].route = move route
+        at += gaps[j] * scale
+    }
+}
+
+/// Runs the end of an edge straight for the length of its text.
+fn ClassDrawing.straighten(mut d: ClassDrawing, meeting: Option<ClassMeeting>) {
+    let .Some(m) = meeting else { return }
+    if m.room <= 0.0 { return }
+    let route = d.edges[m.edge].route.clone()
+    let across = m.side & 1
+    let at = if m.first { 0 } else { route.len() - 3 }
+    let along = 1 - across
+    let reach = (route[(if m.first { 3 } else { at - 3 }) + along] - route[at + along]).abs()
+    let length = geo.js.min(if across == 1 { m.room + 10.0 } else { d.tiny_height + 6.0 }, reach * 0.35)
+    if length < 4.0 { return }
+    let point: [f64; 3] = [route[at], route[at + 1], route[at + 2]]
+    point[along] += if m.side == 0 || m.side == 3 { -length } else { length }
+    let split_at = if m.first { 3 } else { at }
+    let out = std.slice.to_vec(route[..split_at])
+    for x in point { out.push(x) }
+    for x in route[split_at..] { out.push(x) }
+    d.edges[m.edge].route = move out
+}
+
+fn ClassDrawing.cardinality(mut d: ClassDrawing, raw: str, width: f64, x: f64, y: f64, side: u64, after: bool) {
+    if raw.is_empty() { return }
+    let h = d.tiny_height
+    let sign = if after { 1.0 } else { -1.0 }
+    let cx = x
+    let cy = y
+    if side & 1 == 1 {
+        cx += (if side == 3 { -1.0 } else { 1.0 }) * (5.0 + width / 2.0)
+        cy += sign * (7.0 + h / 2.0)
+    } else {
+        cx += sign * (9.0 + width / 2.0)
+        cy += (if side == 0 { -1.0 } else { 1.0 }) * (3.0 + h / 2.0)
+    }
+    d.texts.push(Cardinality { text: decode_entities(raw), x: cx, y: cy })
+    d.x1 = geo.js.min(d.x1, cx - width / 2.0)
+    d.x2 = geo.js.max(d.x2, cx + width / 2.0)
+    d.y1 = geo.js.min(d.y1, cy - h / 2.0)
+    d.y2 = geo.js.max(d.y2, cy + h / 2.0)
+}
+
+/// Half the height of a loop's opening, for the `k`th loop on a class.
+priv fn class_loop_spread(card: ClassCard, k: u64) -> f64 { geo.js.min(card.h / 2.0 - 4.0, 8.0 + k.to_f64() * 6.0) }
+
+/// Places the texts at the ends of the edges, and the loops. Answers how many loops each edge's class had before it.
+fn ClassDrawing.place_texts(mut d: ClassDrawing) -> Vec<u64> {
+    let seen: Vec<u64> = std.Vec.filled(d.nodes.len(), 0)
+    let out: Vec<u64> = []
+    for i in 0..d.edges.len() {
+        let e = d.graph.edges[i].clone()
+        let src = d.edges[i].src
+        let start_w = d.start_room[i]
+        let end_w = d.end_room[i]
+        out.push(seen[src])
+        if src == d.edges[i].dst {
+            let k = seen[src]
+            seen[src] += 1
+            let c = d.nodes[src]
+            let x = c.x + d.cards[src].w / 2.0
+            let spread = class_loop_spread(d.cards[src], k)
+            d.cardinality(e.start_title, start_w, x, c.y - spread, 1, false)
+            d.cardinality(e.end_title, end_w, x, c.y + spread, 1, true)
+            d.edges[i].label_x = c.x + d.cards[src].w / 2.0 + LOOP + k.to_f64() * 8.0 + 4.0 + d.edges[i].label_w / 2.0
+            d.edges[i].label_y = c.y
+            continue
+        }
+        let route = d.edges[i].route.clone()
+        if route.len() < 6 { continue }
+        let last = route.len() - 3
+        let from = d.starts[i]
+        let to = d.ends[i]
+        d.cardinality(e.start_title, start_w, route[0], route[1], if from is .Some(m) { m.side } else { 2 }, if from is .Some(m) { m.after } else { true })
+        d.cardinality(e.end_title, end_w, route[last], route[last + 1], if to is .Some(m) { m.side } else { 0 }, if to is .Some(m) { m.after } else { true })
+    }
+    out
+}
+
+priv fn member_svg(lines: [MemberLine], kind: str, x: f64, from: f64, size: f64, style: ResolvedStyle) -> str {
+    let line_height = geo.js.round(size * 1.5)
+    let baseline = from + SECTION_PAD + line_height / 2.0 + size * 0.35
+    let out = ""
+    for line in lines {
+        let mark = match line.classifier {
+            "$$" => " pele-static\"${if style.text.is_empty() { " style=\"text-decoration:underline\"" } else { "${style.text[..style.text.len() - 1]}text-decoration:underline\"" }}"
+            "*" => " pele-abstract\" font-style=\"italic\"${style.text}"
+            _ => "\"${style.text}"
+        }
+        out.push("<text class=\"pele-member pele-$kind$mark x=\"${num(x)}\" y=\"${num(baseline)}\">${esc(line.text)}</text>")
+        baseline += line_height
+    }
+    out
+}
+
+fn ClassDrawing.class_svg(d: ClassDrawing, card: ClassCard, c: ClassNode, id: str, at: str) -> str {
+    let left = -card.w / 2.0
+    let top = -card.h / 2.0
+    let style = card.style
+    let member_size = geo.js.round(card.font_size * 0.875)
+    let ink = ink_fill(style)
+    let first = top + card.title_h
+    let second = first + card.attributes_h
+    let body = "<rect x=\"${num(left)}\" y=\"${num(top)}\" width=\"${num(card.w)}\" height=\"${num(card.h)}\"$SHAPE_ATTRS${rounded(style.shape)}/>"
+    if card.h > card.title_h {
+        let stroke = if style.stroke.is_empty() { "" } else { " style=\"stroke:${esc(style.stroke)}\"" }
+        body.push("<path class=\"pele-divider\" d=\"M${num(left)},${num(first)}H${num(-left)}M${num(left)},${num(second)}H${num(-left)}\" fill=\"none\" stroke=\"var(--_b)\"$stroke/>")
+    }
+    let y = top + CARD_TITLE_PAD
+    for text in card.annotations {
+        body.push("<text class=\"pele-annotation\" x=\"0\" y=\"${num(y + d.tiny_height / 2.0 + d.tiny * 0.35)}\" text-anchor=\"middle\" font-size=\"${number_text(d.tiny)}\"${if ink.is_empty() { " fill=\"var(--_m)\"" } else { ink }}>${esc(text)}</text>")
+        y += d.tiny_height
+    }
+    let title_size = if card.font_size == d.look.size { "" } else { " font-size=\"${num(card.font_size)}\"" }
+    body.push(label_svg(card.label, 0.0, (y + first - CARD_TITLE_PAD) / 2.0, " class=\"pele-label\"$title_size font-weight=\"var(--_hw)\"$ink${style.text}"))
+    if !card.attributes.is_empty() || !card.methods.is_empty() {
+        let attributes = member_svg(card.attributes, "attribute", left + CARD_PAD, first, member_size, style)
+        let methods = member_svg(card.methods, "method", left + CARD_PAD, second, member_size, style)
+        body.push("<g class=\"pele-members\" font-size=\"${number_text(member_size)}\"$ink>$attributes$methods</g>")
+    }
+    if !c.tooltip.is_empty() { body = "<title>${esc_text(c.tooltip)}</title>$body" }
+    if !c.link.is_empty() { body = linked(body, c.link, if c.link_target is "_self" | "_blank" | "_parent" | "_top" { " target=\"${c.link_target}\"" } else { "" }) }
+    "<g class=\"pele-node pele-class${class_names(rx("^default\\s?").replace_all(c.css, ""))}\" data-id=\"$id\"$at>$body</g>"
+}
+
+/// The folded sheet of a note.
+priv fn note_svg(w: f64, h: f64) -> str {
+    let r = w / 2.0
+    let t = -h / 2.0
+    let sheet = "<path d=\"M${num(-r)},${num(t)}H${num(r - FOLD)}L${num(r)},${num(t + FOLD)}V${num(-t)}H${num(-r)}Z\" fill=\"var(--_a)\" stroke=\"var(--_b)\" stroke-linejoin=\"round\"/>"
+    "$sheet<path d=\"M${num(r - FOLD)},${num(t)}V${num(t + FOLD)}H${num(r)}\" fill=\"none\" stroke=\"var(--_b)\" stroke-linejoin=\"round\"/>"
+}
+
+/// The parts of a drawing, in groups that lie one over the other.
+@derive(Default)
+struct ClassLayers { clusters: str = "", struck: str = "", nodes: str = "", edges: str = "", labels: str = "", cards: str = "" }
+
+fn ClassDrawing.nodes_svg(d: ClassDrawing, db: ClassDb, ox: f64, oy: f64, mut out: ClassLayers) {
+    let crossings = Crossings { at: Map.new() }
+    if !d.graph.nodes.is_empty() && d.graph.nodes[0].shape is .Namespace { for e in d.edges { crossings.mark(e.route) } }
+    for i in 0..d.nodes.len() {
+        let node = d.graph.nodes[i]
+        let card = d.cards[i]
+        let c = d.nodes[i]
+        let x = c.x + ox
+        let y = c.y + oy
+        let id = esc_text(node.id)
+        let at = " transform=\"translate(${num(x)},${num(y)})\""
+        let label = "${label_svg(card.label, 0.0, 0.0, " class=\"pele-label\" font-size=\"${number_text(d.small)}\"")}</g>"
+        match node.shape {
+            .Class => out.nodes.push(d.class_svg(card, db.classes[node.class], id, at))
+            .Note => out.nodes.push("<g class=\"pele-node pele-note\" data-id=\"$id\"$at>${note_svg(card.w, card.h)}$label")
+            .Interface => out.nodes.push("<g class=\"pele-node pele-interface\" data-id=\"$id\"$at>$label")
+            .Namespace => {
+                let w = if c.is_group { c.w } else { card.w }
+                let h = if c.is_group { c.h } else { card.h }
+                let title_x = if c.is_group { cluster_title_x(c, card.label.width, crossings, GROUP_PAD) } else { c.x }
+                let title_y = y - h / 2.0 + 8.0 + card.label.height / 2.0
+                let attrs = " class=\"pele-cluster-label\" fill=\"var(--_m)\""
+                let struck = c.is_group && title_crossed(c, card.label.width, title_x, crossings)
+                if struck { out.struck.push(struck_title(card.label, title_x + ox, title_y, attrs, id, d.nodes, i)) }
+                let title = if struck { "" } else { label_svg(card.label, title_x + ox, title_y, attrs) }
+                out.clusters.push("<g class=\"pele-cluster pele-namespace\" data-id=\"$id\"><rect x=\"${num(x - w / 2.0)}\" y=\"${num(y - h / 2.0)}\" width=\"${num(w)}\" height=\"${num(h)}\" fill=\"var(--_a)\" fill-opacity=\"0.5\" stroke=\"var(--_b)\"$ROUNDED/>$title</g>")
+            }
+        }
+    }
+}
+
+/// The path of the `k`th loop on a class.
+fn ClassDrawing.loop_edge(d: ClassDrawing, i: u64, k: u64, ox: f64, oy: f64, start_trim: f64, end_trim: f64) -> EdgePath {
+    let c = d.nodes[d.edges[i].src]
+    let card = d.cards[d.edges[i].src]
+    let x = c.x + ox + card.w / 2.0
+    let y = c.y + oy
+    let spread = class_loop_spread(card, k)
+    let reach = LOOP + k.to_f64() * 8.0
+    let out = "C${num(x + reach + start_trim)},${num(y - spread)} ${num(x + reach + end_trim)},${num(y + spread)} ${num(x + end_trim)},${num(y + spread)}"
+    EdgePath { d: "M${num(x + start_trim)},${num(y - spread)}$out", sx: x, sy: y - spread, sdx: -1.0, sdy: 0.0, ex: x, ey: y + spread, edx: -1.0, edy: 0.0 }
+}
+
+fn ClassDrawing.edges_svg(d: ClassDrawing, loop_at: [u64], ox: f64, oy: f64, mut out: ClassLayers) {
+    for i in 0..d.edges.len() {
+        let e = d.graph.edges[i]
+        let start_trim = e.start.trim()
+        let end_trim = e.end.trim()
+        let path = if e.source == e.target {
+            d.loop_edge(i, loop_at[i], ox, oy, start_trim, end_trim)
+        } else {
+            let route = d.edges[i].route.clone()
+            for k in 0..route.len() / 3 {
+                route[3 * k] += ox
+                route[3 * k + 1] += oy
+            }
+            route_path(route, "", start_trim, end_trim, own_reach(start_trim), own_reach(end_trim))
+        }
+        let attrs = if e.note { " stroke-dasharray=\"2 4\"" } else if e.dashed { " stroke-dasharray=\"6 4\"" } else { "" }
+        let start = e.start.drawn(path.sx, path.sy, path.sdx, path.sdy, "var(--_l)")
+        let end = e.end.drawn(path.ex, path.ey, path.edx, path.edy, "var(--_l)")
+        out.edges.push("<g class=\"pele-edge ${if e.note { "pele-note-edge" } else { "pele-relation" }}\" data-id=\"${esc_text(e.id)}\"><path d=\"${path.d}\"$attrs/>$start$end</g>")
+        if d.labels[i].width > 0.0 { out.labels.push(edge_label_svg(e.id, d.labels[i], d.edges[i].label_x + ox, d.edges[i].label_y + oy, "")) }
+    }
+    for t in d.texts {
+        out.cards.push("<text class=\"pele-cardinality\" x=\"${num(t.x + ox)}\" y=\"${num(t.y + oy + d.tiny * 0.35)}\" text-anchor=\"middle\">${esc(t.text)}</text>")
+    }
+}
+
+fn render_class(db: ClassDb, config: Conf, look: Look) -> Drawing needs { Widths } {
+    let conf = config.get("class")
+    let tiny = geo.js.round(look.size * 0.8)
+    let d = ClassDrawing {
+        look: look.clone(), small: geo.js.round(look.size * 0.875), tiny, tiny_height: geo.js.round(tiny * 1.4), graph: build_class_graph(db, !conf.get("hierarchicalNamespaces").is_false())
+    }
+    let root = direction(db.direction)
+    d.add_nodes(db, conf.get("hideEmptyMembersBox").is_true())
+    d.add_edges(!root.is_sideways())
+    let lettered = false
+    for i in 0..d.edges.len() { if d.start_room[i] > 0.0 || d.end_room[i] > 0.0 { lettered = true } }
+    let layout = compound_layout(mut d.nodes, mut d.edges, root, LayeredOptions {
+        node_sep: number_option(conf, "nodeSpacing", 40.0), edge_sep: EDGE_SEP, rank_sep: number_option(conf, "rankSpacing", if lettered { 72.0 } else { 56.0 }), port_sep: 20.0, apart: true
+    })
+
+    for i in 0..d.edges.len() {
+        let routed = d.edges[i].src != d.edges[i].dst && d.edges[i].route.len() >= 6
+        d.starts.push(if routed { d.attach(i, true) } else { .None })
+        d.ends.push(if routed { d.attach(i, false) } else { .None })
+    }
+    for i in 0..d.sides.len() {
+        let list = d.sides[i].1.clone()
+        if list.len() > 1 { d.spread(d.sides[i].0, move list) }
+    }
+    for i in 0..d.edges.len() {
+        d.straighten(d.starts[i])
+        d.straighten(d.ends[i])
+    }
+    d.x2 = layout.width
+    d.y2 = layout.height
+    let loop_at = d.place_texts()
+
+    let ox = PAD - d.x1
+    let oy = PAD - d.y1
+    let width = std.f64.ceil(d.x2 - d.x1 + 2.0 * PAD)
+    let height = std.f64.ceil(d.y2 - d.y1 + 2.0 * PAD)
+    let out = ClassLayers {}
+    d.nodes_svg(db, ox, oy, mut out)
+    d.edges_svg(loop_at, ox, oy, mut out)
+    let content = ""
+    if !out.clusters.is_empty() { content.push("<g class=\"pele-clusters\">${out.clusters}</g>") }
+    if !out.edges.is_empty() { content.push("<g class=\"pele-edges\" fill=\"none\" stroke=\"var(--_l)\" stroke-linecap=\"round\">${out.edges}</g>") }
+    if !out.struck.is_empty() { content.push("<g class=\"pele-cluster-titles\">${out.struck}</g>") }
+    if !out.labels.is_empty() { content.push("<g class=\"pele-edge-labels\" font-size=\"${number_text(d.small)}\">${out.labels}</g>") }
+    if !out.cards.is_empty() { content.push("<g class=\"pele-cardinalities\" font-size=\"${number_text(tiny)}\" fill=\"var(--_m)\">${out.cards}</g>") }
+    content.push("<g class=\"pele-nodes\">${out.nodes}</g>")
+    let titled = with_title(db.title, look, look.size, PAD, width, height, move content)
+    svg_document("class", titled.width, titled.height, look, db.acc, titled.content)
+}

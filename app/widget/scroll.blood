@@ -1,0 +1,296 @@
+/// Boxes that scroll: by wheel, by touchpad, by finger with momentum, and by the thin bars at their edges.
+namespace widget
+
+/// How far a box is scrolled. `to` is where a notched wheel is taking it.
+@derive(Copy)
+struct Scroll {
+    id: u64
+    is_across: bool
+    at: f64 = 0.0
+    from: f64 = 0.0
+    to: f64 = 0.0
+    start: f64 = std.f64.NEG_INFINITY
+    inner: f64 = 0.0
+    view: f64 = 0.0
+    is_wanted: bool = true
+    /// Where the bar was last.
+    bar: geo.Bounds = geo.Bounds {}
+}
+
+/// A finger that scrolls, and the momentum it leaves behind.
+@derive(Copy)
+struct Fling { pointer: u64, id: u64, is_across: bool, speed: f64, time: f64, is_free: bool = false }
+
+/// As wide as upstream's `::-webkit-scrollbar`.
+priv const BAR: f64 = 4.0
+/// How near the edge a press takes the bar.
+priv const BAR_REACH: f64 = 8.0
+priv const LEAST_THUMB: f64 = 24.0
+/// How long a notch of the wheel takes to arrive.
+priv const GLIDE: f64 = 150.0
+/// Time in which momentum falls to a third.
+priv const DECAY: f64 = 325.0
+
+/// How a scrolling box moves. The body goes in a column, or in a row when `is_across`.
+pub fn Ui.scroll(mut ui: Ui, b: Box, is_across: bool, body: (mut Ui) -> ()) {
+    let at = ui.begin(b, if is_across { .Row } else { .Column }, CLIPS | (if is_across { SCROLLS_X } else { SCROLLS_Y }))
+    ui.nodes[at.to_u64()].flow.is_shrinkable = true
+    body(mut ui)
+    ui.finish()
+}
+
+fn Ui.scroll_index(ui: Ui, id: u64) -> Option<u64> { ui.scrolls.find_index({ s => s.id == id }) }
+
+/// Takes in the size of the content and of the box, and returns the offset that fits them.
+fn Ui.settle_scroll(mut ui: Ui, id: u64, inner: f64, view: f64, is_across: bool) -> f64 {
+    let k = ui.scroll_index(id) ?? {
+        ui.scrolls.push(Scroll { id, is_across })
+        ui.scrolls.len() - 1
+    }
+    let most = std.num.max(inner - view, 0.0)
+    let s = ui.scrolls[k]
+    // A list that was described before its box had a size has too few rows.
+    if s.view != view { ui.is_dirty = true }
+    s.inner = inner
+    s.view = view
+    s.is_wanted = true
+    s.is_across = is_across
+    s.to = clamp(s.to, 0.0, most)
+    s.at = clamp(s.at, 0.0, most)
+    ui.scrolls[k] = s
+    s.at
+}
+
+/// How far the box is scrolled, and how much of it is in view.
+pub fn Ui.scroll_offset(ui: Ui, id: u64) -> (f64, f64) {
+    let k = ui.scroll_index(id) ?? return (0.0, 0.0)
+    (ui.scrolls[k].at, ui.scrolls[k].view)
+}
+
+/// Scrolls a box to an offset at once.
+pub fn Ui.scroll_to(mut ui: Ui, id: u64, offset: f64) {
+    let k = ui.scroll_index(id) ?? {
+        ui.scrolls.push(Scroll { id, is_across: false, inner: std.f64.INFINITY })
+        ui.scrolls.len() - 1
+    }
+    let s = ui.scrolls[k]
+    let to = clamp(offset, 0.0, std.num.max(s.inner - s.view, 0.0))
+    if to == s.at && to == s.to { return }
+    ui.scrolls[k] = Scroll { at: to, from: to, to, start: std.f64.NEG_INFINITY, ..s }
+    ui.is_dirty = true
+    ui.must_layout = true
+}
+
+/// Scrolls a box just far enough to show the stretch of its content from `from` to `to`.
+pub fn Ui.show_stretch(mut ui: Ui, id: u64, from: f64, to: f64) {
+    let (offset, view) = ui.scroll_offset(id)
+    if from < offset { ui.scroll_to(id, from) } else if to > offset + view { ui.scroll_to(id, to - view) }
+}
+
+/// Scrolls whatever the box is in just far enough to show it.
+pub fn Ui.reveal(mut ui: Ui, id: u64) {
+    let i = ui.index(id) ?? return
+    if i < ui.places.len() { ui.reveal_in(i, ui.places[i].rect()) }
+}
+
+/// The same for a part of box `i`.
+fn Ui.reveal_in(mut ui: Ui, i: u64, part: geo.Bounds) {
+    let r = part
+    let at = i
+    while at != 0 && ui.nodes[at].afloat is .None {
+        at = ui.nodes[at].parent.to_u64()
+        let node = ui.nodes[at]
+        if !node.has(SCROLLS_X | SCROLLS_Y) { continue }
+        let view = ui.places[at].rect()
+        let (now, _) = ui.scroll_offset(node.id)
+        let (low, high) = if node.has(SCROLLS_X) { (r.x1 - view.x1, r.x2 - view.x2) } else { (r.y1 - view.y1, r.y2 - view.y2) }
+        if low < 0.0 { ui.scroll_to(node.id, now + low) } else if high > 0.0 { ui.scroll_to(node.id, now + std.num.min(high, low)) }
+        r = view
+    }
+}
+
+/// The innermost box around node `i` that can still scroll by `d` in a direction.
+fn Ui.scroller(ui: Ui, i: u64, d: f64, is_across: bool) -> Option<u64> {
+    let at = i
+    loop {
+        let node = ui.nodes[at]
+        if node.has(if is_across { SCROLLS_X } else { SCROLLS_Y }) {
+            if ui.scroll_index(node.id) is .Some(k) {
+                let s = ui.scrolls[k]
+                if d < 0.0 && s.to > 0.0 || d > 0.0 && s.to < s.inner - s.view - 0.5 { return .Some(k) }
+            }
+        }
+        if at == 0 || node.afloat is .Some(_) { return .None }
+        at = node.parent.to_u64()
+    }
+}
+
+fn Ui.on_wheel(mut ui: Ui, w: Wheel) -> Route {
+    let i = ui.hit(geo.pt(w.x, w.y)) ?? return .Canvas
+    ui.hide_tip()
+    if w.mods.ctrl || w.mods.meta { return .Ui }
+    let is_turned = w.mods.shift && w.dx == 0.0
+    let dx = if is_turned { w.dy } else { w.dx }
+    let dy = if is_turned { 0.0 } else { w.dy }
+    for is_across in [false, true] {
+        let d = if is_across { dx } else { dy }
+        if d == 0.0 { continue }
+        let k = ui.scroller(i, d, is_across) ?? continue
+        let s = ui.scrolls[k]
+        let to = clamp(s.to + d, 0.0, s.inner - s.view)
+        if w.is_precise || ui.is_calm {
+            ui.scrolls[k] = Scroll { at: to, from: to, to, start: std.f64.NEG_INFINITY, ..s }
+            ui.must_layout = true
+            ui.is_dirty = true
+        } else {
+            ui.scrolls[k] = Scroll { from: s.at, to, start: ui.now, ..s }
+        }
+    }
+    .Ui
+}
+
+/// Moves what glides or has momentum on to `ui.now`.
+fn Ui.move_scrolls(mut ui: Ui, before: f64) {
+    let is_moved = false
+    for s in mut ui.scrolls {
+        if s.at == s.to { continue }
+        let t = clamp((ui.now - s.start) / GLIDE, 0.0, 1.0)
+        s.at = if t >= 1.0 { s.to } else { s.from + (s.to - s.from) * ease_out(t) }
+        is_moved = true
+    }
+    for f in mut ui.flings {
+        if !f.is_free { continue }
+        let dt = ui.now - before
+        for s in mut ui.scrolls {
+            if s.id != f.id { continue }
+            let to = clamp(s.at + f.speed * dt, 0.0, std.num.max(s.inner - s.view, 0.0))
+            if to == s.at { f.speed = 0.0 }
+            s.at = to
+            s.to = to
+            is_moved = true
+        }
+        f.speed *= std.f64.exp(-dt / DECAY)
+    }
+    ui.flings.retain { f => !f.is_free || f.speed.abs() > 0.02 }
+    if is_moved {
+        ui.must_layout = true
+        ui.is_dirty = true
+    }
+}
+
+fn Ui.is_scrolling(ui: Ui) -> bool {
+    for s in ui.scrolls { if s.at != s.to { return true } }
+    for f in ui.flings { if f.is_free { return true } }
+    false
+}
+
+// Fingers
+
+fn Ui.is_flinging(ui: Ui, pointer: u64) -> bool { ui.flings.find_index({ f => f.pointer == pointer && !f.is_free }) is .Some(_) }
+
+/// Scrolls with a finger. Returns false when there is nothing to scroll that way.
+fn Ui.finger_scroll(mut ui: Ui, h: Hold, before: geo.Point) -> bool {
+    let j = ui.flings.find_index({ f => f.pointer == h.pointer && !f.is_free }) ?? {
+        let dx = h.from.x - h.at.x
+        let dy = h.from.y - h.at.y
+        let i = ui.hit(h.from) ?? return false
+        let is_across = dx.abs() > dy.abs()
+        let k = ui.scroller(i, if is_across { dx } else { dy }, is_across) ?? return false
+        ui.flings.push(Fling { pointer: h.pointer, id: ui.scrolls[k].id, is_across, speed: 0.0, time: ui.now })
+        ui.flings.len() - 1
+    }
+    let f = ui.flings[j]
+    let d = if f.is_across { before.x - h.at.x } else { before.y - h.at.y }
+    let (at, _) = ui.scroll_offset(f.id)
+    ui.scroll_to(f.id, at + d)
+    let dt = ui.now - f.time
+    if dt > 0.0 { ui.flings[j] = Fling { speed: f.speed * 0.4 + d / dt * 0.6, time: ui.now, ..f } }
+    true
+}
+
+/// The finger lifted: what it scrolled goes on by itself, unless it had stopped.
+fn Ui.let_go(mut ui: Ui, pointer: u64) {
+    let j = ui.flings.find_index({ f => f.pointer == pointer && !f.is_free }) ?? return
+    let f = ui.flings[j]
+    if ui.now - f.time > 80.0 || ui.is_calm { let _ = ui.flings.swap_remove(j) ?? f } else { ui.flings[j].is_free = true }
+}
+
+/// A press stops what still moves by itself.
+fn Ui.stop_scroll(mut ui: Ui, i: u64) {
+    if ui.flings.is_empty() { return }
+    let _ = i
+    ui.flings.retain { f => !f.is_free }
+}
+
+// Bars
+
+/// The thumb of a scrolling box: where it is and how far it can go.
+fn Ui.thumb(ui: Ui, i: u64) -> Option<(geo.Bounds, f64)> {
+    let node = ui.nodes[i]
+    let s = ui.scrolls[ui.scroll_index(node.id)?]
+    if s.inner <= s.view + 0.5 { return .None }
+    let r = ui.places[i].rect()
+    let b = ui.border_of(i)
+    let length = s.view - 2.0 * b
+    let size = std.num.max(length * s.view / s.inner, std.num.min(LEAST_THUMB, length))
+    let from = (length - size) * s.at / (s.inner - s.view)
+    if s.is_across {
+        let x = if ui.is_rtl { r.x2 - b - from - size } else { r.x1 + b + from }
+        return .Some((geo.Bounds { x1: x, y1: r.y2 - b - BAR, x2: x + size, y2: r.y2 - b }, length - size))
+    }
+    let x = if ui.is_rtl { r.x1 + b } else { r.x2 - b - BAR }
+    .Some((geo.Bounds { x1: x, y1: r.y1 + b + from, x2: x + BAR, y2: r.y1 + b + from + size }, length - size))
+}
+
+/// Repaints the bars that moved or changed.
+fn Ui.compare_bars(mut ui: Ui) {
+    for k in 0..ui.scrolls.len() {
+        let before = ui.scrolls[k].bar
+        let i = ui.index(ui.scrolls[k].id)
+        let now = if i is .Some(i) { if ui.thumb(i) is .Some((t, _)) { t } else { geo.Bounds {} } } else { geo.Bounds {} }
+        if now == before { continue }
+        ui.scrolls[k].bar = now
+        ui.touch(grown(before, 1.0))
+        ui.touch(grown(now, 1.0))
+    }
+}
+
+/// The scrolling box whose bar is at a point.
+fn Ui.bar_at(ui: Ui, p: geo.Point) -> Option<(u64, bool)> {
+    let i = ui.hit(p)?
+    loop {
+        let node = ui.nodes[i]
+        if node.has(SCROLLS_X | SCROLLS_Y) {
+            if ui.thumb(i) is .Some((t, _)) {
+                let is_across = node.has(SCROLLS_X)
+                let near = if is_across { p.y >= t.y2 - BAR_REACH } else if ui.is_rtl { p.x < t.x1 + BAR_REACH } else { p.x >= t.x2 - BAR_REACH }
+                if near { return .Some((node.id, is_across)) }
+            }
+        }
+        if i == 0 || node.afloat is .Some(_) { return .None }
+        i = node.parent.to_u64()
+    }
+}
+
+/// Holds the thumb where it was pressed. A press beside it brings its middle there first.
+fn Ui.grab_bar(mut ui: Ui, id: u64, is_across: bool, p: Pointer) {
+    let i = ui.index(id) ?? return
+    let (t, _) = ui.thumb(i) ?? return
+    let at = geo.pt(p.x, p.y)
+    let (from, to, here) = if is_across { (t.x1, t.x2, p.x) } else { (t.y1, t.y2, p.y) }
+    let grip = if here >= from && here < to { here - from } else { (to - from) / 2.0 }
+    let h = Hold { pointer: p.id, id: 0, from: at, at, bar: id, is_bar_across: is_across, grip }
+    ui.holds.push(h)
+    ui.drag_bar(h)
+}
+
+fn Ui.drag_bar(mut ui: Ui, h: Hold) {
+    let i = ui.index(h.bar) ?? return
+    let (_, room) = ui.thumb(i) ?? return
+    let r = ui.places[i].rect()
+    let k = ui.scroll_index(h.bar) ?? return
+    let s = ui.scrolls[k]
+    if !(room > 0.0) { return }
+    let along = if h.is_bar_across { if ui.is_rtl { r.x2 - h.at.x - h.grip } else { h.at.x - r.x1 - h.grip } } else { h.at.y - r.y1 - h.grip }
+    ui.scroll_to(h.bar, along / room * (s.inner - s.view))
+}

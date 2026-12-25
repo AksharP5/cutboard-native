@@ -1,0 +1,242 @@
+/// Port of `element/src/bounds.ts`. Bounds of elements in the scene include an arrow's label, as they do upstream
+/// once an element was drawn. `BoundsCache` keeps them for whole-scene work.
+namespace shape
+
+/// `getElementAbsoluteCoords`: where an element lies before its rotation, and the centre it turns around.
+pub fn get_element_absolute_coords(e: model.Element, scene: model.Scene, include_bound_text: bool = false) -> Coords {
+    if e.ty is .Freedraw { return freedraw_coords(e) }
+    if e.is_linear() {
+        let coords = linear_coords(e, linear_element_outline(e))
+        if !include_bound_text { return coords }
+        let .Some(label) = get_bound_text_element(e, scene) else { return coords }
+        let b = bounds_with_label(coords.bounds(), label_box(e, label, coords.center(), e.angle), e.angle)
+        return Coords { x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2, cx: coords.cx, cy: coords.cy }
+    }
+    box_coords(get_text_element_position(e, scene), e)
+}
+
+priv fn box_coords(at: geo.Point, e: model.Element) -> Coords {
+    Coords {
+        x1: at.x
+        y1: at.y
+        x2: at.x + e.width
+        y2: at.y + e.height
+        cx: at.x + e.width / 2.0
+        cy: at.y + e.height / 2.0
+    }
+}
+
+priv fn label_box(e: model.Element, label: model.Element, center: geo.Point, angle: f64) -> geo.Bounds {
+    let at = label_position(e, label, center, angle)
+    geo.Bounds { x1: at.x, y1: at.y, x2: at.x + label.width, y2: at.y + label.height }
+}
+
+/// `getElementBounds`: the axis-aligned box around the element as it is rotated, or before its rotation.
+pub fn get_element_bounds(e: model.Element, scene: model.Scene, non_rotated: bool = false) -> geo.Bounds {
+    let angle = if non_rotated { 0.0 } else { e.angle }
+    if e.ty is .Freedraw { return freedraw_bounds(e, angle) }
+    if e.is_linear() { return linear_bounds(e, scene, angle) }
+    let c = box_coords(get_text_element_position(e, scene), e)
+    if e.ty is .Ellipse { return ellipse_bounds(c, angle) }
+    let spin = rotation(c.center(), angle)
+    if e.ty is .Diamond {
+        return corner_bounds(
+            spin.apply(geo.pt(c.cx, c.y1)),
+            spin.apply(geo.pt(c.cx, c.y2)),
+            spin.apply(geo.pt(c.x1, c.cy)),
+            spin.apply(geo.pt(c.x2, c.cy))
+        )
+    }
+    corner_bounds(
+        spin.apply(geo.pt(c.x1, c.y1)),
+        spin.apply(geo.pt(c.x1, c.y2)),
+        spin.apply(geo.pt(c.x2, c.y2)),
+        spin.apply(geo.pt(c.x2, c.y1))
+    )
+}
+
+priv fn corner_bounds(a: geo.Point, b: geo.Point, c: geo.Point, d: geo.Point) -> geo.Bounds {
+    geo.Bounds {
+        x1: geo.js.min(geo.js.min(a.x, b.x), geo.js.min(c.x, d.x))
+        y1: geo.js.min(geo.js.min(a.y, b.y), geo.js.min(c.y, d.y))
+        x2: geo.js.max(geo.js.max(a.x, b.x), geo.js.max(c.x, d.x))
+        y2: geo.js.max(geo.js.max(a.y, b.y), geo.js.max(c.y, d.y))
+    }
+}
+
+priv fn ellipse_bounds(c: Coords, angle: f64) -> geo.Bounds {
+    let w = (c.x2 - c.x1) / 2.0
+    let h = (c.y2 - c.y1) / 2.0
+    let (sin, cos) = geo.js.sin_cos(angle)
+    let ww = geo.js.hypot(w * cos, h * sin)
+    let hh = geo.js.hypot(h * cos, w * sin)
+    geo.Bounds { x1: c.cx - ww, y1: c.cy - hh, x2: c.cx + ww, y2: c.cy + hh }
+}
+
+priv fn freedraw_bounds(e: model.Element, angle: f64) -> geo.Bounds {
+    let c = freedraw_coords(e)
+    let spin = rotation(geo.pt(c.cx - e.x, c.cy - e.y), angle)
+    if spin.still { return c.bounds() }
+    let b = geo.Bounds.EMPTY
+    for p in e.points { b = b.include(spin.apply(p)) }
+    b.translate(e.x, e.y)
+}
+
+/// `getLinearElementRotatedBounds`.
+priv fn linear_bounds(e: model.Element, scene: model.Scene, angle: f64) -> geo.Bounds {
+    let ops = linear_element_outline(e)
+    let center = linear_coords(e, ops).center()
+    let spin = rotation(center, angle)
+    let b = if e.points.len() < 2 {
+        let first = if e.points.len() == 0 { geo.Point.ZERO } else { e.points[0] }
+        let p = spin.apply(geo.pt(e.x + first.x, e.y + first.y))
+        geo.Bounds { x1: p.x, y1: p.y, x2: p.x, y2: p.y }
+    } else {
+        curve_ops_bounds(ops, spin, geo.pt(e.x, e.y))
+    }
+    if get_bound_text_element(e, scene) is .Some(label) { return bounds_with_label(b, label_box(e, label, center, angle), angle) }
+    b
+}
+
+/// The bounds of what an element draws: its own, except for an ellipse's wedge, whose element is the whole
+/// ellipse.
+pub fn get_element_visible_bounds(e: model.Element, scene: model.Scene) -> geo.Bounds {
+    if !e.is_ellipse_arc() { return get_element_bounds(e, scene) }
+    geo.Bounds.of_points(ellipse_polygon(e))
+}
+
+/// The points `getSegmentsOnEllipse` joins, first and last included.
+priv fn ellipse_polygon(e: model.Element) -> Vec<geo.Point> {
+    let a = e.width / 2.0
+    let b = e.height / 2.0
+    let center = geo.pt(e.x + a, e.y + b)
+    let spin = rotation(center, e.angle)
+    let step = std.f64.PI * 2.0 / 90.0
+    if ellipse_wedge(e) is .Some(arc) {
+        let steps = geo.js.max(1.0, std.f64.ceil(arc.sweep / step))
+        let points: Vec<geo.Point> = Vec.with_capacity(steps.to_u64() + 4)
+        points.push(center)
+        for i in 0..steps.to_u64() + 1 { points.push(spin.apply(on_ellipse(center, a, b, arc.start + i.to_f64() / steps * arc.sweep))) }
+        points.push(center)
+        return points
+    }
+    let points: Vec<geo.Point> = Vec.with_capacity(91)
+    for i in 0..90 { points.push(spin.apply(on_ellipse(center, a, b, i.to_f64() * step))) }
+    points
+}
+
+priv fn bezier_value(t: f64, p0: f64, p1: f64, p2: f64, p3: f64) -> f64 {
+    let u = 1.0 - t
+    std.f64.pow(u, 3.0) * p0 + 3.0 * (u * u) * t * p1 + 3.0 * u * (t * t) * p2 + std.f64.pow(t, 3.0) * p3
+}
+
+/// The range one axis of a cubic curve covers.
+priv fn cubic_range(p0: f64, p1: f64, p2: f64, p3: f64) -> geo.Range {
+    let min = geo.js.min(p0, p3)
+    let max = geo.js.max(p0, p3)
+    let i = p1 - p0
+    let j = p2 - p1
+    let k = p3 - p2
+    let a = 3.0 * i - 6.0 * j + 3.0 * k
+    let b = 6.0 * j - 6.0 * i
+    let c = 3.0 * i
+    let square = b * b - 4.0 * a * c
+    if square >= 0.0 {
+        let root = square.sqrt()
+        let t1 = if a == 0.0 { -c / b } else { (-b + root) / (2.0 * a) }
+        let t2 = if a == 0.0 { t1 } else { (-b - root) / (2.0 * a) }
+        for t in [t1, t2] {
+            if t >= 0.0 && t <= 1.0 {
+                let value = bezier_value(t, p0, p1, p2, p3)
+                min = geo.js.min(min, value)
+                max = geo.js.max(max, value)
+            }
+        }
+    }
+    geo.Range { start: min, end: max }
+}
+
+pub fn get_cubic_bezier_curve_bound(c: geo.Curve) -> geo.Bounds {
+    let x = cubic_range(c.a.x, c.b.x, c.c.x, c.d.x)
+    let y = cubic_range(c.a.y, c.b.y, c.c.y, c.d.y)
+    geo.Bounds { x1: x.start, y1: y.start, x2: x.end, y2: y.end }
+}
+
+pub fn get_bounds_from_points(points: [geo.Point], padding: f64 = 0.0) -> geo.Bounds { pad(geo.Bounds.of_points(points), padding) }
+
+priv fn pad(b: geo.Bounds, by: f64) -> geo.Bounds { geo.Bounds { x1: b.x1 - by, y1: b.y1 - by, x2: b.x2 + by, y2: b.y2 + by } }
+
+/// `getCommonBounds` of the elements at these positions; all zero for none. `width`, `height` and `center` of the
+/// result are upstream's `getCommonBoundingBox`.
+pub fn get_common_bounds(scene: model.Scene, elements: [u64]) -> geo.Bounds {
+    if elements.len() == 0 { return geo.Bounds {} }
+    let b = geo.Bounds.EMPTY
+    for i in elements { b = grow(b, get_element_bounds(scene.elements[i], scene)) }
+    b
+}
+
+pub fn get_dragged_elements_bounds(scene: model.Scene, elements: [u64], drag_offset: geo.Point) -> geo.Bounds {
+    get_common_bounds(scene, elements).translate(drag_offset.x, drag_offset.y)
+}
+
+/// Where the element would lie, before its rotation, at another width and height.
+pub fn get_resized_element_absolute_coords(e: model.Element, width: f64, height: f64, normalize_points: bool) -> geo.Bounds {
+    if !e.is_linear() && !(e.ty is .Freedraw) { return geo.Bounds { x1: e.x, y1: e.y, x2: e.x + width, y2: e.y + height } }
+    let points = e.points.clone()
+    geo.rescale_points(.Y, height, mut points, normalize_points)
+    geo.rescale_points(.X, width, mut points, normalize_points)
+    if e.ty is .Freedraw { return geo.Bounds.of_points(points).translate(e.x, e.y) }
+    get_element_points_coords(e, points)
+}
+
+/// Where a line or arrow would lie, before its rotation, with these points.
+pub fn get_element_points_coords(e: model.Element, points: [geo.Point]) -> geo.Bounds {
+    get_min_max_xy_from_curve_path_ops(open_outline(e, points)).translate(e.x, e.y)
+}
+
+/// Distances kept free around something.
+@derive(Copy, Eq, Show)
+pub struct Offsets { pub top: f64 = 0.0, pub right: f64 = 0.0, pub bottom: f64 = 0.0, pub left: f64 = 0.0 }
+
+/// `aabbForElement`: the box an arrow goes around, grown by `offset`.
+pub fn aabb_for_element(e: model.Element, scene: model.Scene, offset: Offsets = Offsets {}) -> geo.Bounds {
+    let b = if e.is_ellipse_arc() {
+        // The wedge is all there is of it to go around.
+        get_element_visible_bounds(e, scene)
+    } else {
+        let spin = rotation(element_center_point(e, scene), e.angle)
+        corner_bounds(
+            spin.apply(geo.pt(e.x, e.y)),
+            spin.apply(geo.pt(e.x + e.width, e.y)),
+            spin.apply(geo.pt(e.x + e.width, e.y + e.height)),
+            spin.apply(geo.pt(e.x, e.y + e.height))
+        )
+    }
+    geo.Bounds { x1: b.x1 - offset.left, y1: b.y1 - offset.top, x2: b.x2 + offset.right, y2: b.y2 + offset.bottom }
+}
+
+pub fn point_inside_bounds(p: geo.Point, b: geo.Bounds) -> bool { p.x > b.x1 && p.x < b.x2 && p.y > b.y1 && p.y < b.y2 }
+
+pub fn point_inside_bounds_inclusive(p: geo.Point, b: geo.Bounds) -> bool {
+    p.x >= b.x1 && p.x <= b.x2 && p.y >= b.y1 && p.y <= b.y2
+}
+
+/// Whether the boxes overlap by more than an edge.
+pub fn do_bounds_intersect(a: geo.Bounds, b: geo.Bounds) -> bool { a.x1 < b.x2 && a.x2 > b.x1 && a.y1 < b.y2 && a.y2 > b.y1 }
+
+pub fn bounds_contain_bounds(outer: geo.Bounds, inner: geo.Bounds) -> bool {
+    point_inside_bounds_inclusive(geo.pt(inner.x1, inner.y1), outer) && point_inside_bounds_inclusive(geo.pt(inner.x2, inner.y2), outer)
+}
+
+pub fn element_center_point(e: model.Element, scene: model.Scene) -> geo.Point {
+    if e.is_linear() || e.ty is .Freedraw { return linear_element_center(e) }
+    geo.get_center_for_bounds(get_element_bounds(e, scene))
+}
+
+/// `getSelectionBoxShape`: the rotated box around the element and its label, clockwise from the top left.
+pub fn get_selection_box_shape(e: model.Element, scene: model.Scene, padding: f64 = 10.0) -> [geo.Point; 4] {
+    let c = get_element_absolute_coords(e, scene, true)
+    let b = pad(c.bounds(), padding)
+    let spin = rotation(c.center(), e.angle)
+    [spin.apply(geo.pt(b.x1, b.y1)), spin.apply(geo.pt(b.x2, b.y1)), spin.apply(geo.pt(b.x2, b.y2)), spin.apply(geo.pt(b.x1, b.y2))]
+}

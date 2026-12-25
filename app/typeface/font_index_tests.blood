@@ -1,0 +1,74 @@
+namespace typeface
+
+priv const FIXTURES: str = "app/typeface/fixtures/fonts"
+
+test "the index has the characters that the fonts have" {
+    provide { std.sys.SystemFs } {
+        for entry in std.sys.Fs.list(FIXTURES)? {
+            let path = "$FIXTURES/${entry.name}"
+            if !is_font_name(path) { continue }
+            let d = std.sys.Fs.read(path)?
+            let face = plainest_face(d)
+            let spans = face.coverage(d)
+            let wrong: u64 = 0
+            for cp in 0u32..0x110000 { if has_char(spans, cp) != (face.glyph(d, cp) != 0) { wrong += 1 } }
+            assert (entry.name.clone(), wrong) == (entry.name.clone(), 0)
+        }
+    }
+}
+
+test "a font is read again only when it changed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at: Option<str> = .Some("${dir.path()}/cache/fonts")
+        let thai = "${dir.path()}/a.ttf"
+        let lao = "${dir.path()}/b.ttf"
+        std.sys.Fs.write(thai, std.sys.Fs.read("$FIXTURES/NotoSansThai-Regular.ttf")?)?
+        std.sys.Fs.write(lao, std.sys.Fs.read("$FIXTURES/NotoSansLao-Regular.ttf")?)?
+        let files = font_files([thai.clone(), lao.clone()])
+        let first = FontIndex.current(files, at)
+        assert first.best_for('ก') == [thai.clone()] && first.best_for('ສ') == [lao.clone()]
+        let .Some(path) = at else { fail NotFound {} }
+        let saved = std.sys.Fs.read(path)?
+
+        // Known fonts come from the index: one that lies about them is believed.
+        let lying = parse_index(saved) ?? FontIndex {}
+        assert lying.fonts.len() == 2
+        lying.fonts[0].count = 0
+        save_index(lying, path)
+        assert FontIndex.current(files, at).best_for('ก').is_empty()
+
+        // The time says that the first one changed.
+        std.sys.Fs.write(thai, std.sys.Fs.read("$FIXTURES/NotoSansTamil-Regular.ttf")?)?
+        let second = FontIndex.current(files, at)
+        assert second.best_for('ก').is_empty() && second.best_for('க') == [thai.clone()] && second.best_for('ສ') == [lao.clone()]
+
+        // A font that is gone leaves the index.
+        let third = FontIndex.current(font_files([lao.clone()]), at)
+        assert third.best_for('க').is_empty() && third.best_for('ສ') == [lao.clone()]
+        assert load_index(path).fonts.len() == 1
+    }
+}
+
+test "a damaged index only means that the fonts are read again" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = "${dir.path()}/fonts"
+        let thai = "$FIXTURES/NotoSansThai-Regular.ttf"
+        let files = font_files([thai.clone()])
+        let _ = FontIndex.current(files, .Some(path.clone()))
+        let good = std.sys.Fs.read(path)?
+        assert parse_index(good).is_some()
+        for length in 0..good.len() { assert parse_index(good[0..length]).is_none() }
+        for i in 0..good.len() {
+            let bad = good.clone()
+            bad[i] = bad[i] ^ 0x10
+            assert parse_index(bad).is_none()
+        }
+        std.sys.Fs.write(path, good[0..good.len() / 2].to_vec())?
+        assert FontIndex.current(files, .Some(path.clone())).best_for('ก') == [thai.clone()]
+        assert std.sys.Fs.read(path)? == good
+    }
+}

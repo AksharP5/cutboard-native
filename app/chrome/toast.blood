@@ -1,0 +1,19 @@
+/// Short messages at the bottom. Port of `components/Toast.tsx` and what `App.tsx` does around it.
+namespace chrome
+
+pub struct ToastState { priv version: u64 = 0 }
+
+fn describe_toast(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    // The time a toast has is kept here, where the pointer on it can stop the clock. The editor sets its timer for
+    // every new one.
+    if e.has_timer(.ToastEnd) {
+        e.clear_timer(.ToastEnd)
+        p.toast.version += 1
+    }
+    let .Some(toast) = e.state.toast else { return }
+    let action = if toast.action is .Some(a) { p.say(a.label) } else { "" }
+    let reply = ui.toast(p.say(toast.message), action: action, is_closable: toast.closable, close_name: p.t("buttons.close"), duration: toast.duration ?? editor.DEFAULT_TOAST_TIMEOUT, version: p.toast.version)
+    if !reply.closed { return }
+    if reply.acted { p.requests.append_move(e.handle(.ToastButton, p.now)) } else { e.state.toast = .None }
+    p.commit(mut e)
+}

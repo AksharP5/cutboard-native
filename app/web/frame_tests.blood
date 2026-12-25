@@ -1,0 +1,50 @@
+namespace web
+
+priv fn seen(parts: [Patch], x: u32, y: u32) -> u64 {
+    let n: u64 = 0
+    for r in parts { if x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h { n += 1 } }
+    n
+}
+
+test "a view is cut exactly where the interface is, without overlaps" {
+    let covered = [
+        geo.Bounds { x1: 0.0, y1: 0.0, x2: 30.0, y2: 12.0 }, geo.Bounds { x1: 20.0, y1: 8.0, x2: 44.0, y2: 30.0 }
+        geo.Bounds { x1: 22.0, y1: 10.0, x2: 26.0, y2: 14.0 }, geo.Bounds { x1: 100.0, y1: 0.0, x2: 200.0, y2: 40.0 }
+    ]
+    let parts = uncovered(10, 5, 60, 40, 1.0, covered)
+    for y in 0u32..40 {
+        for x in 0u32..60 {
+            let at = geo.pt(x.to_f64() + 10.5, y.to_f64() + 5.5)
+            let is_covered = covered.any({ c => at.x >= c.x1 && at.x < c.x2 && at.y >= c.y1 && at.y < c.y2 })
+            assert seen(parts, x, y) == (if is_covered { 0 } else { 1 })
+        }
+    }
+}
+
+test "a turned page takes the pointer only on the element" {
+    let place = Place {
+        x: 100.0, y: 100.0, zoom: 1.0, width: 200.0, height: 100.0, angle: 0.5, opacity: 1.0, radius: 0.0, padding: 0.0, is_visible: true, is_active: true, is_hovered: false
+    }
+    let frame = frame_of(place, 2.0, 2000.0, 2000.0, 0.0) ?? return assert false
+    let put = frame.put(place, 2.0, [geo.Bounds { x1: 190.0, y1: 140.0, x2: 210.0, y2: 160.0 }])
+    for y in 0u32..40 {
+        for x in 0u32..40 {
+            let at = geo.pt(x.to_f64() * 10.0 + 1.0, y.to_f64() * 10.0 + 1.0)
+            let is_covered = at.x >= 190.0 && at.x < 210.0 && at.y >= 140.0 && at.y < 160.0
+            assert put.takes(geo.pt(at.x * 2.0 - put.x.to_f64(), at.y * 2.0 - put.y.to_f64())) == (place.contains(place.to_element(at)) && !is_covered)
+        }
+    }
+}
+
+test "a pan moves the view and only a new part of the page needs a new one" {
+    let place = Place {
+        x: -500.0, y: 40.0, zoom: 1.0, width: 3000.0, height: 100.0, angle: 0.0, opacity: 1.0, radius: 0.0, padding: 0.0, is_visible: true, is_active: true, is_hovered: false
+    }
+    let frame = frame_of(place, 1.0, 800.0, 600.0, 192.0) ?? return assert false
+    assert (frame.w, frame.h) == (1184, 100)
+    let moved = Place { x: -600.0, ..place }
+    assert frame.does(frame_of(moved, 1.0, 800.0, 600.0, 0.0) ?? return assert false)
+    assert frame.put(moved, 1.0, []).x == frame.put(place, 1.0, []).x - 100
+    let far = Place { x: -700.0, ..place }
+    assert !frame.does(frame_of(far, 1.0, 800.0, 600.0, 0.0) ?? return assert false)
+}

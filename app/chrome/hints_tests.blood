@@ -1,0 +1,82 @@
+/// What the line under the toolbar says after every press, key and move, compared with what upstream's app said after
+/// the same ones. `oracle/chrome-hints.ts` writes the fixture.
+namespace chrome
+
+priv fn words_in(move list: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    while list.next_elem()? is .Some(x) { if (try x.as_str()) is .Ok(word) { out.push(word) } }
+    out
+}
+
+priv fn numbers_in(move list: std.json.Cursor) -> Vec<f64> fails { std.json.Bad } {
+    let out: Vec<f64> = []
+    while list.next_elem()? is .Some(x) { if (try x.as_f64()) is .Ok(n) { out.push(n) } }
+    out
+}
+
+test "hints say what upstream's say" { provide { std.sys.SystemFs } {
+    let plays = std.json.Cursor.new(std.sys.Fs.read_text("app/chrome/fixtures/hints.json")?)
+    let wrong: Vec<str> = []
+    let steps: u64 = 0
+    while plays.next_elem()? is .Some(play) {
+        let name = play.index(0)?.as_str()?
+        let s = Stage.open()?
+        defer s.close()
+        let (held, is_down) = (editor.Mods {}, false)
+        let list = play.index(1)?
+        while list.next_elem()? is .Some(entry) {
+            let words = words_in(entry.index(0)?)?
+            let at = numbers_in(entry.index(0)?)?
+            match words[0] {
+                "key" => {
+                    let mods = held
+                    for w in words[1..] { if w == "Control" { mods.ctrl = true } }
+                    s.key(words[1], mods)
+                }
+                "hold" | "release" => {
+                    held.alt = words[0] == "hold"
+                    s.send(.Key(editor.Key { key: words[1].clone(), code: "AltLeft", mods: held, down: held.alt }))
+                }
+                "type" => s.type_text(words[1])
+                kind => {
+                    if kind == "down" { s.wait(550.0) }
+                    if kind != "move" { is_down = kind == "down" }
+                    let phase: editor.Phase = match kind { "down" => .Down, "up" => .Up, _ => .Move }
+                    s.send(.Pointer(editor.Pointer { phase, x: at[0], y: at[1], buttons: if is_down { 1 } else { 0 }, clicks: 1, mods: held, pressure: if is_down { 0.5 } else { 0.0 } }))
+                }
+            }
+            s.wait(60.0)
+            steps += 1
+            let theirs = entry.index(1)?.as_str()?
+            let said = s.c.parts.hints(mut s.e)
+            let ours = if said.is_empty() { "" } else { joined(said).replace("<kbd>", "").replace("</kbd>", "") }
+            if ours != theirs { wrong.push("$name ${std.text.join(words, " ")}: \"$ours\", theirs \"$theirs\"") }
+        }
+    }
+    assert steps == 178
+    std.test.assert_eq(std.text.join(wrong, "\n"), wrong.len(), 0)
+} }
+
+test "an image is cropped from its button, and Enter ends that" { provide { std.sys.SystemFs } {
+    let s = Stage.open()?
+    defer s.close()
+    s.e.scene.push(model.Element { id: "picture", ty: .Image, x: 600.0, y: 350.0, width: 200.0, height: 120.0, file_id: .Some("file"), status: .Saved })
+    s.key("a", CTRL)
+    assert joined(s.c.parts.hints(mut s.e)).contains("to crop the image")
+    s.click(.Button, "Crop image")?
+    assert s.e.state.cropping_element_id == .Some("picture")
+    assert joined(s.c.parts.hints(mut s.e)).contains("to finish cropping")
+    s.key("Enter")
+    assert s.e.state.cropping_element_id.is_none() && s.e.scene.elements[0].crop.is_none()
+} }
+
+test "the address of an embedded page can be changed but not removed" { provide { std.sys.SystemFs } {
+    let s = Stage.open()?
+    defer s.close()
+    s.e.scene.push(model.Element { id: "page", ty: .Embeddable, x: 600.0, y: 350.0, width: 300.0, height: 200.0, link: .Some("https://example.com") })
+    s.key("a", CTRL)
+    s.key("k", CTRL)
+    s.key("Escape")
+    assert s.e.state.show_hyperlink_popup is .Info
+    assert s.has(.Button, "Edit") && !s.has(.Button, "Remove")
+} }

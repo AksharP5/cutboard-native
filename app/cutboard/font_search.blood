@@ -1,0 +1,54 @@
+/// Looks for installed fonts on a thread of its own, so that drawing goes on while thousands of files are read. Text
+/// that is there already shows the boxes of missing characters until they are found; new text waits for them.
+namespace cutboard
+
+/// Whose text needs the fonts. Each has its own.
+@derive(Copy)
+enum FontOwner { Drawing, Interface }
+
+struct WantedFonts { fonts: typeface.Wanted, owner: FontOwner }
+linear struct FoundFonts { fonts: typeface.Found, owner: FontOwner }
+
+fn FoundFonts.close(move f: FoundFonts) {
+    let FoundFonts { fonts, .. } = move f
+    fonts.close()
+}
+
+/// Finds what is wanted until its scope is cancelled, and sleeps while nothing is.
+fn find_fonts(wanted: std.sync.Channel<WantedFonts>, found: std.sync.Channel<FoundFonts>, places: service.Places, waker: platform.Waker) needs { std.sys.Fs, std.tasks.Tasks, platform.Sdl } {
+    let for_drawing = places.font_finder()
+    let for_interface = places.font_finder()
+    while (try wanted.recv()) is .Ok(next) {
+        let fonts = match next.owner {
+            .Drawing => for_drawing.find(next.fonts)
+            .Interface => for_interface.find(next.fonts)
+        }
+        match move found.try_send(FoundFonts { fonts: move fonts, owner: next.owner }) {
+            .Ok(_) => waker.wake(0)
+            .Err(.Full { item }) | .Err(.Closed { item }) => item.close()
+        }
+    }
+}
+
+/// Asks for what the text just shown lacks.
+fn Desk.ask_for_fonts(mut d: Desk, wanted: std.sync.Channel<WantedFonts>) {
+    if d.editor.fonts.take_missing() is .Some(fonts) { let _ = wanted.try_send(WantedFonts { fonts, owner: .Drawing }) }
+    if d.chrome.fonts.take_missing() is .Some(fonts) { let _ = wanted.try_send(WantedFonts { fonts, owner: .Interface }) }
+}
+
+/// Uses fonts that were found, and goes on with the events that waited for them.
+fn Desk.take_fonts(mut d: Desk, mut app: platform.App, move found: FoundFonts) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
+    let FoundFonts { fonts, owner } = move found
+    match owner {
+        .Drawing => {
+            if d.editor.fonts.add(move fonts) { d.view.fonts_changed() }
+            for event in move std.mem.take(mut d.held) { d.send(mut app, move event) }
+        }
+        .Interface => {
+            if d.chrome.fonts.add(move fonts) {
+                d.chrome.ui.fonts_changed()
+                d.chrome.invalidate()
+            }
+        }
+    }
+}

@@ -1,0 +1,65 @@
+/// The clipboard in all the formats that drawings, texts, pictures and files travel in.
+namespace cutboard
+
+/// Reads it for the editor or a text field. Files that were copied in a file manager are read by a job.
+fn Desk.read_clipboard(mut d: Desk, mut app: platform.App, id: u32) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
+    let (content, paths) = clipboard_content()
+    if paths.is_empty() { d.send(mut app, .Reply(.Clipboard { id, content })) } else { d.jobs.push(.ReadPasted { id, content, paths }) }
+}
+
+priv fn clipboard_content() -> (editor.ClipboardContent, Vec<str>) needs { platform.Sdl } {
+    let types = platform.clipboard_types()
+    if types.contains("text/uri-list") {
+        // File managers offer the paths as text too.
+        let paths = platform.paths_from_uri_list(clipboard_text("text/uri-list"))
+        if paths.len() > 0 { return (editor.ClipboardContent {}, paths) }
+    }
+    let content = editor.ClipboardContent {}
+    if types.contains(data.MIME_EXCALIDRAW_CLIPBOARD) { content.elements = clipboard_text(data.MIME_EXCALIDRAW_CLIPBOARD) }
+    if types.contains(data.MIME_TEXT) { content.text = clipboard_text(data.MIME_TEXT) }
+    if types.contains(data.MIME_HTML) { content.html = clipboard_text(data.MIME_HTML) }
+    if types.contains(data.MIME_SVG) { content.svg = clipboard_text(data.MIME_SVG) }
+    // The same picture is usually there in several formats.
+    let picture = if types.contains(data.MIME_PNG) { Option.Some(data.MIME_PNG.clone()) } else { first_picture(types) }
+    if picture is .Some(mime) {
+        if platform.read_clipboard(mime) is .Some(bytes) { content.files.push(editor.File { mime_type: mime.clone(), bytes }) }
+    }
+    (move content, [])
+}
+
+priv fn first_picture(types: [str]) -> Option<str> {
+    for mime in types { if mime != data.MIME_SVG && data.is_supported_image_file_type(mime) { return .Some(mime.clone()) } }
+    .None
+}
+
+priv fn clipboard_text(mime: str) -> str needs { platform.Sdl } {
+    let bytes = platform.read_clipboard(mime) ?? []
+    // Some programs count the NUL at the end.
+    while bytes.len() > 0 && bytes[bytes.len() - 1] == 0 { bytes.truncate(bytes.len() - 1) }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Best format first.
+fn clip_items(move content: editor.ClipboardContent) -> Vec<platform.ClipItem> {
+    let items: Vec<platform.ClipItem> = []
+    let texts: [(str, str); 4] = [
+        (data.MIME_EXCALIDRAW_CLIPBOARD.clone(), std.mem.take(mut content.elements)), (data.MIME_TEXT.clone(), std.mem.take(mut content.text))
+        (data.MIME_HTML.clone(), std.mem.take(mut content.html)), (data.MIME_SVG.clone(), std.mem.take(mut content.svg))
+    ]
+    for (mime, text) in texts { if text != "" { items.push(platform.ClipItem { mime: mime.clone(), data: .Bytes(std.bytes.of_str(text)) }) } }
+    for file in move content.files { items.push(platform.ClipItem { mime: file.mime_type.clone(), data: .Bytes(move file.bytes) }) }
+    items
+}
+
+/// An SVG is text as well, for editors of text.
+fn svg_items(move bytes: Vec<u8>) -> Vec<platform.ClipItem> {
+    [platform.ClipItem { mime: data.MIME_TEXT.clone(), data: .Bytes(bytes.clone()) }, platform.ClipItem { mime: data.MIME_SVG.clone(), data: .Bytes(move bytes) }]
+}
+
+/// Paint and many other Windows programs take only a bitmap.
+fn png_items(move bytes: Vec<u8>) -> Vec<platform.ClipItem> {
+    let bitmap = if std.os.target() is .Windows { render.bitmap_file(bytes) catch { _ => [] } } else { [] }
+    let items = [platform.ClipItem { mime: data.MIME_PNG.clone(), data: .Bytes(move bytes) }]
+    if !bitmap.is_empty() { items.push(platform.ClipItem { mime: model.MIME_BMP.clone(), data: .Bytes(move bitmap) }) }
+    items
+}

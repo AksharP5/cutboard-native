@@ -1,0 +1,47 @@
+/// Downloads never reach into this computer or its network.
+namespace assets
+
+priv fn refused(address: str, move routes: Vec<http.StubRoute>) -> str {
+    provide { http.Client.Stub(http.ClientStubConfig { routes: move routes, default_reply: .Some(answer(200, "secret")) }) } {
+        let got = try fetch_public(address, "image/*", 1000)
+        if got is .Err(why) { why.message.clone() } else { "" }
+    }
+}
+
+priv fn sent_to(place: str) -> http.StubReply {
+    let headers = http.ClientHeaders.new()
+    let _ = try headers.set("Location", place)
+    .Ok { status: 302, headers }
+}
+
+test "private and local addresses are refused before anything is sent" {
+    for address in [
+        "http://127.0.0.1/a.png", "http://10.0.0.8/a.png", "http://192.168.1.2/a.png", "http://172.16.0.1/a.png", "http://169.254.169.254/latest/meta-data", "http://100.64.0.1/a", "http://0.0.0.0/a"
+        "http://[::1]/a.png", "http://[fc00::1]/a", "http://[fe80::1]/a", "http://[::ffff:127.0.0.1]/a", "http://[::ffff:7f00:1]/a", "http://224.0.0.1/a"
+    ] { std.test.assert_eq(address, refused(address, []), "Private asset URLs are not allowed.") }
+    for address in ["http://localhost/a.png", "http://LOCALHOST/a", "https://app.localhost/a", "https://example.com:8443/a.png", "http://user:secret@example.com/a.png", "ftp://example.com/a.png", "file:///etc/passwd", "a.png"] {
+        std.test.assert_eq(address, refused(address, []), "Asset URLs must use public HTTP or HTTPS services.")
+    }
+    assert refused("https://93.184.216.34/a.png", []) == ""
+}
+
+test "a redirect is checked like the address itself" {
+    let first = "https://example.com/a.png"
+    for (place, why) in [
+        ("http://127.0.0.1:80/admin", "Private asset URLs are not allowed."), ("//192.168.0.1/", "Private asset URLs are not allowed."), ("http://localhost/", "Asset URLs must use public HTTP or HTTPS services.")
+        ("https://example.com:9000/", "Asset URLs must use public HTTP or HTTPS services."), ("file:///etc/passwd", "Asset URLs must use public HTTP or HTTPS services."), (first.clone(), "Asset URL redirected too many times.")
+    ] { std.test.assert_eq(place, refused(first, [route(first, sent_to(place))]), why) }
+
+    provide { http.Client.Stub(http.ClientStubConfig { routes: [route(first, sent_to("/b.png")), route("https://example.com/b.png", answer(200, "b"))] }) } {
+        let got = fetch_public(first)?
+        assert got.url == "https://example.com/b.png" && std.text.from_utf8_lossy(got.bytes) == "b"
+    }
+}
+
+test "what is too large or missing is said" {
+    let at = "https://example.com/a.png"
+    let large = ""
+    for _ in 0..1001 { large.push("x") }
+    assert refused(at, [route(at, answer(200, large))]) == "Asset response exceeds 1000 bytes."
+    assert refused(at, [route(at, answer(404, ""))]) == "Asset source returned HTTP 404."
+}

@@ -1,0 +1,129 @@
+/// Where a system's own web view goes, on macOS and Windows. It lies over the canvas, so it is only as large as what the window shows of the element,
+/// it is cut where the interface is, and its document does the turning.
+namespace web
+
+/// Device pixels from the whole pixel that the element's unturned corner is in. `phase` is how far into that pixel the corner is.
+@derive(Copy, Eq, Show)
+struct Frame { x: i32, y: i32, w: u32, h: u32, phase_x: f64, phase_y: f64 }
+
+/// What the view needs to know when it moves, in device pixels.
+@derive(Eq, Show)
+struct Put {
+    /// From the window's top left corner.
+    x: i32
+    y: i32
+    w: u32
+    h: u32
+    /// The element's corners in the view. Outside them the pointer is the canvas's.
+    corners: Vec<geo.Point>
+    /// The view without what the interface covers, in rectangles that don't overlap.
+    parts: Vec<Patch>
+    is_active: bool
+}
+
+priv fn turned_corners(p: Place, density: f64) -> [geo.Point; 4] {
+    let out = [geo.pt(0.0, 0.0), geo.pt(p.width, 0.0), geo.pt(p.width, p.height), geo.pt(0.0, p.height)]
+    for corner in mut out {
+        let at = p.to_canvas(corner)
+        corner = geo.pt(at.x * density, at.y * density)
+    }
+    out
+}
+
+/// What of the turned element is inside a window of `width` by `height` device pixels, and `margin` more. `None` when nothing is.
+priv fn frame_of(p: Place, density: f64, width: f64, height: f64, margin: f64) -> Option<Frame> {
+    let x1 = std.f64.INFINITY
+    let y1 = std.f64.INFINITY
+    let x2 = std.f64.NEG_INFINITY
+    let y2 = std.f64.NEG_INFINITY
+    for c in turned_corners(p, density) {
+        x1 = std.f64.min(x1, c.x)
+        y1 = std.f64.min(y1, c.y)
+        x2 = std.f64.max(x2, c.x)
+        y2 = std.f64.max(y2, c.y)
+    }
+    x1 = std.f64.floor(std.f64.max(x1, -margin))
+    y1 = std.f64.floor(std.f64.max(y1, -margin))
+    x2 = std.f64.ceil(std.f64.min(x2, width + margin))
+    y2 = std.f64.ceil(std.f64.min(y2, height + margin))
+    if x2 <= x1 || y2 <= y1 { return .None }
+    let left = std.f64.floor(p.x * density)
+    let top = std.f64.floor(p.y * density)
+    .Some(Frame {
+        x: (x1 - left).to_i32(), y: (y1 - top).to_i32(), w: (x2 - x1).to_u32(), h: (y2 - y1).to_u32()
+        phase_x: fraction(p.x * density), phase_y: fraction(p.y * density)
+    })
+}
+
+/// Whether a view of `f` still shows everything of `needed`, on the same pixels.
+fn Frame.does(f: Frame, needed: Frame) -> bool {
+    needed.x >= f.x && needed.y >= f.y && needed.x + needed.w.to_i32() <= f.x + f.w.to_i32() && needed.y + needed.h.to_i32() <= f.y + f.h.to_i32()
+        && is_close_phase(f.phase_x, needed.phase_x) && is_close_phase(f.phase_y, needed.phase_y)
+}
+
+/// Where the view of `f` goes for an element at `p`. `covered` are CSS pixels of the window.
+fn Frame.put(f: Frame, p: Place, density: f64, covered: [geo.Bounds]) -> Put {
+    let x = std.f64.floor(p.x * density).to_i32() + f.x
+    let y = std.f64.floor(p.y * density).to_i32() + f.y
+    let corners = [geo.pt(c.x - x.to_f64(), c.y - y.to_f64()) for c in turned_corners(p, density)]
+    Put { x, y, w: f.w, h: f.h, corners, parts: uncovered(x, y, f.w, f.h, density, covered), is_active: p.is_active }
+}
+
+/// The whole window, for a page in fullscreen.
+priv fn whole_window(m: platform.Metrics) -> Put {
+    let w = m.pixel_width.to_f64()
+    let h = m.pixel_height.to_f64()
+    Put {
+        x: 0, y: 0, w: m.pixel_width, h: m.pixel_height, corners: [geo.pt(0.0, 0.0), geo.pt(w, 0.0), geo.pt(w, h), geo.pt(0.0, h)]
+        parts: [Patch { x: 0, y: 0, w: m.pixel_width, h: m.pixel_height }], is_active: true
+    }
+}
+
+/// A rectangle at `x`, `y` in the window without what covers it, cut into bands from top to bottom.
+priv fn uncovered(x: i32, y: i32, w: u32, h: u32, density: f64, covered: [geo.Bounds]) -> Vec<Patch> {
+    let right = w.to_f64()
+    let bottom = h.to_f64()
+    let holes: Vec<geo.Bounds> = []
+    for c in covered {
+        let hole = geo.Bounds {
+            x1: std.f64.max(std.f64.floor(c.x1 * density) - x.to_f64(), 0.0), y1: std.f64.max(std.f64.floor(c.y1 * density) - y.to_f64(), 0.0)
+            x2: std.f64.min(std.f64.ceil(c.x2 * density) - x.to_f64(), right), y2: std.f64.min(std.f64.ceil(c.y2 * density) - y.to_f64(), bottom)
+        }
+        if hole.x1 < hole.x2 && hole.y1 < hole.y2 { holes.push(hole) }
+    }
+    if holes.is_empty() { return [Patch { x: 0, y: 0, w, h }] }
+    holes.sort_by { a, b => if a.x1 < b.x1 { .Less } else if a.x1 > b.x1 { .Greater } else { .Equal } }
+    let out: Vec<Patch> = []
+    let top = 0.0
+    while top < bottom {
+        // The band ends where any hole starts or ends.
+        let end = bottom
+        for hole in holes {
+            if hole.y1 > top { end = std.f64.min(end, hole.y1) }
+            if hole.y2 > top { end = std.f64.min(end, hole.y2) }
+        }
+        let left = 0.0
+        for hole in holes {
+            if hole.y1 > top || hole.y2 <= top { continue }
+            if hole.x1 > left { out.push(patch_of(left, top, hole.x1, end)) }
+            left = std.f64.max(left, hole.x2)
+        }
+        if left < right { out.push(patch_of(left, top, right, end)) }
+        top = end
+    }
+    out
+}
+
+priv fn patch_of(x1: f64, y1: f64, x2: f64, y2: f64) -> Patch { Patch { x: x1.to_u32(), y: y1.to_u32(), w: (x2 - x1).to_u32(), h: (y2 - y1).to_u32() } }
+
+/// Whether the pointer at a point of the view is the page's.
+fn Put.takes(p: Put, at: geo.Point) -> bool {
+    if !p.is_active { return false }
+    for k in 0..p.corners.len() {
+        let a = p.corners[k]
+        let b = p.corners[(k + 1) % p.corners.len()]
+        // Clockwise corners keep the inside on the right.
+        if (b.x - a.x) * (at.y - a.y) - (b.y - a.y) * (at.x - a.x) < 0.0 { return false }
+    }
+    p.parts.any({ r => at.x >= r.x.to_f64() && at.y >= r.y.to_f64() && at.x < (r.x + r.w).to_f64() && at.y < (r.y + r.h).to_f64() })
+}

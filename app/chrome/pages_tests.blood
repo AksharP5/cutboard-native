@@ -1,0 +1,73 @@
+/// The Pages tab of the sidebar and the projects in the menu: what the window is asked for, and what is shown.
+namespace chrome
+
+/// What the window is asked for since the last time.
+priv fn Stage.asks(mut s: Stage) -> Vec<str> { [match wish { .List => "list", .New => "new", .Open => "open", .NewPage => "new page", .OpenPage(path) => path.clone() } for wish in s.c.take_project_wishes()] }
+
+priv fn pages(n: u64) -> Vec<Page> { [Page { name: "Page $i", path: "/work/Page $i.excalidraw" } for i in 0..n] }
+
+/// The page that is marked as the one on the canvas.
+priv fn Stage.marked(s: Stage) -> str {
+    for a in s.c.ui.access() { if a.role is .ListItem && a.checked == .Some(true) { return a.name.clone() } }
+    ""
+}
+
+test "projects are made and opened from the menu, and from the panel while there is none" { provide { std.sys.Host } {
+    let s = Stage.open()?
+    defer s.close()
+    s.click(.Button, "Menu")?
+    s.click(.MenuItem, "New project...")?
+    s.click(.Button, "Menu")?
+    s.click(.MenuItem, "Open project...")?
+    assert s.asks() == ["new", "open"]
+    s.click(.Button, "Library")?
+    s.click(.Tab, "Pages")?
+    s.wait(300.0)
+    assert s.asks() == ["list"]
+    assert !s.has(.Button, "New page...")
+    s.click(.Button, "Open project...")?
+    s.click(.Button, "New project...")?
+    assert s.asks() == ["open", "new"]
+} }
+
+test "pages are opened with the keyboard and the pointer, but not the one that is there" { provide { std.sys.Host } {
+    let s = Stage.open()?
+    defer s.close()
+    s.e.file_actions.active_file = .Some("/work/Page 150.excalidraw")
+    s.key("/", CTRL)
+    s.type_text("pages")
+    s.key("Enter")
+    s.wait(300.0)
+    assert s.asks() == ["list"]
+    s.c.show_project(Project { name: "work", pages: pages(200) })
+    s.wait(300.0)
+    // Far down the list, and still in view and at the keyboard.
+    assert s.marked() == "Page 150"
+    s.key("Enter")
+    assert s.asks().is_empty()
+    s.key("ArrowDown")
+    s.key("Enter")
+    assert s.asks() == ["/work/Page 151.excalidraw"]
+    s.click(.ListItem, "Page 150")?
+    s.click(.ListItem, "Page 149")?
+    s.click(.Button, "New page...")?
+    assert s.asks() == ["/work/Page 149.excalidraw", "new page"]
+    s.c.show_project(Project { name: "work", trouble: "The folder is gone." })
+    s.wait(100.0)
+    assert s.c.ui.access().any({ a => a.name == "The folder is gone." })
+    // With the keyboard elsewhere, the command brings it back to the page on the canvas.
+    s.click(.Button, "Keep sidebar open")?
+    s.draw("r", 300.0, 300.0, 400.0, 400.0)
+    s.key("/", CTRL)
+    s.wait(300.0)
+    s.type_text("pages")
+    s.key("Enter")
+    s.c.show_project(Project { name: "work", pages: pages(200) })
+    s.wait(300.0)
+    s.key("ArrowUp")
+    s.key("Enter")
+    assert s.asks() == ["list", "/work/Page 149.excalidraw"]
+    s.key("Escape")
+    s.settle()
+    assert s.e.state.open_sidebar is .None
+} }

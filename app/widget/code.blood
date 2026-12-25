@@ -1,0 +1,110 @@
+/// A text area for code: the numbers of its lines beside it, its words in colors, and a line that is wrong. It looks as
+/// CodeMirror does where Excalidraw uses it.
+namespace widget
+
+/// Bytes of the text and their color.
+@derive(Copy, Eq)
+pub struct Ink { pub from: u64, pub to: u64, pub ink: raster.Color }
+
+@derive(Eq)
+pub struct CodeStyle {
+    /// From the start to the end, none over another. The rest has the color of the field.
+    pub inks: Vec<Ink> = []
+    pub number_ink: raster.Color = CLEAR
+    pub selected: raster.Color = CLEAR
+    /// The number of the line that is wrong, from 1.
+    pub wrong: Option<u64> = .None
+    pub wrong_fill: raster.Color = CLEAR
+}
+
+/// What is left of the numbers, around them, and between them and the text.
+priv const BEFORE_NUMBERS: f64 = 4.0
+priv const AROUND_NUMBERS: (f64, f64) = (5.0, 3.0)
+priv const BEFORE_CODE: f64 = 6.0
+/// The width of a digit in the fonts for code, in ems.
+priv const DIGIT: f64 = 0.6
+
+priv fn count_lines(text: str) -> u64 {
+    let n: u64 = 1
+    let bytes: [u8] = text
+    for b in bytes { if b == '\n' { n += 1 } }
+    n
+}
+
+/// The room for the numbers of the lines of a text.
+fn gutter(text: str, set: Setting) -> f64 {
+    let digits = "${count_lines(text)}".len().to_f64()
+    BEFORE_NUMBERS + std.num.max(20.0, digits * set.size * DIGIT + AROUND_NUMBERS.0 + AROUND_NUMBERS.1) + BEFORE_CODE
+}
+
+/// The spaces that the line of the caret starts with, as far as the caret.
+fn Field.indent(f: Field) -> str {
+    let (at, _) = f.range()
+    let bytes: [u8] = f.text
+    let start = at
+    while start > 0 && bytes[start - 1] != '\n' { start -= 1 }
+    let end = start
+    while end < at && (bytes[end] == ' ' || bytes[end] == '\t') { end += 1 }
+    f.text[start..end].clone()
+}
+
+/// What is behind the text: the numbers, the line that is wrong, and what is selected.
+fn Ui.paint_code_lines(
+    mut ui: Ui, mut list: raster.List, i: u64, k: u64, code: CodeStyle, mut fonts: typeface.Fonts, mut images: raster.ImageStore
+) needs { std.tasks.Tasks } {
+    let (area, start) = ui.field_area(i, k)
+    let r = ui.places[i].rect()
+    let f = ui.fields[k]
+    let set = f.setting
+    let border = if ui.nodes[i].style == NOBODY { 0.0 } else { ui.styles[ui.nodes[i].style.to_u64()].border_width }
+    let (low, high) = f.range()
+    let number: u64 = 0
+    list.push_clip_rect(ui.snapped(geo.Bounds { x1: r.x1 + border, y1: r.y1 + border, x2: r.x2 - border, y2: r.y2 - border }))
+    for n in 0..f.lines.len() {
+        let line = f.lines[n]
+        let is_first = line.from == 0 || f.text.byte(line.from - 1) == '\n'
+        if is_first { number += 1 }
+        let y = start.y + n.to_f64() * set.line
+        if y > r.y2 || y + set.line < r.y1 { continue }
+        if code.wrong == .Some(number) {
+            list.fill_rect(ui.snapped(geo.Bounds { x1: area.x1 - BEFORE_CODE, y1: y, x2: r.x2 - border, y2: y + set.line }), code.wrong_fill)
+        }
+        if ui.focus == ui.nodes[i].id && low < high && low <= line.to && high >= line.from {
+            for part in line.layout.selection(std.num.max(low, line.from) - line.from, std.num.min(high, line.to) - line.from) {
+                list.fill_rect(ui.snapped(geo.Bounds { x1: start.x + part.0, y1: y, x2: start.x + part.1, y2: y + set.line }), code.selected)
+            }
+            if high > line.to { list.fill_rect(ui.snapped(geo.Bounds { x1: start.x + line.layout.width, y1: y, x2: area.x2, y2: y + set.line }), code.selected) }
+        }
+        if !is_first { continue }
+        let digits = "$number"
+        let shown = set_line(mut fonts, digits, 0, digits.len(), set)
+        let x = area.x1 - BEFORE_CODE - AROUND_NUMBERS.1 - shown.layout.width
+        ui.paint_line(mut list, shown.layout, set, x, ui.snap(y + baseline(set)), code.number_ink, mut fonts, mut images)
+    }
+    list.pop()
+}
+
+/// A line in its colors.
+fn Ui.paint_code(
+    mut ui: Ui, mut list: raster.List, line: SetLine, set: Setting, code: CodeStyle, at: geo.Point, ink: raster.Color, mut fonts: typeface.Fonts
+    mut images: raster.ImageStore
+) needs { std.tasks.Tasks } {
+    let from = line.from
+    let parts: Vec<Ink> = []
+    for x in code.inks {
+        if x.to <= from || x.from >= line.to { continue }
+        let start = std.num.max(x.from, from)
+        if start > from { parts.push(Ink { from, to: start, ink }) }
+        from = std.num.min(x.to, line.to)
+        parts.push(Ink { from: start, to: from, ink: x.ink })
+    }
+    if from < line.to { parts.push(Ink { from, to: line.to, ink }) }
+    let y = ui.snap(at.y + baseline(set))
+    for x in parts {
+        for part in line.layout.selection(x.from - line.from, x.to - line.from) {
+            list.push_clip_rect(ui.snapped(geo.Bounds { x1: at.x + part.0, y1: at.y, x2: at.x + part.1, y2: at.y + set.line }))
+            ui.paint_line(mut list, line.layout, set, at.x, y, x.ink, mut fonts, mut images)
+            list.pop()
+        }
+    }
+}

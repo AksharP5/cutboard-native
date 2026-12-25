@@ -1,0 +1,105 @@
+/// A pasted table as the charts it can become. Port of `components/PasteChartDialog.tsx`; `data` draws the charts.
+namespace chrome
+
+@derive(std.Default)
+pub struct ChartState {
+    /// The table on the screen.
+    priv text: str = ""
+    priv table: Option<data.Spreadsheet> = .None
+    /// Picks the colors of all charts.
+    priv seed: f64 = 0.0
+}
+
+/// What a table can become.
+@derive(Copy)
+priv enum Paste { Chart(data.ChartType), Words }
+
+/// Open Color's blue and gray, in both themes.
+priv const CHART_BLUE: raster.Color = raster.Color { r: 0x33, g: 0x9a, b: 0xf0, a: 255 }
+priv const SHUFFLE_BLUE: raster.Color = raster.Color { r: 0x22, g: 0x8b, b: 0xe6, a: 255 }
+priv const CHART_BORDER: raster.Color = raster.Color { r: 0xce, g: 0xd4, b: 0xda, a: 255 }
+
+fn describe_charts(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let .Some(.Charts { raw_text }) = e.state.open_dialog else {
+        if !p.charts.text.is_empty() { p.charts = ChartState {} }
+        return
+    }
+    if p.charts.text != raw_text {
+        p.charts = ChartState { text: raw_text.clone(), table: (try data.try_parse_spreadsheet(raw_text)).ok(), seed: random_part(mut e) }
+    }
+    let choices: Vec<Paste> = []
+    if p.charts.table is .Some(table) {
+        for ty in [data.ChartType.Bar, data.ChartType.Line, data.ChartType.Radar] { if data.is_spreadsheet_valid_for_chart_type(table, ty) { choices.push(.Chart(ty)) } }
+    }
+    choices.push(.Words)
+    let title = p.t("labels.pasteCharts")
+    let is_phone = p.device.is_phone()
+    let chosen: Option<Paste> = .None
+    let stays = ui.dialog(true, title, widget.DialogStyle { starts_empty: true, ..bare_dialog(p, .Regular) }) { ui =>
+        ui.row(w: .Fill, h: .Px(26.0), gap: 8.0, justify: .Between) { ui =>
+            ui.text(title, size: 20.0, weight: .Bold, line: 26.0, role: .Heading, ellipsis: true)
+            let base = widget.Look { ink: ui.theme.text_primary }
+            let over = widget.Look { ink: SHUFFLE_BLUE }
+            let look = widget.Style { base, hover: .Some(over), press: .Some(widget.Look { scale: 0.94, ..over }), focus: .Some(ui.theme.focus_ring(base)), radii: raster.Radii.all(4.0), ease: 120.0 }
+            let name = p.t("app.shuffleColors")
+            if ui.control(widget.Box { name: name.clone(), w: .Px(16.0), h: .Px(16.0), justify: .Center, style: .Some(look) }, widget.Control {}, { ui => ui.icon(widget.Icon.BucketFill, size: 16.0) }) { p.charts.seed = random_part(mut e) }
+            ui.tooltip(name, delay: TITLE_DELAY)
+        }
+        title_line(is_phone, mut ui)
+        if is_phone { ui.block(h: .Px(24.0)) }
+        let b = widget.Box { w: .Fill, gap: 16.0, justify: .Center, wrap: !is_phone }
+        if is_phone {
+            ui.column(b) { ui => for x in choices { if chart_card(mut p, mut e, mut ui, x) { chosen = .Some(x) } } }
+        } else {
+            ui.row(b) { ui => for x in choices { if chart_card(mut p, mut e, mut ui, x) { chosen = .Some(x) } } }
+        }
+    }
+    if chosen is .Some(x) {
+        let elements = p.charts.elements(x, mut e)
+        e.state.open_dialog = .None
+        p.requests.append_move(e.handle(.Insert { elements: move elements, files: model.Files.new(), options: editor.InsertOptions {} }, p.now))
+        ui.set_focus(0, false)
+    } else if !stays {
+        e.state.open_dialog = .None
+        p.commit(mut e)
+    }
+}
+
+/// `Math.random()`
+priv fn random_part(mut e: editor.Editor) -> f64 { e.scene.env.random_integer().to_f64() / 2147483648.0 }
+
+/// `ChartPreviewBtn` and `PlainTextPreviewBtn`. Returns whether it was chosen.
+priv fn chart_card(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, x: Paste) -> bool {
+    let t = ui.theme
+    let is_phone = p.device.is_phone()
+    let name = p.t(match x { .Chart(.Bar) => "labels.chartType_bar", .Chart(.Line) => "labels.chartType_line", .Chart(.Radar) => "labels.chartType_radar", .Words => "labels.chartType_plaintext" })
+    let w = if is_phone { ui.screen().w - 80.0 } else { 260.0 }
+    let h = if is_phone { 200.0 } else { 190.0 }
+    let is_dark = e.state.theme is .Dark
+    let version = std.hash.wyhash(p.charts.text, std.f64.to_bits(p.charts.seed) ^ (if is_dark { 1 } else { 0 }))
+    let room = geo.Size { width: w - 22.0, height: 144.0 }
+    let charts = std.mem.take(mut p.charts)
+    let shown = p.pictures.show("chart $name", std.hash.mix64(version ^ std.f64.to_bits(ui.screen().scale)), p.now) {
+        PictureOrder { elements: charts.elements(x, mut e), state: model.AppState {}, options: render.ExportOptions { is_dark, background: .None }, room }
+    }
+    p.charts = move charts
+    let base = widget.Look { border: CHART_BORDER, ink: t.text_primary }
+    let over = widget.Look { border: CHART_BLUE, ..base }
+    let ringed = widget.Look { ring: CHART_BLUE, ring_width: 1.0, ..over }
+    let look = widget.Style { base, hover: .Some(over), press: .Some(widget.Look { scale: 0.98, ..ringed }), focus: .Some(ringed), radii: raster.Radii.all(8.0), border_width: 1.0 }
+    ui.control(widget.Box { name: name.clone(), w: .Px(w), h: .Px(h), pad: widget.Pad.all(10.0), style: .Some(look) }, widget.Control {}) { ui =>
+        ui.column(w: .Fill, h: .Fill, gap: 10.0) { ui =>
+            ui.column(w: .Fill, grow: 1.0, justify: .Center) { ui => show_picture(mut ui, "", room, shown, version, { _list, _place => () }) }
+            ui.text(name, size: 14.0, weight: .SemiBold, line: 14.0, family: model.FONT_HELVETICA, w: .Fill, align: .Center, is_hidden: true)
+        }
+    }
+}
+
+/// The elements of a chart, or of the table as a text.
+priv fn ChartState.elements(c: ChartState, x: Paste, mut e: editor.Editor) -> Vec<model.Element> {
+    if x is .Chart(ty) && c.table is .Some(table) { return data.render_spreadsheet(ty, table, 0.0, 0.0, .Some(c.seed), mut e.scene.env, mut e.fonts) ?? [] }
+    let font = e.fonts.font(.BuiltIn(model.FONT_EXCALIFONT), model.DEFAULT_FONT_SIZE)
+    let line_height = typeface.get_line_height(font.family)
+    let size = typeface.measure_text(mut e.fonts, c.text, font, line_height)
+    [model.new_text_element(model.Element { text: c.text.clone(), line_height }, geo.Size { width: size.width, height: size.height }, mut e.scene.env)]
+}

@@ -1,0 +1,278 @@
+/// What a client asks for that takes longer than drawing may wait: searches, downloads and pictures to read. Threads of
+/// the `Door` run these errands, and what comes of them arrives there like everything else.
+namespace service
+
+/// The threads for errands: enough that downloads and lists go on beside every search there may be.
+priv const RUNNERS: u64 = 8
+/// How many searches clients may have running.
+priv const MOST_SEARCHES: u64 = 4
+
+pub enum Order {
+    Search(assets.Wanted)
+    /// The parameters of `asset_import`.
+    Import(std.json.Value)
+    /// Read the picture of a saved asset.
+    Fetch(str)
+    List
+}
+
+pub enum Outcome {
+    Found(assets.Found)
+    /// Saved, and ready to be placed.
+    Ready(ReadyAsset)
+    Listed(Vec<SavedAsset>)
+}
+
+/// An asset of the catalogue for a list with pictures.
+pub struct SavedAsset { pub id: str, pub title: str, pub entity: str, pub page: str, pub license: str, pub reason: str, pub preview: Vec<u8> }
+
+/// What the threads need to know besides the order.
+priv struct Workplace { places: Places, font_path: str }
+
+linear struct Errand { id: u64, order: Order, at: Workplace, stop: std.tasks.CancelSource }
+
+fn Errand.close(move errand: Errand) {
+    let Errand { stop, .. } = move errand
+    stop.close()
+}
+
+/// An errand that `Host` waits for. One of the window itself has no `request`.
+linear struct Awaited { id: u64, client: u64, request: Option<std.json.Value>, params: std.json.Value, job: Option<str>, is_search: bool, stop: std.tasks.CancelSource }
+
+fn Awaited.close(move a: Awaited) {
+    let Awaited { stop, .. } = move a
+    stop.close()
+}
+
+/// Runs errands until this task is cancelled.
+fn Door.run_errands(door: Door) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client, Doorbell } {
+    while true {
+        let next = try door.errands.recv()
+        let .Ok(errand) = move next else { return }
+        let Errand { id, order, at, stop } = move errand
+        let done = std.sync.Channel.unbounded<std.Result<Outcome, Failure>>()
+        scope {
+            let work = fork {
+                let _ = done.try_send(try carry_out(order, at))
+                stop.cancel()
+            }
+            // The window that ends doesn't stop every errand first.
+            while !stop.token().wait_timeout(LOOK_EVERY_NS) && !std.tasks.scope_cancelled() {}
+            work.cancel()
+        }
+        let came = done.try_recv()
+        let outcome: std.Result<Outcome, Failure> = match move came { .Ok(it) => move it, .Err(_) => .Err(failure("CANCELLED", "Cancelled.")) }
+        std.sync.Channel.release(move done)
+        stop.close()
+        let _ = door.arrivals.try_send(.Done { errand: id, outcome: move outcome })
+        Doorbell.ring()
+    }
+}
+
+/// How soon an errand notices that the program ends.
+priv const LOOK_EVERY_NS: u64 = 100_000_000
+
+priv fn carry_out(order: Order, at: Workplace) -> Outcome
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client } fails { Failure }
+{
+    if order is .List { return .Listed(saved_assets(at.places)) }
+    let fonts = typeface.Fonts.open(at.font_path) catch { why => fail failure("NO_FONTS", "Could not read the fonts at ${at.font_path}: $why") }
+    defer fonts.close()
+    match order {
+        .Search(wanted) => {
+            make_private_folder(at.places.runtime) catch { why => fail failure("WRITE_FAILED", "$why") }
+            let codex = assets.Codex { program: at.places.codex.clone(), folder: at.places.runtime.clone() }
+            .Found(assets.search(catalog_beside(at.font_path), codex, wanted, mut fonts) catch { why => fail failure(why.code, why.message) })
+        }
+        .Import(p) => {
+            let id = if text_if(p, "assetUrl") is .Some(address) {
+                let got = assets.fetch_public(address) catch { why => fail failure(why.code, why.message) }
+                keep_asset(at.places, p, got.bytes, .None, .Some(got.url), wall_ms(), mut fonts)?
+            } else {
+                let (path, bytes) = read_asset_file(p)?
+                keep_asset(at.places, p, bytes, .Some(path), .None, wall_ms(), mut fonts)?
+            }
+            .Ready(ready_asset(at.places, id, mut fonts)?)
+        }
+        .Fetch(id) => .Ready(ready_asset(at.places, id, mut fonts)?)
+        .List => .Listed([])
+    }
+}
+
+/// The logos are installed next to the fonts.
+priv fn catalog_beside(font_path: str) -> str {
+    let fonts = join(font_path, "..")
+    tidy(join(fonts, "../catalog/lobe-logos.json"))
+}
+
+priv fn ready_asset(places: Places, id: str, mut fonts: typeface.Fonts) -> ReadyAsset needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    ReadyAsset { id: id.clone(), picture: read_asset_picture(read_asset(places, id)?, mut fonts)? }
+}
+
+priv fn saved_assets(places: Places) -> Vec<SavedAsset> needs { std.sys.Fs } {
+    [
+        SavedAsset {
+            id: text_of_field(x, "id"), title: text_of_field(x, "title"), entity: text_of_field(x, "entity"), page: text_of_field(x, "sourcePageUrl"), license: text_of_field(x, "license")
+            reason: text_of_field(x, "rationale"), preview: small_picture(text_of_field(x, "previewDataURL"))
+        } for x in records_of(places)
+    ]
+}
+
+priv fn small_picture(url: str) -> Vec<u8> { if url.starts_with(PNG_URL) { std.enc.base64_decode_vec(url[PNG_URL.len()..], .Standard) ?? [] } else { [] } }
+
+/// What the client wants done, once its parameters are checked.
+priv fn order_of(method: str, p: std.json.Value) -> Order fails { Failure } {
+    if method == "asset_import" {
+        check_origin(p)?
+        return .Import(p.clone())
+    }
+    .Search(assets.Wanted { query: text_of_field(p, "query"), context: text_of_field(p, "context"), kind: assets.Kind.of(text_of_field(p, "kind")), research: flag_of(p, "research") })
+}
+
+fn is_errand(method: str) -> bool { method == "asset_search" || method == "asset_import" }
+
+/// Sends somebody off for a client, who is answered when they come back.
+fn Host.send_off(mut h: Host, e: editor.Editor, door: Door, client: u64, request: std.json.Value, method: str, params: std.json.Value) fails { Failure } {
+    let (_, p) = h.session.accept(e, method, params)?
+    let order = order_of(method, p)?
+    let job = text_if(p, "jobId")
+    if method == "asset_search" {
+        if job is .Some(name) && h.awaited.any({ a => a.job == job }) { fail failure("BUSY", "Asset search $name is already running.") }
+        let running: u64 = 0
+        for a in h.awaited { if a.is_search && a.request.is_some() { running += 1 } }
+        if running >= MOST_SEARCHES { fail failure("BUSY", "Four asset searches are already running. Cancel a search before starting another.") }
+    }
+    let _ = h.start(door, move order, client, .Some(request.clone()), move p, job)
+}
+
+/// An errand of the window itself. What comes of it is in `outcomes` later, by the number that this returns.
+pub fn Host.run(mut h: Host, door: Door, move order: Order) -> u64 { h.start(door, move order, 0, .None, std.json.Value.Null, .None) }
+
+priv fn Host.start(mut h: Host, door: Door, move order: Order, client: u64, move request: Option<std.json.Value>, move params: std.json.Value, move job: Option<str>) -> u64 {
+    h.last_errand += 1
+    let id = h.last_errand
+    let stop = std.tasks.CancelSource.new()
+    let is_search = order is .Search(_)
+    let errand = Errand { id, order: move order, at: Workplace { places: h.session.places.clone(), font_path: h.session.font_path.clone() }, stop: stop.share() }
+    h.awaited.push_linear(Awaited { id, client, request: move request, params: move params, job: move job, is_search, stop: move stop })
+    match move door.errands.try_send(move errand) {
+        .Ok(_) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => item.close()
+    }
+    id
+}
+
+/// Ends an errand of the window. Nothing comes of it any more.
+pub fn Host.stop(mut h: Host, errand: u64) { h.stop_errands { a => a.id == errand } }
+
+@inline
+fn Host.stop_errands(mut h: Host, is_meant: |Awaited| -> bool) {
+    let i: u64 = 0
+    while i < h.awaited.len() {
+        if !is_meant(h.awaited[i]) {
+            i += 1
+            continue
+        }
+        h.awaited[i].stop.cancel()
+        if move (try h.awaited.swap_remove(i)) is .Ok(a) { a.close() }
+    }
+}
+
+/// `asset_cancel`. The search is answered as well, once it has stopped.
+fn Host.cancel_search(mut h: Host, params: std.json.Value) -> str fails { Failure } {
+    let at = h.session.commands.find("asset_cancel") ?? fail unknown_method("asset_cancel")
+    let job = text_of_field(h.session.commands.list[at].accept(params)?, "jobId")
+    let found = h.awaited.find_index { a => a.job == .Some(job.clone()) }
+    if found is .Some(i) { h.awaited[i].stop.cancel() }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jobId", job)
+    w.field_bool("cancelled", found.is_some())
+    w.field_u64("revision", h.session.revision)
+    w.end_object()
+    (move w).finish()
+}
+
+/// Somebody came back. An errand that was given up meanwhile isn't among the awaited any more.
+fn Host.come_back(mut h: Host, mut e: editor.Editor, door: Door, errand: u64, move outcome: std.Result<Outcome, Failure>, now: f64) needs { std.sys.Fs, std.tasks.Tasks } {
+    let i = h.awaited.find_index { a => a.id == errand } ?? return
+    let taken = try h.awaited.swap_remove(i)
+    let .Ok(awaited) = move taken else { return }
+    let Awaited { client, request, params, job, stop, .. } = move awaited
+    stop.close()
+    if outcome is .Ok(.Ready(_)) { h.assets_version += 1 }
+    let .Some(id) = request else {
+        h.outcomes.push((errand, move outcome))
+        return
+    }
+    let done = try h.session.conclude(mut e, client, move outcome, params, job ?? "$errand", now)
+    door.answer(client, reply(id.encode(), done))
+}
+
+/// The answer to `asset_search`, or the picture placed for `asset_import`: that is an edit of its own, and the asset
+/// stays in the catalogue when it fails.
+fn Session.conclude(mut s: Session, mut e: editor.Editor, client: u64, move outcome: std.Result<Outcome, Failure>, params: std.json.Value, job: str, now: f64) -> str
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Failure }
+{
+    match (move outcome)? {
+        .Found(found) => found_json(found, job, s.revision)
+        .Ready(asset) => {
+            let place = Fields {}
+            place.set_text("id", asset.id)
+            for name in ["x", "y", "width", "expectedRevision"] { if number_if(params, name) is .Some(n) { place.set_number(name, n) } }
+            s.ready_asset = .Some(move asset)
+            let done = try s.call(mut e, Call { client, method: "asset_place", params: (move place).finish() }, now)
+            s.ready_asset = .None
+            (move done)?
+        }
+        .Listed(_) => "{}"
+    }
+}
+
+/// How large a picture that a person chose is at most.
+priv const CHOSEN_SIDE: f64 = 256.0
+
+/// Places an asset for the person, with its middle at a point of the drawing.
+pub fn Host.place_asset(mut h: Host, mut e: editor.Editor, move asset: ReadyAsset, middle: geo.Point, now: f64) needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let (w, tall) = (asset.picture.width, asset.picture.height)
+    let place = Fields {}
+    place.set_text("id", asset.id)
+    place.set_number("x", middle.x)
+    place.set_number("y", middle.y)
+    place.set_number("width", CHOSEN_SIDE * geo.js.min(1.0, w / tall))
+    place.set_text("positioning", "cursor")
+    h.session.ready_asset = .Some(move asset)
+    let out = std.json.Writer.new()
+    out.begin_object()
+    let done = try run_change(mut h.session, mut e, now, [Step { method: "asset_place", params: (move place).finish() }], false, mut out)
+    h.session.ready_asset = .None
+    let _ = h.session.observe(e)
+    done?
+}
+
+fn found_json(found: assets.Found, job: str, revision: u64) -> str {
+    let w = std.json.Writer.with_capacity(4096)
+    w.begin_object()
+    w.field_str("jobId", job)
+    w.key("candidates")
+    w.begin_array()
+    for c in found.candidates {
+        w.begin_object()
+        w.field_str("title", c.title)
+        w.field_str("entity", c.entity)
+        w.field_str("assetUrl", c.asset_url)
+        w.field_str("sourcePageUrl", c.source_page_url)
+        w.field_str("sourceKind", c.source_kind)
+        w.field_str("rationale", c.rationale)
+        if c.license is .Some(text) { w.field_str("license", text) }
+        if c.license_url is .Some(url) { w.field_str("licenseUrl", url) }
+        if c.svg_color is .Some(color) { w.field_str("svgColor", color) }
+        if c.preview is .Some(preview) { w.field_str("previewDataURL", png_url(preview)) }
+        w.end_object()
+    }
+    w.end_array()
+    write_ids(mut w, "warnings", found.warnings)
+    w.field_u64("revision", revision)
+    w.end_object()
+    (move w).finish()
+}

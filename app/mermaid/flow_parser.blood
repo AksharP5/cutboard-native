@@ -1,0 +1,490 @@
+/// Reads a flowchart's statements. Port of Pele's `diagrams/flowchart/parser.ts`.
+namespace mermaid
+
+/// An open block. `data` is the metadata of its header, which starts at `data_place`.
+struct FlowFrame {
+    id: Option<FlowText> = .None
+    title: Option<FlowText> = .None
+    data: Option<str> = .None
+    data_place: u64 = 0
+    is_global: bool = false
+    list: Vec<DocItem> = []
+    collect: bool = false
+}
+
+struct FlowParser {
+    /// The text the tokens are of.
+    source: str
+    /// Where white space after closing braces was taken out of it.
+    edits: Vec<Edit>
+    t: FlowTokens
+    i: u64 = 0
+    /// Metadata read after a node, and where it starts.
+    pending: Option<str> = .None
+    pending_place: u64 = 0
+    db: FlowDb
+    agent: bool = false
+}
+
+const STATEMENT_START: str = "'SEMI', 'NEWLINE', 'SPACE', 'EOF', 'subgraph', 'acc_title', 'acc_descr', 'acc_descr_multiline_value', 'STYLE', 'LINKSTYLE', 'CLASSDEF', 'CLASS', 'CLICK', 'NODE_STRING'"
+const TEXT_TOKENS: str = "'UNICODE_TEXT', 'TEXT', 'TAGSTART'"
+
+fn FlowToken.is_id(t: FlowToken) -> bool { t is .Num | .NodeString | .Down | .Minus | .Default | .Comma | .Colon | .Amp | .Brkt | .Mult | .UnicodeText }
+fn FlowToken.is_alphanumeric(t: FlowToken) -> bool { t is .Num | .UnicodeText | .NodeString | .Dir | .Down | .Minus | .Comma | .Colon | .Amp | .Brkt | .Mult }
+fn FlowToken.is_no_tags(t: FlowToken) -> bool {
+    t is .Num | .NodeString | .Space | .Minus | .Amp | .UnicodeText | .Colon | .Mult | .Brkt | .Style | .LinkStyle | .ClassDef | .Class | .Click | .Graph |
+        .Dir | .Subgraph | .EndWord | .Down | .Up | .StartLink | .Flow | .Connector | .Global
+}
+fn FlowToken.is_style_part(t: FlowToken) -> bool { t is .Num | .NodeString | .Colon | .Space | .Brkt | .Style }
+fn FlowToken.is_text(t: FlowToken) -> bool { t is .Text | .TagStart | .TagEnd | .UnicodeText }
+
+fn FlowParser.kind(p: FlowParser) -> FlowToken { p.t.kinds[p.i] }
+
+fn FlowParser.origin(p: FlowParser, offset: u64) -> u64 { if p.edits.is_empty() { offset } else { step_input(p.edits, offset) } }
+
+/// Where token `k` starts in the text before the edits.
+fn FlowParser.place(p: FlowParser, k: u64) -> u64 { p.origin(p.t.starts[k]) }
+
+fn FlowParser.at_separator(p: FlowParser) -> bool { p.kind() is .Newline | .Semi | .Eof || p.agent && p.kind() is .Comment }
+
+/// The separators, as messages list them.
+fn FlowParser.separators(p: FlowParser) -> str { if p.agent { "'COMMENT', 'SEMI', 'NEWLINE', 'EOF'" } else { "'SEMI', 'NEWLINE', 'EOF'" } }
+
+fn FlowParser.wrong(p: FlowParser, expected: str) -> Fault {
+    let k = p.i
+    // Comments are tokens of an agentflow, which an error at its end looks past.
+    if p.agent && p.kind() is .Eof | .End { while k > 0 && p.t.kinds[k - 1] is .Comment | .Newline | .Space | .Eof { k -= 1 } }
+    let place = p.place(k)
+    if p.agent && p.kind() is .Eof | .End { place = p.origin(trimmed_len(p.source[..p.t.starts[k]])) }
+    if p.kind() is .Invalid { return lexical_fault(place) }
+    syntax_fault(place, "Expecting $expected, got '${p.kind().name()}'")
+}
+
+fn FlowParser.take(mut p: FlowParser) -> str {
+    p.i += 1
+    p.t.texts[p.i - 1].clone()
+}
+
+fn FlowParser.expect(mut p: FlowParser, kind: FlowToken, also: str = "") -> str fails { Fault } {
+    if p.kind() != kind { fail p.wrong("'${kind.name()}'${if also.is_empty() { "" } else { ", " }}$also") }
+    p.take()
+}
+
+fn FlowParser.eat(mut p: FlowParser, kind: FlowToken) -> bool {
+    if p.kind() != kind { return false }
+    p.i += 1
+    true
+}
+
+fn FlowParser.separator(mut p: FlowParser) fails { Fault } {
+    if !p.at_separator() { fail p.wrong(p.separators()) }
+    p.i += 1
+}
+
+/// The texts of a run of tokens that `fits` takes, which must not be empty.
+fn FlowParser.run(mut p: FlowParser, expected: str, fits: FlowToken -> bool) -> str fails { Fault } {
+    if !fits(p.kind()) { fail p.wrong(expected) }
+    let s = p.take()
+    while fits(p.kind()) { s.push(p.take()) }
+    s
+}
+
+fn FlowParser.id_string(mut p: FlowParser) -> str fails { Fault } { p.run("'NODE_STRING'", { t => t.is_id() })? }
+
+fn FlowParser.quoted_kind(p: FlowParser) -> Option<LabelType> {
+    if p.kind() is .Str { .Some(.Str) } else if p.kind() is .MdStr { .Some(.Markdown) } else { .None }
+}
+
+fn FlowParser.text(mut p: FlowParser) -> FlowText fails { Fault } {
+    let quoted = p.quoted_kind()
+    if quoted is .None && !p.kind().is_text() { fail p.wrong("$TEXT_TOKENS, 'TAGEND', 'STR', 'MD_STR'") }
+    let s = p.take()
+    while p.kind().is_text() { s.push(p.take()) }
+    FlowText { text: s, kind: quoted ?? .Text }
+}
+
+fn FlowParser.edge_text(mut p: FlowParser) -> FlowText fails { Fault } {
+    let quoted = p.quoted_kind()
+    if quoted is .None && !(p.kind() is .EdgeText | .UnicodeText) { fail p.wrong("'EDGE_TEXT', 'STR', 'MD_STR'") }
+    let s = p.take()
+    while p.kind() is .EdgeText | .UnicodeText { s.push(p.take()) }
+    FlowText { text: s, kind: quoted ?? .Text }
+}
+
+fn FlowParser.text_no_tags(mut p: FlowParser) -> FlowText fails { Fault } {
+    let quoted = p.quoted_kind()
+    if quoted is .None && !p.kind().is_no_tags() { fail p.wrong("'NODE_STRING', 'STR', 'MD_STR'") }
+    let s = p.take()
+    while p.kind().is_no_tags() { s.push(p.take()) }
+    FlowText { text: s, kind: if quoted is .Some(.Markdown) { .Markdown } else { .Text } }
+}
+
+/// The text of a shape and its closing bracket.
+fn FlowParser.shaped(mut p: FlowParser, id: str, close: FlowToken, shape: str, twice: bool = false) fails { Fault } {
+    let label = p.text()?
+    p.expect(close, TEXT_TOKENS)?
+    if twice { p.expect(close)? }
+    p.db.add_vertex(id, .Some(label), shape)?
+}
+
+fn FlowParser.vertex(mut p: FlowParser) -> str fails { Fault } {
+    let id = p.id_string()?
+    let open = p.kind()
+    if !(open is .Sqs | .DoubleCircleStart | .Ps | .EllipseStart | .StadiumStart | .SubroutineStart | .VertexWithPropsStart | .CylinderStart |
+         .DiamondStart | .TagEnd | .TrapStart | .InvTrapStart) {
+        p.db.add_vertex(id)?
+        return id
+    }
+    p.i += 1
+    match open {
+        .DoubleCircleStart => p.shaped(id, .DoubleCircleEnd, "doublecircle")?
+        .Ps => if p.eat(.Ps) { p.shaped(id, .Pe, "circle", true)? } else { p.shaped(id, .Pe, "round")? }
+        .EllipseStart => p.shaped(id, .EllipseEnd, "ellipse")?
+        .StadiumStart => p.shaped(id, .StadiumEnd, "stadium")?
+        .SubroutineStart => p.shaped(id, .SubroutineEnd, "subroutine")?
+        .VertexWithPropsStart => {
+            p.expect(.NodeString)?
+            p.expect(.Colon)?
+            p.expect(.NodeString)?
+            p.expect(.Pipe)?
+            p.shaped(id, .Sqe, "rect")?
+        }
+        .CylinderStart => p.shaped(id, .CylinderEnd, "cylinder")?
+        .DiamondStart => if p.eat(.DiamondStart) { p.shaped(id, .DiamondStop, "hexagon", true)? } else { p.shaped(id, .DiamondStop, "diamond")? }
+        .TagEnd => p.shaped(id, .Sqe, "odd")?
+        .TrapStart | .InvTrapStart => {
+            let label = p.text()?
+            let leans = if open is .TrapStart { FlowToken.InvTrapEnd } else { FlowToken.TrapEnd }
+            let shape = if open is .TrapStart { "trapezoid" } else { "inv_trapezoid" }
+            if p.eat(leans) {
+                shape = if open is .TrapStart { "lean_right" } else { "lean_left" }
+            } else {
+                p.expect(if open is .TrapStart { .TrapEnd } else { .InvTrapEnd }, TEXT_TOKENS)?
+            }
+            p.db.add_vertex(id, .Some(label), shape)?
+        }
+        _ => p.shaped(id, .Sqe, "square")?
+    }
+    id
+}
+
+fn FlowParser.styled_vertex(mut p: FlowParser) -> str fails { Fault } {
+    let id = p.vertex()?
+    if p.eat(.StyleSeparator) {
+        let name = p.id_string()?
+        p.db.set_class(id, name)
+    }
+    id
+}
+
+fn FlowParser.shape_data(mut p: FlowParser) -> str {
+    let out = ""
+    while p.kind() is .ShapeData { out.push(p.take()) }
+    out
+}
+
+fn FlowParser.attach(mut p: FlowParser, id: str, data: str, place: u64) fails { Fault } {
+    if p.agent { p.db.describe(id, data, place)? } else { p.db.add_vertex(id, .None, "", [], .Some(data[..].clone()))? }
+}
+
+/// Nodes joined by `&`. The metadata of the last one is left in `pending`.
+fn FlowParser.node(mut p: FlowParser) -> Vec<str> fails { Fault } {
+    let ids = [p.styled_vertex()?]
+    p.pending = .None
+    while true {
+        let data: Option<str> = .None
+        let place: u64 = 0
+        if p.kind() is .ShapeData {
+            place = p.place(p.i)
+            data = .Some(p.shape_data())
+        }
+        if !(p.kind() is .Space) {
+            p.pending = move data
+            p.pending_place = place
+            return ids
+        }
+        while p.eat(.Space) {}
+        if !(p.kind() is .Amp) {
+            if data is .Some(_) { fail p.wrong("'AMP'") }
+            return ids
+        }
+        p.i += 1
+        if !(p.kind() is .Space) { fail p.wrong("'SPACE'") }
+        while p.eat(.Space) {}
+        let next = p.styled_vertex()?
+        if data is .Some(s) { p.attach(ids[ids.len() - 1], s, place)? }
+        ids.push(move next)
+    }
+    ids
+}
+
+fn FlowParser.link(mut p: FlowParser) -> FlowLinkInfo fails { Fault } {
+    let id = if p.kind() is .LinkId { p.take() } else { "" }
+    if p.kind() is .Link {
+        let info = destruct_link(p.take())
+        info.id = move id
+        if p.eat(.Pipe) {
+            info.text = .Some(p.text()?)
+            p.expect(.Pipe, TEXT_TOKENS)?
+            p.eat(.Space)
+        }
+        return info
+    }
+    if p.kind() is .StartLink {
+        let start = p.take()
+        let label = p.edge_text()?
+        let end = p.expect(.Link, "'EDGE_TEXT'")?
+        let info = destruct_link(end, start)
+        info.text = .Some(label)
+        info.id = move id
+        return info
+    }
+    fail p.wrong("'LINK', 'START_LINK'")
+}
+
+fn FlowParser.apply_pending(mut p: FlowParser, ids: Vec<str>) fails { Fault } {
+    let data = std.mem.replace(mut p.pending, .None)
+    if data is .Some(s) { p.attach(ids[ids.len() - 1], s, p.pending_place)? }
+}
+
+fn FlowParser.vertex_statement(mut p: FlowParser, collect: bool) -> Vec<str> fails { Fault } {
+    let stmt = p.node()?
+    p.apply_pending(stmt)?
+    let nodes = stmt.clone()
+    while p.kind() is .Link | .StartLink | .LinkId {
+        let info = p.link()?
+        let next = p.node()?
+        p.apply_pending(next)?
+        p.db.add_link(stmt, next, info)?
+        if collect {
+            let all = next.clone()
+            for n in nodes { all.push(n.clone()) }
+            nodes = move all
+        }
+        stmt = move next
+    }
+    nodes
+}
+
+fn FlowParser.styles(mut p: FlowParser) -> Vec<str> fails { Fault } {
+    let out = [p.run("'NODE_STRING', 'NUM', 'COLON', 'BRKT'", { t => t.is_style_part() })?]
+    while p.eat(.Comma) { out.push(p.run("'NODE_STRING', 'NUM', 'COLON', 'BRKT'", { t => t.is_style_part() })?) }
+    out
+}
+
+fn FlowParser.link_style_statement(mut p: FlowParser) fails { Fault } {
+    p.i += 1
+    p.expect(.Space)?
+    let positions: Vec<str> = []
+    if p.kind() is .Default {
+        positions.push(p.take())
+    } else {
+        positions.push(p.expect(.Num, "'DEFAULT'")?)
+        while p.eat(.Comma) { positions.push(p.expect(.Num)?) }
+    }
+    p.expect(.Space)?
+    if !p.eat(.Interpolate) {
+        let styles = p.styles()?
+        p.db.update_link(positions, styles)?
+        return
+    }
+    p.expect(.Space)?
+    let curve = p.run("'NODE_STRING'", { t => t.is_alphanumeric() })?
+    if p.eat(.Space) {
+        let styles = p.styles()?
+        p.db.update_link_curve(positions, curve)?
+        p.db.update_link(positions, styles)?
+    } else {
+        p.db.update_link_curve(positions, curve)?
+    }
+}
+
+fn FlowParser.link_tail(mut p: FlowParser, id: str, url: str) fails { Fault } {
+    if !p.eat(.Space) {
+        p.db.set_link(id, url)
+        return
+    }
+    if p.kind() is .LinkTarget {
+        let target = p.take()
+        p.db.set_link(id, url, target)
+        return
+    }
+    let tooltip = p.expect(.Str, "'LINK_TARGET'")?
+    if p.eat(.Space) {
+        let target = p.expect(.LinkTarget)?
+        p.db.set_link(id, url, target)
+    } else {
+        p.db.set_link(id, url)
+    }
+    p.db.set_tooltip(id, tooltip)
+}
+
+/// Callbacks never run; the node is only marked, as in Mermaid's strict mode.
+fn FlowParser.click_statement(mut p: FlowParser) fails { Fault } {
+    let id = p.take()
+    match p.kind() {
+        .CallbackName => {
+            p.i += 1
+            p.eat(.CallbackArgs)
+        }
+        .Href => {
+            p.i += 1
+            let url = p.expect(.Str)?
+            p.link_tail(id, url)?
+            return
+        }
+        .Str => {
+            let url = p.take()
+            p.link_tail(id, url)?
+            return
+        }
+        _ => {
+            p.run("'NODE_STRING'", { t => t.is_alphanumeric() })?
+        }
+    }
+    if p.eat(.Space) {
+        let tooltip = p.expect(.Str)?
+        p.db.set_class(id, "clickable")
+        p.db.set_tooltip(id, tooltip)
+    } else {
+        p.db.set_class(id, "clickable")
+    }
+}
+
+fn FlowParser.subgraph_header(mut p: FlowParser) -> FlowFrame fails { Fault } {
+    p.i += 1
+    if p.kind() is .Newline | .Semi | .Eof {
+        p.i += 1
+        return FlowFrame {}
+    }
+    p.expect(.Space, "'SEMI', 'NEWLINE', 'EOF'")?
+    let id = p.text_no_tags()?
+    let title: Option<FlowText> = .None
+    if p.eat(.Sqs) {
+        title = .Some(p.text()?)
+        p.expect(.Sqe, TEXT_TOKENS)?
+    }
+    if !(p.kind() is .Newline | .Semi | .Eof) { fail p.wrong("'SEMI', 'NEWLINE', 'EOF', 'SQS'") }
+    p.i += 1
+    FlowFrame { id: .Some(id), title }
+}
+
+/// One statement, and what a subgraph around it lists for it.
+fn FlowParser.statement(mut p: FlowParser, collect: bool) -> DocItem fails { Fault } {
+    let kind = p.kind()
+    match kind {
+        .Style | .ClassDef | .Class => {
+            p.i += 1
+            p.expect(.Space)?
+            let id = p.id_string()?
+            p.expect(.Space)?
+            if kind is .Class {
+                let name = p.id_string()?
+                p.db.set_class(id, name)
+            } else {
+                let styles = p.styles()?
+                if kind is .Style { p.db.add_vertex(id, .None, "", styles)? } else { p.db.add_class(id, styles) }
+            }
+        }
+        .LinkStyle => p.link_style_statement()?
+        .Click => p.click_statement()?
+        .DirectionTb | .DirectionBt | .DirectionRl | .DirectionLr | .DirectionTd => {
+            p.i += 1
+            return .Dir(match kind {
+                .DirectionTb => "TB"
+                .DirectionBt => "BT"
+                .DirectionRl => "RL"
+                .DirectionLr => "LR"
+                _ => "TD"
+            })
+        }
+        .AccTitle => {
+            p.i += 1
+            p.db.acc.title = trim(p.expect(.AccTitleValue)?)
+            return .Text(p.db.acc.title.clone())
+        }
+        .AccDescr | .AccDescrMultilineValue => {
+            if kind is .AccDescr { p.i += 1 }
+            let value = trim(p.expect(if kind is .AccDescr { .AccDescrValue } else { .AccDescrMultilineValue })?)
+            set_accessible_descr(mut p.db.acc, value)
+            return .Text(value)
+        }
+        _ => {
+            if !kind.is_id() { fail p.wrong(if p.agent { AGENT_START } else { STATEMENT_START }) }
+            let nodes = p.vertex_statement(collect)?
+            p.separator()?
+            return .Nodes(nodes)
+        }
+    }
+    p.separator()?
+    .Nodes([])
+}
+
+/// Statements up to the end. Subgraphs nest without recursion: each open one keeps the list of its parent.
+fn FlowParser.document(mut p: FlowParser) fails { Fault } {
+    let open: Vec<FlowFrame> = []
+    let list: Vec<DocItem> = []
+    let collect = false
+    while true {
+        match p.kind() {
+            .End => break
+            .EndWord => {
+                if open.is_empty() { break }
+                let frame = open.pop() ?? FlowFrame {}
+                p.i += 1
+                let id = p.db.add_subgraph(frame.id, list, frame.title)
+                collect = frame.collect
+                list = move frame.list
+                if collect { list.push(.Text(id)) }
+            }
+            .Semi | .Newline | .Space | .Eof => {
+                if collect { list.push(.Text(p.t.texts[p.i].clone())) }
+                p.i += 1
+            }
+            .Subgraph => {
+                let frame = p.subgraph_header()?
+                frame.list = std.mem.take(mut list)
+                frame.collect = collect
+                open.push(move frame)
+                collect = true
+            }
+            _ => {
+                let item = p.statement(collect)?
+                if collect { list.push(move item) }
+            }
+        }
+    }
+    if !open.is_empty() { fail p.wrong("'end'") }
+}
+
+priv fn parse_flowchart(source: str, config: Conf, title: str, max_edges: u64) -> FlowDb fails { Fault } {
+    let edits: Vec<Edit> = []
+    let src = source.clone()
+    // Mermaid drops white space between a closing brace and the end of its line before parsing.
+    if source.contains("}") {
+        let pattern = rx("\\}\\s*\\n")
+        for m in pattern.find_all(source) { edits.push(Edit { from: m.start(), to: m.end(), len: 2 }) }
+        src = pattern.replace_all(source, "}\n")
+        if src == source { edits = [] }
+    }
+    let db = FlowDb { title: title.clone(), inherit_dir: config.get("flowchart").get("inheritDir").is_true(), max_edges }
+    let p = FlowParser { source: src.clone(), edits, t: flow_tokens(src), db }
+    while p.kind() is .Space | .Newline { p.i += 1 }
+    p.expect(.Graph, "'SPACE', 'NEWLINE'")?
+    if p.eat(.NoDir) {
+        p.db.set_direction("TB")
+    } else {
+        let dir = p.expect(.Dir, "'NODIR'")?
+        if p.kind() is .Space {
+            while p.eat(.Space) {}
+            if !(p.kind() is .Newline) { fail p.wrong("'NEWLINE', 'SPACE'") }
+        } else if !(p.kind() is .Semi | .Newline) {
+            fail p.wrong("'SEMI', 'NEWLINE', 'SPACE'")
+        }
+        p.i += 1
+        p.db.set_direction(dir)
+    }
+    p.document()?
+    if !(p.kind() is .End) { fail p.wrong(STATEMENT_START) }
+    std.mem.take(mut p.db)
+}

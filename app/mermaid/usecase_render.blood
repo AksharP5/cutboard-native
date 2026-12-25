@@ -1,0 +1,619 @@
+/// Draws use case diagrams. Port of Pele's `diagrams/usecase/graph.ts` and `render.ts`.
+namespace mermaid
+
+const USE_GROUP_PAD: f64 = 20.0
+const USE_LOOP: f64 = 26.0
+const FIGURE_W: f64 = 40.0
+const FIGURE_H: f64 = 60.0
+const FIGURE_GAP: f64 = 6.0
+const TAB_PAD: f64 = 6.0
+const USE_CELL_PAD: f64 = 10.0
+const USE_ROW_PAD: f64 = 8.0
+const USE_FOLD: f64 = 9.0
+/// The length of the triangle of a generalization.
+const EXTENSION: f64 = 12.0
+/// The most room between the edges that meet one side of a node.
+const PORT_GAP: f64 = 14.0
+const USE_SHAPE: str = " fill=\"var(--_s)\" stroke=\"var(--_b)\""
+
+@derive(Copy, Eq)
+enum UseShape { Actor, Oval, Box, Note, Json, Boundary }
+
+/// What is drawn for one id. `w` and `h` are its size; its box in the layout is larger when it has a relationship with itself.
+struct UseView {
+    id: str
+    shape: UseShape
+    /// Class names of the group it is drawn in.
+    classes: str
+    style: ResolvedStyle
+    label: Label
+    stereotype: Label
+    w: f64 = 0.0
+    h: f64 = 0.0
+    /// The figure of an actor: `normal`, `hollow`, `awesome` or `icon`, and the name of its icon.
+    figure: str = ""
+    icon: str = ""
+    business: bool = false
+    package: bool = false
+    rows: Vec<(Label, Label)> = []
+    key_w: f64 = 0.0
+    head_h: f64 = 0.0
+}
+
+struct UseEdge {
+    id: str
+    from: str
+    to: str
+    kind: str
+    classes: str = ""
+    start: str = "none"
+    end: str = "none"
+    label: str = ""
+    markdown: bool = false
+    dashes: str = ""
+    styles: Vec<str> = []
+    minlen: u64 = 1
+}
+
+/// Measures labels at the sizes this diagram uses.
+@derive(Copy)
+struct UseType { face: Face, size: f64, small: f64, tiny: f64 }
+
+/// A plain label is shown as written: no tags, no markdown, no `\n` breaks. Its markup characters are handed to the label reader as character
+/// references, which it turns back into characters.
+priv fn written_label(text: str) -> str {
+    text[..].clone().replace("&", "&#38;").replace("<", "&#60;").replace(">", "&#62;").replace("\\", "&#92;")
+}
+
+fn UseType.label(t: UseType, text: str, markdown: bool, size: f64, wrap: f64, base: u8 = 0) -> Label needs { Widths } {
+    layout_label(if markdown { text[..].clone() } else { written_label(text) }, markdown, t.face, size, wrap, base)
+}
+
+/// The styles of classes over the default one. A later class wins a property but keeps the place the property first took.
+fn UsecaseDb.compiled(db: UsecaseDb, classes: [str]) -> Vec<str> {
+    let props: Map<str, u64> = Map.new()
+    let out: Vec<str> = []
+    let names: Vec<str> = ["default"]
+    for name in classes { names.push(name.clone()) }
+    for name in names {
+        for raw in db.class_defs.lookup(name) ?? [] {
+            let style = trim(raw)
+            let prop = trim(style[..index_or_end(style, ":", 0)])
+            if prop.is_empty() { continue }
+            if props.lookup(prop) is .Some(i) {
+                out[i] = style
+            } else {
+                props.insert(prop, out.len())
+                out.push(style)
+            }
+        }
+    }
+    out
+}
+
+priv fn use_view(db: UsecaseDb, id: str, shape: UseShape, own: str, classes: [str], styles: [str]) -> UseView {
+    let declarations = db.compiled(classes)
+    for style in styles { declarations.push(style.clone()) }
+    let names = own[..].clone()
+    if !classes.is_empty() { names.push(" ${join(classes, " ")}") }
+    UseView { id: id[..].clone(), shape, classes: class_names(names), style: resolve_style(declarations), label: Label {}, stereotype: Label {} }
+}
+
+fn UseView.base(v: UseView) -> u8 { (if v.style.bold { STYLE_BOLD } else { 0 }) | (if v.style.italic { STYLE_ITALIC } else { 0 }) }
+
+priv fn view_element(db: UsecaseDb, e: UseElement, t: UseType) -> UseView needs { Widths } {
+    let icon = e.icon.clone() ?? ""
+    let figure = if !icon.is_empty() { "icon" } else if e.figure.is_empty() { "normal" } else { e.figure.clone() }
+    let business = e.business ?? false
+    let shape = if e.actor { UseShape.Actor } else if e.shape == "rect" { UseShape.Box } else { UseShape.Oval }
+    let own = if e.actor { "usecase-actor usecase-actor-$figure" } else { "usecase-element usecase-${e.shape}" }
+    if business { own.push(" usecase-business") }
+    let v = use_view(db, e.named.id, shape, own, e.classes, e.styles)
+    v.business = business
+    let base = v.base()
+    if !e.stereotype.is_empty() { v.stereotype = t.label("«${e.stereotype}»", false, t.tiny, 200.0, base) }
+    v.label = t.label(e.named.label.text, e.named.label.markdown, v.style.font_size ?? t.size, if e.actor { 140.0 } else { 180.0 }, base)
+    let tw = geo.js.max(v.label.width, v.stereotype.width)
+    let th = v.label.height + v.stereotype.height
+    match shape {
+        .Actor => {
+            v.figure = figure
+            v.icon = icon
+            v.w = geo.js.max(FIGURE_W, tw)
+            v.h = FIGURE_H + FIGURE_GAP + v.stereotype.height + v.label.height
+        }
+        .Oval => {
+            // An oval needs more room around its text than a box, and a business oval room for its slash.
+            v.w = geo.js.max(tw + 40.0 + (if business { 16.0 } else { 4.0 }), 88.0)
+            v.h = geo.js.max(th + 28.0, 48.0)
+        }
+        _ => {
+            v.w = geo.js.max(tw + 20.0 + 12.0, 80.0)
+            v.h = geo.js.max(th + 24.0, 44.0)
+        }
+    }
+    v
+}
+
+priv fn json_row_height(key: Label, value: Label, small: f64) -> f64 { geo.js.max(geo.js.max(key.height, value.height), geo.js.round(small * 1.5)) + USE_ROW_PAD }
+
+priv fn view_json(db: UsecaseDb, j: UseJson, t: UseType) -> UseView needs { Widths } {
+    let v = use_view(db, j.id, .Json, "usecase-json-table", j.classes, j.styles)
+    let base = v.base()
+    let size = v.style.font_size ?? t.size
+    v.label = t.label(j.id, false, size, 4000.0, base | STYLE_BOLD)
+    let value_w: f64 = 0.0
+    for row in j.rows {
+        let key = t.label(row.key, false, t.small, 4000.0, base)
+        let value = t.label(row.value, false, t.small, 260.0, base)
+        v.key_w = geo.js.max(v.key_w, key.width)
+        value_w = geo.js.max(value_w, value.width)
+        v.h += json_row_height(key, value, t.small)
+        v.rows.push((key, value))
+    }
+    // The root of an empty object has a value and no key, and then there is no key column.
+    if v.key_w > 0.0 { v.key_w += 2.0 * USE_CELL_PAD }
+    v.head_h = geo.js.max(v.label.height, geo.js.round(size * 1.5)) + USE_ROW_PAD
+    v.w = geo.js.max(geo.js.max(v.label.width + 2.0 * USE_CELL_PAD, if v.rows.is_empty() { 0.0 } else { v.key_w + value_w + 2.0 * USE_CELL_PAD }), 72.0)
+    v.h += v.head_h
+    v
+}
+
+/// Every actor, use case, note, JSON table and boundary, in that order.
+fn UsecaseDb.views(db: UsecaseDb, t: UseType) -> Vec<UseView> needs { Widths } {
+    let out: Vec<UseView> = []
+    for actor in [true, false] { for e in db.elements { if e.actor == actor { out.push(view_element(db, e, t)) } } }
+    for i in 0..db.notes.len() {
+        let label = db.notes[i].label
+        let v = use_view(db, "note-$i", .Note, "usecase-note", [], [])
+        v.label = t.label(label.text, label.markdown, t.small, 180.0, v.base())
+        v.w = v.label.width + 20.0 + 6.0
+        v.h = v.label.height + 18.0
+        out.push(v)
+    }
+    for j in db.jsons { out.push(view_json(db, j, t)) }
+    for b in db.boundaries {
+        let v = use_view(db, b.named.id, .Boundary, "system-boundary system-boundary-${if b.package { "package" } else { "rect" }}", b.classes, b.styles)
+        v.label = t.label(b.named.label.text, b.named.label.markdown, v.style.font_size ?? t.size, 4000.0, v.base())
+        v.package = b.package
+        out.push(v)
+    }
+    out
+}
+
+fn UseView.node(v: UseView, seq: u64) -> CNode {
+    if v.shape != .Boundary { return CNode { w: v.w, h: v.h, seq: seq.to_f64() } }
+    let title = v.label.height
+    let top = if v.package { title + 2.0 * TAB_PAD + 16.0 } else if title > 0.0 { title + 16.0 } else { USE_GROUP_PAD }
+    CNode { w: 0.0, h: 0.0, seq: seq.to_f64(), is_group: true, pad_x: USE_GROUP_PAD, pad_bottom: USE_GROUP_PAD, pad_top: top, min_w: v.label.width + 2.0 * USE_GROUP_PAD }
+}
+
+fn UsecaseDb.edges(db: UsecaseDb) -> Vec<UseEdge> {
+    let out: Vec<UseEdge> = []
+    for r in db.relations {
+        let e = UseEdge { id: r.id.clone(), from: r.source.clone(), to: r.target.clone(), kind: r.kind.name(), minlen: r.minlen, styles: db.compiled(r.classes) }
+        for style in r.styles { e.styles.push(style.clone()) }
+        let names = r.classes.clone()
+        if r.animate { names.push("edge-animation-${if r.animation.is_empty() { "fast" } else { r.animation.clone() }}") }
+        e.classes = class_names(join(names, " "))
+        if r.animate { e.dashes = "9 5" }
+        match r.kind {
+            .Generalization => e.end = "extension"
+            .Include | .Extend => {
+                e.end = "arrow_point"
+                // They are labelled with their kind, whatever label the relationship carries.
+                e.label = "«${r.kind.name()}»"
+                e.dashes = "5 4"
+            }
+            .Association => {
+                match r.arrow {
+                    .Solid => e.end = "arrow_point"
+                    .Back => e.start = "arrow_point"
+                    .Line => {}
+                    .Circle => e.end = "arrow_circle"
+                    .Cross => e.end = "arrow_cross"
+                    .CircleBack => e.start = "arrow_circle"
+                    .CrossBack => e.start = "arrow_cross"
+                }
+                if r.label is .Some(label) {
+                    e.label = label.text.clone()
+                    e.markdown = label.markdown
+                }
+            }
+        }
+        out.push(e)
+    }
+    for i in 0..db.notes.len() {
+        out.push(UseEdge { id: "note-$i-edge", from: "note-$i", to: db.notes[i].target.clone(), kind: "note", dashes: "2 3", styles: db.compiled([]) })
+    }
+    out
+}
+
+/// The point of a node's outline on one of its four sides (0 top, 1 right, 2 bottom, 3 left), `along` away from the middle of that side. Lines
+/// meet an actor at its figure, not at its label.
+fn UseView.anchor(v: UseView, c: CNode, side: u64, along: f64) -> (f64, f64) {
+    let sign = if side is 1 | 2 { 1.0 } else { -1.0 }
+    let upright = side is 1 | 3
+    let reach = (if upright { v.w } else { v.h }) / 2.0
+    let middle: f64 = 0.0
+    if v.shape == .Actor {
+        if upright {
+            reach = FIGURE_W / 2.0 + 3.0
+            middle = (FIGURE_H - v.h) / 2.0
+        } else {
+            reach += 2.0
+        }
+    } else if v.shape == .Oval {
+        let t = along / ((if upright { v.h } else { v.w }) / 2.0)
+        reach *= geo.js.max(1.0 - t * t, 0.0).sqrt()
+    }
+    if upright { (c.x + sign * reach, c.y + middle + along) } else { (c.x + along, c.y + sign * reach) }
+}
+
+/// How much of a side edges may spread over.
+fn UseView.side_length(v: UseView, side: u64) -> f64 {
+    let upright = side is 1 | 3
+    if v.shape == .Actor { return if upright { FIGURE_H * 0.5 } else { FIGURE_W * 0.6 } }
+    let length = if upright { v.h } else { v.w }
+    if v.shape == .Oval { length * 0.6 } else { length - 16.0 }
+}
+
+/// The end of a route: which edge it is of, where in its route, and which way the edge goes on, along the side.
+@derive(Copy)
+struct UsePort { edge: u64, at: u64, toward: f64 }
+
+priv fn add_port(mut sides: Map<u64, Vec<UsePort>>, nodes: [CNode], index: u64, route: [f64], edge: u64, at: u64, next: u64) {
+    let c = nodes[index]
+    if c.is_group { return }
+    let dx = route[at] - c.x
+    let dy = route[at + 1] - c.y
+    let side: u64 = 0
+    if (dy.abs() - c.h / 2.0).abs() < 0.5 {
+        side = if dy < 0.0 { 0 } else { 2 }
+    } else if (dx.abs() - c.w / 2.0).abs() < 0.5 {
+        side = if dx < 0.0 { 3 } else { 1 }
+    } else {
+        return
+    }
+    let list = sides.lookup(index * 4 + side) ?? []
+    list.push(UsePort { edge, at, toward: route[next + side % 2] })
+    sides.insert(index * 4 + side, list)
+}
+
+/// The layout brings every edge that ends on one side of a node to the middle of that side. This spaces them along the side in the order they
+/// fan out, and puts each on the node's outline.
+priv fn attach_ends(mut edges: Vec<CEdge>, nodes: [CNode], views: [UseView]) {
+    let sides: Map<u64, Vec<UsePort>> = Map.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if e.src == e.dst || e.route.len() < 6 { continue }
+        let last = e.route.len() - 3
+        add_port(mut sides, nodes, e.src, e.route, i, 0, 3)
+        add_port(mut sides, nodes, e.dst, e.route, i, last, last - 3)
+    }
+    for index in 0..nodes.len() {
+        for side in 0u64..4u64 {
+            let ends = sides.lookup(index * 4 + side) ?? []
+            if ends.is_empty() { continue }
+            let n = ends.len().to_f64()
+            let step = if ends.len() > 1 { geo.js.min(PORT_GAP, views[index].side_length(side) / (n - 1.0)) } else { 0.0 }
+            ends.sort_by { a, b => compare(a.toward, b.toward) }
+            for i in 0..ends.len() {
+                let (x, y) = views[index].anchor(nodes[index], side, (i.to_f64() - (n - 1.0) / 2.0) * step)
+                edges[ends[i].edge].route[ends[i].at] = x
+                edges[ends[i].edge].route[ends[i].at + 1] = y
+            }
+        }
+    }
+}
+
+/// The hollow triangle of a generalization, with its tip at (x, y).
+priv fn extension_marker(x: f64, y: f64, dx: f64, dy: f64, color: str) -> str {
+    let bx = x - dx * EXTENSION
+    let by = y - dy * EXTENSION
+    let half = EXTENSION * 0.5
+    "<path class=\"pele-marker\" d=\"M${xy(x, y)}L${xy(bx - dy * half, by + dx * half)}L${xy(bx + dy * half, by - dx * half)}Z\" fill=\"var(--_bg)\" stroke=\"$color\" stroke-linejoin=\"round\"/>"
+}
+
+priv fn use_trim(type: str) -> f64 { if type == "extension" { EXTENSION } else { marker_trim(type) } }
+
+fn UseEdge.markers(e: UseEdge, p: EdgePath, color: str, stroke: str = "none") -> str {
+    let end = if e.end == "extension" { extension_marker(p.ex, p.ey, p.edx, p.edy, color) } else { marker(e.end, p.ex, p.ey, p.edx, p.edy, color, stroke) }
+    "${marker(e.start, p.sx, p.sy, p.sdx, p.sdy, color, stroke)}$end"
+}
+
+/// An actor's figure, around the middle of the room it has.
+fn UseView.figure_svg(v: UseView) -> str {
+    let shape = v.style.shape
+    let line = " fill=\"none\" stroke=\"var(--_b)\"${v.style.line}"
+    let head: f64 = -21.0
+    let radius: f64 = 9.0
+    let out = ""
+    match v.figure {
+        "hollow" => {
+            radius = 8.0
+            out = "<circle cy=\"-21\" r=\"8\" fill=\"var(--_bg)\" stroke=\"var(--_b)\"$shape/><path d=\"M-20,-9H20V0H5.5L20,15.5L12,25.5L0,12L-12,25.5L-20,15.5L-5.5,0H-20Z\" fill=\"var(--_bg)\" stroke=\"var(--_b)\" stroke-linejoin=\"round\"$shape/>"
+        }
+        "awesome" => out = "<path d=\"M0,-30A11,11 0 1 1 0,-8A11,11 0 1 1 0,-30ZM-20,25C-20,9 -12,-3 0,-3C12,-3 20,9 20,25C20,28 18,30 15,30H-15C-18,30 -20,28 -20,25Z\" fill=\"var(--_b)\"$shape/>"
+        "icon" => {
+            head = -14.0
+            radius = 12.0
+            out = "<rect x=\"-22\" y=\"-26\" width=\"44\" height=\"44\"${rounded("$USE_SHAPE$shape")}/><svg class=\"pele-icon\" data-icon=\"${esc_text(v.icon)}\" x=\"-14\" y=\"-18\" width=\"28\" height=\"28\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"></svg>"
+        }
+        _ => out = "<circle cy=\"-21\" r=\"9\"$USE_SHAPE$shape/><path d=\"M0,-12V10M-14,-3H14M0,10L-12,30M0,10L12,30\"$line/>"
+    }
+    if v.business {
+        // The slash of a business actor: a chord across the lower right of the head.
+        out.push("<path class=\"pele-business\" d=\"M${xy(0.12 * radius, head + 0.99 * radius)}L${xy(0.92 * radius, head - 0.39 * radius)}\"$line/>")
+    }
+    out
+}
+
+/// A boundary's title sits in the middle of its top edge. Where edges enter through that edge it moves into the stretch between them that is
+/// nearest the middle, or the widest if none has room.
+priv fn boundary_title_x(c: CNode, width: f64, crossings: Crossings) -> f64 {
+    let xs = crossings.at.lookup(geo.js.round(c.y - c.h / 2.0).to_i64()) ?? []
+    if width == 0.0 || xs.is_empty() { return c.x }
+    let left = c.x - c.w / 2.0 + 6.0
+    let right = c.x + c.w / 2.0 - 6.0
+    let cuts: Vec<f64> = []
+    for x in xs { if x > left && x < right { cuts.push(x) } }
+    cuts.sort_by { a, b => compare(a, b) }
+    cuts.push(right)
+    let need = width / 2.0 + 6.0
+    let best = c.x
+    let best_off = std.f64.INFINITY
+    let widest: f64 = 0.0
+    let from = left
+    for cut in cuts {
+        if cut - from >= 2.0 * need {
+            let x = geo.js.min(geo.js.max(c.x, from + need), cut - need)
+            if (x - c.x).abs() < best_off {
+                best_off = (x - c.x).abs()
+                best = x
+            }
+        } else if best_off == std.f64.INFINITY && cut - from > widest {
+            widest = cut - from
+            best = (from + cut) / 2.0
+        }
+        from = cut
+    }
+    best
+}
+
+fn UseView.boundary_svg(v: UseView, c: CNode, crossings: Crossings) -> str {
+    let x = c.x - c.w / 2.0
+    let y = c.y - c.h / 2.0
+    let box = " fill=\"var(--_a)\"${if sets_fill(v.style.shape) { "" } else { " fill-opacity=\"0.5\"" }} stroke=\"var(--_b)\"${v.style.shape}"
+    let attrs = " class=\"pele-cluster-label\"${ink_fill(v.style, "var(--_m)")}${v.style.text}"
+    let body = ""
+    if v.package {
+        let tab_w = geo.js.min(v.label.width + 2.0 * TAB_PAD + 8.0, c.w)
+        let tab_h = v.label.height + 2.0 * TAB_PAD
+        body = "<rect class=\"pele-boundary-tab\" x=\"${num(x)}\" y=\"${num(y)}\" width=\"${num(tab_w)}\" height=\"${num(tab_h)}\"$box/><rect x=\"${num(x)}\" y=\"${num(y + tab_h)}\" width=\"${num(c.w)}\" height=\"${num(c.h - tab_h)}\"$box/>${label_svg(v.label, x + tab_w / 2.0, y + tab_h / 2.0, attrs)}"
+    } else {
+        body = "${rounded_box(x, y, c.w, c.h, box)}${label_svg(v.label, boundary_title_x(c, v.label.width, crossings), y + 8.0 + v.label.height / 2.0, attrs)}"
+    }
+    "<g class=\"pele-cluster pele-boundary${v.classes}\" data-id=\"${esc_text(v.id)}\">$body</g>"
+}
+
+fn UseView.actor_svg(v: UseView, t: UseType) -> str {
+    let top = -v.h / 2.0
+    let y = top + FIGURE_H + FIGURE_GAP + v.stereotype.height / 2.0
+    cat([
+        "<g class=\"pele-actor-figure\" transform=\"translate(0,${num(top + FIGURE_H / 2.0)})\">${v.figure_svg()}</g>"
+        label_svg(v.stereotype, 0.0, y, " class=\"pele-stereotype\" font-size=\"${number_text(t.tiny)}\" fill=\"var(--_m)\"")
+        label_svg(v.label, 0.0, v.h / 2.0 - v.label.height / 2.0, " class=\"pele-label\"${v.style.text}")
+    ])
+}
+
+fn UseView.json_svg(v: UseView, t: UseType) -> str {
+    let color = ink_fill(v.style)
+    let muted = ink_fill(v.style, "var(--_m)")
+    let x0 = -v.w / 2.0
+    let y = -v.h / 2.0 + v.head_h
+    let cells = ""
+    let lines = "M${xy(x0, y)}H${num(x0 + v.w)}"
+    if v.key_w > 0.0 { lines.push("M${xy(x0 + v.key_w, y)}V${num(v.h / 2.0)}") }
+    for (key, value) in v.rows {
+        let row_h = json_row_height(key, value, t.small)
+        cells.push(label_svg(key, x0 + USE_CELL_PAD + key.width / 2.0, y + row_h / 2.0, " class=\"pele-json-key\"$muted"))
+        let attrs = " class=\"pele-json-value\"$color${v.style.text}"
+        let left = x0 + v.key_w + USE_CELL_PAD
+        if value.lines.len() < 2 {
+            cells.push(label_svg(value, left + value.width / 2.0, y + row_h / 2.0, attrs))
+        } else {
+            for i in 0..value.lines.len() {
+                cells.push(label_svg(value.line(i), left + value.widths[i] / 2.0, y + row_h / 2.0 - value.height / 2.0 + value.line_middle(i), attrs))
+            }
+        }
+        y += row_h
+    }
+    cat([
+        rounded_box(x0, -v.h / 2.0, v.w, v.h, "$USE_SHAPE${v.style.shape}"), "<path class=\"pele-json-lines\" d=\"$lines\" fill=\"none\" stroke=\"var(--_b)\"${v.style.line}/>"
+        label_svg(v.label, 0.0, -v.h / 2.0 + v.head_h / 2.0, " class=\"pele-label\" font-weight=\"var(--_hw)\"$color${v.style.text}")
+        "<g font-size=\"${number_text(t.small)}\">$cells</g>"
+    ])
+}
+
+fn UseView.box_svg(v: UseView, t: UseType) -> str {
+    let shape = v.style.shape
+    let r = v.w / 2.0
+    let b = v.h / 2.0
+    let outline = ""
+    if v.shape == .Oval {
+        outline = "<ellipse rx=\"${num(r)}\" ry=\"${num(b)}\"$USE_SHAPE$shape/>"
+        if v.business {
+            // The slash of a business use case, cutting off the right end of the oval beside the text.
+            let from = r - 15.0
+            let to = r - 5.0
+            let start = b * (1.0 - (from / r) * (from / r)).sqrt()
+            let end = b * (1.0 - (to / r) * (to / r)).sqrt()
+            outline.push("<path class=\"pele-business\" d=\"M${xy(from, start)}L${xy(to, -end)}\" fill=\"none\" stroke=\"var(--_b)\"${v.style.line}/>")
+        }
+    } else if v.shape == .Note {
+        outline = "<path d=\"M${xy(-r, -b)}H${num(r - USE_FOLD)}L${xy(r, USE_FOLD - b)}V${num(b)}H${num(-r)}Z\" fill=\"var(--_a)\" stroke=\"var(--_b)\" stroke-linejoin=\"round\"$shape/><path d=\"M${xy(r - USE_FOLD, -b)}V${num(USE_FOLD - b)}H${num(r)}\" fill=\"none\" stroke=\"var(--_b)\" stroke-linejoin=\"round\"${v.style.line}/>"
+    } else {
+        outline = rounded_box(-r, -b, v.w, v.h, "$USE_SHAPE$shape")
+    }
+    let sized = if v.shape == .Note { " font-size=\"${number_text(t.small)}\"" } else { "" }
+    cat([
+        outline
+        label_svg(v.stereotype, 0.0, -v.label.height / 2.0, " class=\"pele-stereotype\" font-size=\"${number_text(t.tiny)}\"${ink_fill(v.style, "var(--_m)")}")
+        label_svg(v.label, 0.0, v.stereotype.height / 2.0, " class=\"pele-label\"$sized${ink_fill(v.style)}${v.style.text}")
+    ])
+}
+
+fn UseView.svg(v: UseView, c: CNode, t: UseType) -> str {
+    let kind = match v.shape {
+        .Actor => "pele-actor"
+        .Json => "pele-json"
+        .Note => "pele-note"
+        _ => "pele-usecase"
+    }
+    let body = if v.shape == .Actor { v.actor_svg(t) } else if v.shape == .Json { v.json_svg(t) } else { v.box_svg(t) }
+    "<g class=\"pele-node $kind${v.classes}\" data-id=\"${esc_text(v.id)}\" transform=\"translate(${xy(c.x, c.y)})\">$body</g>"
+}
+
+/// The `k`th loop of a node to itself. Both ends leave it leaning away from each other, and the curve joins them outside it. Also places its label.
+priv fn use_loop(v: UseView, c: CNode, k: f64, sideways: bool, e: UseEdge, label: Label, mut edge: CEdge) -> EdgePath {
+    let side: u64 = if sideways { 2 } else { 1 }
+    let spread = geo.js.min(v.side_length(side) / 2.0, 8.0 + k * 6.0)
+    let reach = USE_LOOP + k * 8.0
+    let (ax, ay) = v.anchor(c, side, -spread)
+    let (bx, by) = v.anchor(c, side, spread)
+    let len = geo.js.hypot(reach, spread)
+    if len == 0.0 { len = 1.0 }
+    let ux = (if sideways { spread } else { reach }) / len
+    let uy = (if sideways { reach } else { spread }) / len
+    let st = use_trim(e.start)
+    let et = use_trim(e.end)
+    let start = if sideways { xy(ax - ux * st, ay + uy * st) } else { xy(ax + ux * st, ay - uy * st) }
+    let out = if sideways { xy(ax - spread, ay + reach) } else { xy(ax + reach, ay - spread) }
+    let back = if sideways { xy(bx + spread, by + reach) } else { xy(bx + reach, by + spread) }
+    if sideways {
+        edge.label_x = c.x
+        edge.label_y = geo.js.max(ay, by) + reach * 0.75 + 6.0 + label.height / 2.0
+    } else {
+        edge.label_x = geo.js.max(ax, bx) + reach * 0.75 + 8.0 + label.width / 2.0
+        edge.label_y = c.y
+    }
+    EdgePath {
+        d: "M${start}C$out $back ${xy(bx + ux * et, by + uy * et)}", sx: ax, sy: ay, sdx: if sideways { ux } else { -ux }, sdy: if sideways { -uy } else { uy }
+        ex: bx, ey: by, edx: -ux, edy: -uy
+    }
+}
+
+priv fn render_usecase(db: UsecaseDb, config: Conf, look: Look) -> Drawing needs { Widths } {
+    let t = UseType { face: look.face, size: look.size, small: geo.js.round(look.size * 0.875), tiny: geo.js.round(look.size * 0.8125) }
+    let root = direction(db.direction)
+    let sideways = root.is_sideways()
+    let views = db.views(t)
+    let index: Map<str, u64> = Map.new()
+    let nodes: Vec<CNode> = []
+    for i in 0..views.len() {
+        index.insert(views[i].id.clone(), i)
+        nodes.push(views[i].node(i))
+    }
+    for e in db.elements {
+        if e.parent == NONE || db.boundary_ids[e.parent].is_empty() { continue }
+        nodes[index.lookup(e.named.id) ?? 0].parent = index.lookup(db.boundary_ids[e.parent]) ?? NONE
+    }
+
+    let edges: Vec<CEdge> = []
+    let labels: Vec<Label> = []
+    let drawn: Vec<UseEdge> = []
+    for edge in db.edges() {
+        let src = index.lookup(edge.from) ?? NONE
+        let dst = index.lookup(edge.to) ?? NONE
+        if src == NONE || dst == NONE { continue }
+        let label = t.label(edge.label, edge.markdown, t.small, 200.0)
+        if src == dst {
+            // A self-relationship loops out across the flow, and the node's box grows to hold it.
+            if sideways {
+                nodes[src].h += 2.0 * (USE_LOOP + (if label.height > 0.0 { label.height + 8.0 } else { 0.0 }))
+            } else {
+                nodes[src].w += 2.0 * (USE_LOOP + (if label.width > 0.0 { label.width + 12.0 } else { 0.0 }))
+            }
+        }
+        edges.push(CEdge {
+            src, dst, minlen: edge.minlen, label_w: if label.width > 0.0 { label.width + 12.0 } else { 0.0 }, label_h: if label.height > 0.0 { label.height + 4.0 } else { 0.0 }
+        })
+        labels.push(label)
+        drawn.push(edge.clone())
+    }
+    let section = config.get("usecase")
+    let layout = compound_layout(mut nodes, mut edges, root, LayeredOptions {
+        node_sep: number_option(section, "nodeSpacing", 32.0), edge_sep: 16.0, rank_sep: number_option(section, "rankSpacing", 72.0), port_sep: 20.0
+    })
+    let title = title_label(db.title, look.face, look.size, 4000.0)
+    let title_h = if title.height > 0.0 { title.height + 12.0 } else { 0.0 }
+    let inner = geo.js.max(layout.width, title.width)
+    shift_layout(mut nodes, mut edges, PAD + (inner - layout.width) / 2.0, PAD + title_h)
+    // Where edges cross each boundary's top border, so that a title can keep out of their way.
+    let crossings = Crossings { at: Map.new() }
+    for e in edges { crossings.mark(e.route) }
+    attach_ends(mut edges, nodes, views)
+
+    let clusters = ""
+    let nodes_out = ""
+    let fills: Vec<Fill> = []
+    for i in 0..views.len() {
+        let c = nodes[i]
+        if views[i].shape != .Boundary {
+            nodes_out.push(views[i].svg(c, t))
+            continue
+        }
+        let (x, y) = (c.x - c.w / 2.0, c.y - c.h / 2.0)
+        if paints(views[i].style.shape) { fills.push(Fill { box: (x, y, x + c.w, y + c.h), shape: views[i].style.shape.clone() }) }
+        clusters.push(views[i].boundary_svg(c, crossings))
+    }
+
+    let casings = ""
+    let edges_out = ""
+    let labels_out = ""
+    let loops: Vec<f64> = std.Vec.filled(nodes.len(), 0.0)
+    for i in 0..edges.len() {
+        let e = drawn[i]
+        let style = resolve_style(e.styles)
+        let src = edges[i].src
+        let looped = src == edges[i].dst
+        if !looped && edges[i].route.len() < 6 { continue }
+        let path = if looped {
+            loops[src] += 1.0
+            use_loop(views[src], nodes[src], loops[src] - 1.0, sideways, e, labels[i], mut edges[i])
+        } else {
+            let (st, et) = (use_trim(e.start), use_trim(e.end))
+            route_path(edges[i].route, "", st, et, own_reach(st), own_reach(et))
+        }
+        let ink = ""
+        let markers = ""
+        let own = if style.stroke.is_empty() { "var(--_l)" } else { esc(style.stroke) }
+        match fill_under(path.d, [path.sx, path.sy, path.ex, path.ey], fills) {
+            .Nothing => markers = e.markers(path, own)
+            .Border => {
+                markers = e.markers(path, own)
+                casings.push(casing(path.d, e.markers(path, "var(--_bg)", "var(--_bg)"), style.line))
+            }
+            .Fill(k) => {
+                ink = edge_ink(fills[k], style.line)
+                markers = e.markers(path, if ink.is_empty() { own } else { ink })
+                if ink.is_empty() { casings.push(casing(path.d, e.markers(path, "var(--_bg)", "var(--_bg)"), style.line)) } else { markers = hollow_on(markers, fills[k]) }
+            }
+        }
+        let stroke = if ink.is_empty() { "" } else { " stroke=\"$ink\"" }
+        let dashes = if e.dashes.is_empty() { "" } else { " stroke-dasharray=\"${e.dashes}\"" }
+        edges_out.push("<g class=\"pele-edge pele-${e.kind}${e.classes}\" data-id=\"${esc_text(e.id)}\"$stroke${style.line}><path d=\"${path.d}\"$dashes/>$markers</g>")
+        if labels[i].width > 0.0 {
+            let muted = if e.kind is "include" | "extend" { " fill=\"var(--_m)\"" } else { "" }
+            labels_out.push(edge_label_svg(e.id, labels[i], edges[i].label_x, edges[i].label_y, "$muted${style.text}"))
+        }
+    }
+    let width = std.f64.ceil(inner + 2.0 * PAD)
+    let content = cat([
+        top_title(title, width), group_svg("class=\"pele-clusters\"", clusters), casings_svg(casings)
+        group_svg("class=\"pele-edges\" fill=\"none\" stroke=\"var(--_l)\" stroke-linecap=\"round\"", edges_out)
+        group_svg("class=\"pele-edge-labels\" font-size=\"${number_text(t.small)}\"", labels_out), "<g class=\"pele-nodes\">$nodes_out</g>"
+    ])
+    svg_document("usecase", width, std.f64.ceil(layout.height + title_h + 2.0 * PAD), look, db.acc, content)
+}

@@ -1,0 +1,63 @@
+/// Drawing a line of text with emojis in it. The picture of each is made once.
+namespace typeface
+
+/// Pictures have this many pixels per em, or twice as many for large text.
+priv const EMOJI_SIZE: f64 = 128.0
+
+/// A picture in the `raster.ImageStore`, and its place in ems, y down, from where the glyph is written.
+@derive(Copy)
+priv struct StoredGlyph { image: u32, left: f64, top: f64, width: f64, height: f64 }
+
+/// The emojis drawn so far. Goes with one `raster.ImageStore`, which holds the pictures.
+pub struct ColorGlyphs { priv known: Map<u64, Option<StoredGlyph>> = Map.new() }
+
+pub fn ColorGlyphs.new() -> ColorGlyphs { ColorGlyphs {} }
+
+/// Draws a line from the origin on. Render `out` with `images`.
+pub fn ColorGlyphs.draw_line(
+    mut c: ColorGlyphs, mut out: raster.List, mut fonts: Fonts, mut images: raster.ImageStore, line: LineLayout, size: f64, color: raster.Color,
+) needs { std.tasks.Tasks } {
+    for run in line.runs {
+        if !run.is_color {
+            out.glyph_run(run.face, size, run.glyphs, color)
+            continue
+        }
+        for g in run.glyphs {
+            let .Some(drawn) = c.picture(mut fonts, mut images, run.face, g.glyph, size, color) else {
+                out.glyph_run(run.face, size, [g], color)
+                continue
+            }
+            let (width, height) = images.size(drawn.image)
+            let left = g.x + drawn.left * size
+            let top = g.y + drawn.top * size
+            let place = geo.Bounds { x1: left, y1: top, x2: left + drawn.width * size, y2: top + drawn.height * size }
+            out.image(drawn.image, geo.Bounds { x2: width.to_f64(), y2: height.to_f64() }, place, color.a.to_f64() / 255.0, .Fine)
+        }
+    }
+}
+
+/// `.None` when the glyph has to be drawn from its outline.
+fn ColorGlyphs.picture(
+    mut c: ColorGlyphs, mut fonts: Fonts, mut images: raster.ImageStore, face: u32, glyph: u32, size: f64, color: raster.Color,
+) -> Option<StoredGlyph> needs { std.tasks.Tasks } {
+    let is_large = size > EMOJI_SIZE / 2.0
+    let ink = raster.Color.rgb(color.r, color.g, color.b)
+    let any_ink = face.to_u64() << 42 | glyph.to_u64() << 26 | (if is_large { 1u64 << 25 } else { 0u64 })
+    let key = any_ink | ink.r.to_u64() << 16 | ink.g.to_u64() << 8 | ink.b.to_u64()
+    if c.known.lookup(key) is .Some(known) { return known }
+    let made: Option<StoredGlyph> = .None
+    if fonts.color_glyph(face, glyph, if is_large { EMOJI_SIZE * 2.0 } else { EMOJI_SIZE }, ink) is .Some(drawn) {
+        // Few emojis have parts in the color of the text. Of the others one picture is enough.
+        let first_key = any_ink | 1 << 24
+        if (c.known.lookup(first_key) ?? .None) is .Some(first) {
+            if images.get(first.image).data == drawn.image.data { made = .Some(first) }
+        }
+        if made.is_none() {
+            let stored = StoredGlyph { left: drawn.left, top: drawn.top, width: drawn.width, height: drawn.height, image: images.insert(drawn.image) }
+            c.known.insert(first_key, .Some(stored))
+            made = .Some(stored)
+        }
+    }
+    c.known.insert(key, made)
+    made
+}

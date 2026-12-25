@@ -1,0 +1,489 @@
+/// Strokes as unions of quads, join wedges and caps that all wind the same way, so overlaps never cancel.
+namespace raster
+
+/// A point of a flattened subpath with the normals (already half the line width long) of the path arriving and
+/// leaving. They are equal inside curves and differ at corners.
+@derive(Copy)
+priv struct Vert { x: f64, y: f64, in_x: f64, in_y: f64, out_x: f64, out_y: f64 }
+
+/// A pen in stroke space. For transforms that keep circles round that is device space, otherwise it is the
+/// path's own space and `m` maps what comes out.
+@derive(Copy)
+priv struct Pen {
+    m: geo.Affine
+    mapped: bool
+    half: f64
+    cap: Cap
+    join: Join
+    miter_limit: f64
+    tolerance: f64
+    /// The normal of a line along the path's x axis, for dots, which have no direction of their own.
+    level: geo.Point
+    /// Cosine and sine of one step around a round join or cap.
+    step_c: f64
+    step_s: f64
+}
+
+priv struct StrokeScratch {
+    verts: Vec<Vert> = []
+    piece: Vec<Vert> = []
+    head: Vec<Vert> = []
+}
+
+priv fn make_pen(rec: StrokeRec, m: geo.Affine) -> (Pen, geo.Affine, f64) {
+    let sx = std.f64.sqrt(m.a * m.a + m.b * m.b)
+    let sy = std.f64.sqrt(m.c * m.c + m.d * m.d)
+    let scale = most(sx, sy)
+    let skew = std.f64.abs(m.a * m.c + m.b * m.d)
+    let similar = std.f64.abs(sx - sy) <= scale * 1.0e-6 && skew <= scale * scale * 1.0e-6
+    let k = if similar { scale } else { 1.0 }
+    let half = rec.width / 2.0 * k
+    let tolerance = if similar { TOLERANCE } else { TOLERANCE / most(scale, 1.0e-12) }
+    let c = clamp(1.0 - tolerance / half, 0.0, 1.0)
+    let step_c = clamp(2.0 * c * c - 1.0, 0.0, 0.99999)
+    let pen = Pen {
+        m
+        mapped: !similar
+        half
+        cap: rec.cap
+        join: rec.join
+        miter_limit: rec.miter_limit
+        tolerance
+        level: if similar { normal(m.a, m.b, half) } else { geo.pt(0.0, half) }
+        step_c
+        step_s: std.f64.sqrt(1.0 - step_c * step_c)
+    }
+    (pen, if similar { m } else { geo.Affine.IDENTITY }, k)
+}
+
+@inline
+priv fn ink(mut s: Sink, pen: Pen, a: geo.Point, b: geo.Point) {
+    if pen.mapped { add_line(mut s, pen.m.apply(a), pen.m.apply(b)) } else { add_line(mut s, a, b) }
+}
+
+priv fn stroke_path(
+    mut s: Sink, mut w: StrokeScratch, verbs: [u8], points: [geo.Point], rec: StrokeRec, dashes: [f64], m: geo.Affine,
+) {
+    s.keep = -2
+    let (pen, to, scale) = make_pen(rec, m)
+    if !(pen.half > 0.0) || !std.f64.is_finite(pen.half) { return }
+    let dash = dashes[rec.dash.to_u64()..(rec.dash + rec.dash_n).to_u64()]
+    let total: f64 = 0.0
+    for d in dash { total += d }
+    // Gaps this fine can't be seen, and there could be millions.
+    if total * scale < pen.tolerance { dash = dash[0..0] }
+    let at: u64 = 0
+    let start = geo.Point.ZERO
+    let last = geo.Point.ZERO
+    let empty = true
+    // Whether the subpath has any segment: one of no length still gets its caps, a lone move doesn't.
+    let drawn = false
+    w.verts.clear()
+    for v in verbs {
+        if v == VERB_CLOSE {
+            if empty { continue }
+            line_vert(mut w.verts, pen, last, start)
+            end_subpath(mut s, mut w, pen, dash, rec.dash_offset * scale, scale, start, true, true)
+            last = start
+            drawn = false
+            continue
+        }
+        if v == VERB_MOVE || empty {
+            end_subpath(mut s, mut w, pen, dash, rec.dash_offset * scale, scale, start, drawn, false)
+            drawn = false
+            start = to.apply(points[at])
+            last = start
+            empty = false
+            if v == VERB_MOVE {
+                at += 1
+                continue
+            }
+        }
+        drawn = true
+        if v == VERB_LINE {
+            let p = to.apply(points[at])
+            line_vert(mut w.verts, pen, last, p)
+            last = p
+            at += 1
+        } else {
+            let q = if v == VERB_QUAD {
+                raised(last, to.apply(points[at]), to.apply(points[at + 1]))
+            } else {
+                Cubic { p0: last, c1: to.apply(points[at]), c2: to.apply(points[at + 1]), p: to.apply(points[at + 2]) }
+            }
+            curve_verts(mut w.verts, s, pen, q, dash.len() > 0, 0)
+            last = q.p
+            at += if v == VERB_QUAD { 2 } else { 3 }
+        }
+    }
+    end_subpath(mut s, mut w, pen, dash, rec.dash_offset * scale, scale, start, drawn, false)
+}
+
+/// The normal of direction (`dx`, `dy`), `half` long. Zero when there is no direction.
+@inline
+priv fn normal(dx: f64, dy: f64, half: f64) -> geo.Point {
+    let n = dx * dx + dy * dy
+    if !(n > 0.0) { return geo.Point.ZERO }
+    let k = half / std.f64.sqrt(n)
+    geo.pt(-dy * k, dx * k)
+}
+
+/// Appends the segment `a` to `b`; the first of a subpath also appends `a`.
+@inline
+priv fn add_segment(mut verts: Vec<Vert>, a: geo.Point, n0: geo.Point, b: geo.Point, n1: geo.Point) {
+    if verts.is_empty() {
+        verts.push(Vert { x: a.x, y: a.y, in_x: n0.x, in_y: n0.y, out_x: n0.x, out_y: n0.y })
+    } else {
+        let i = verts.len() - 1
+        verts[i].out_x = n0.x
+        verts[i].out_y = n0.y
+    }
+    verts.push(Vert { x: b.x, y: b.y, in_x: n1.x, in_y: n1.y, out_x: n1.x, out_y: n1.y })
+}
+
+priv fn line_vert(mut verts: Vec<Vert>, pen: Pen, a: geo.Point, b: geo.Point) {
+    let n = normal(b.x - a.x, b.y - a.y, pen.half)
+    if n.x == 0.0 && n.y == 0.0 { return }
+    add_segment(mut verts, a, n, b, n)
+}
+
+/// The first of three directions that isn't zero, for curves whose control points coincide.
+priv fn end_normal(half: f64, a: geo.Point, b: geo.Point, c: geo.Point, d: geo.Point) -> geo.Point {
+    let n = normal(b.x - a.x, b.y - a.y, half)
+    if n.x != 0.0 || n.y != 0.0 { return n }
+    let n = normal(c.x - a.x, c.y - a.y, half)
+    if n.x != 0.0 || n.y != 0.0 { return n }
+    normal(d.x - a.x, d.y - a.y, half)
+}
+
+priv fn curve_verts(mut verts: Vec<Vert>, s: Sink, pen: Pen, q: Cubic, dashed: bool, depth: u32) {
+    let ax = q.p.x - 3.0 * q.c2.x + 3.0 * q.c1.x - q.p0.x
+    let ay = q.p.y - 3.0 * q.c2.y + 3.0 * q.c1.y - q.p0.y
+    let bx = 3.0 * (q.c2.x - 2.0 * q.c1.x + q.p0.x)
+    let by = 3.0 * (q.c2.y - 2.0 * q.c1.y + q.p0.y)
+    let cx = 3.0 * (q.c1.x - q.p0.x)
+    let cy = 3.0 * (q.c1.y - q.p0.y)
+    let first = end_normal(pen.half, q.p0, q.c1, q.c2, q.p)
+    if first.x == 0.0 && first.y == 0.0 { return }
+    let final = end_normal(-pen.half, q.p, q.c2, q.c1, q.p0)
+    if !dashed && !pen.mapped && off_screen(s, pen.half * most(pen.miter_limit, 1.5) + 2.0, q.p0, q.c1, q.c2, q.p) {
+        add_segment(mut verts, q.p0, first, q.p, final)
+        return
+    }
+    // The outer side of a turn is a longer curve than the path, by `half` over the radius of the turn.
+    let m = bend(q.p0, q.c1, q.c2, q.p)
+    let dx0 = q.c1.x - q.p0.x
+    let dy0 = q.c1.y - q.p0.y
+    let dx1 = q.c2.x - q.c1.x
+    let dy1 = q.c2.y - q.c1.y
+    let dx2 = q.p.x - q.c2.x
+    let dy2 = q.p.y - q.c2.y
+    let length = 3.0 * (dx0 * dx0 + dy0 * dy0 + dx1 * dx1 + dy1 * dy1 + dx2 * dx2 + dy2 * dy2)
+    let steps = std.f64.sqrt(m * (0.75 / pen.tolerance) * (1.0 + least(6.0 * m * pen.half / length, 1.0e6)))
+    if !dashed && !(steps <= MAX_STEPS) && depth < MAX_DEPTH {
+        let (l, r) = split_cubic(q)
+        curve_verts(mut verts, s, pen, l, dashed, depth + 1)
+        curve_verts(mut verts, s, pen, r, dashed, depth + 1)
+        return
+    }
+    let n = std.f64.ceil(clamp(steps, 1.0, 16384.0)).to_i32()
+    let dt = 1.0 / n.to_f64()
+    let last = q.p0
+    let last_n = first
+    for i in 1..n {
+        let t = i.to_f64() * dt
+        let p = geo.pt(((ax * t + bx) * t + cx) * t + q.p0.x, ((ay * t + by) * t + cy) * t + q.p0.y)
+        let d = normal((3.0 * ax * t + 2.0 * bx) * t + cx, (3.0 * ay * t + 2.0 * by) * t + cy, pen.half)
+        if d.x == 0.0 && d.y == 0.0 { continue }
+        add_segment(mut verts, last, last_n, p, d)
+        last = p
+        last_n = d
+    }
+    add_segment(mut verts, last, last_n, q.p, final)
+}
+
+/// Strokes the collected subpath and clears it.
+priv fn end_subpath(
+    mut s: Sink, mut w: StrokeScratch, pen: Pen, dash: [f64], offset: f64, scale: f64, at: geo.Point, drawn: bool,
+    closed: bool,
+) {
+    if w.verts.is_empty() {
+        if drawn && pen.cap != .Butt && !(closed && dash.len() > 0) {
+            cap(mut s, pen, at, geo.pt(-pen.level.x, -pen.level.y))
+            cap(mut s, pen, at, pen.level)
+        }
+        return
+    }
+    if dash.len() > 0 {
+        stroke_dashes(mut s, mut w, pen, dash, offset, scale, closed)
+    } else {
+        stroke_run(mut s, pen, w.verts, closed)
+    }
+    w.verts.clear()
+}
+
+priv fn stroke_run(mut s: Sink, pen: Pen, verts: [Vert], closed: bool) {
+    s.sheet = s.sheet ^ 1
+    let last = verts.len() - 1
+    // Around a pixel wide, round ends can't be told from the line running on by a box of the same area, and that
+    // takes a third of the edges.
+    let run_on = if !closed && pen.cap is .Round && !pen.mapped && pen.half <= 0.55 { std.f64.PI / 4.0 } else { 0.0 }
+    let first = moved_on(verts[0], -run_on)
+    let end = moved_on(verts[last], run_on)
+    if run_on > 0.0 {
+        ink(mut s, pen, geo.pt(first.x - first.out_x, first.y - first.out_y), geo.pt(first.x + first.out_x, first.y + first.out_y))
+        ink(mut s, pen, geo.pt(end.x + end.in_x, end.y + end.in_y), geo.pt(end.x - end.in_x, end.y - end.in_y))
+    } else if closed {
+        let v = verts[last]
+        join(mut s, pen, geo.pt(v.x, v.y), geo.pt(v.in_x, v.in_y), geo.pt(verts[0].out_x, verts[0].out_y), pen.join)
+    } else {
+        let a = verts[0]
+        let b = verts[last]
+        cap(mut s, pen, geo.pt(a.x, a.y), geo.pt(-a.out_x, -a.out_y))
+        cap(mut s, pen, geo.pt(b.x, b.y), geo.pt(b.in_x, b.in_y))
+    }
+    for i in 0..last {
+        let a = if i == 0 { first } else { verts[i] }
+        let b = if i + 1 == last { end } else { verts[i + 1] }
+        if i > 0 && (a.in_x != a.out_x || a.in_y != a.out_y) {
+            join(mut s, pen, geo.pt(a.x, a.y), geo.pt(a.in_x, a.in_y), geo.pt(a.out_x, a.out_y), pen.join)
+        }
+        let l0 = geo.pt(a.x + a.out_x, a.y + a.out_y)
+        let r0 = geo.pt(a.x - a.out_x, a.y - a.out_y)
+        let l1 = geo.pt(b.x + b.in_x, b.y + b.in_y)
+        let r1 = geo.pt(b.x - b.in_x, b.y - b.in_y)
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let forward_l = (l1.x - l0.x) * dx + (l1.y - l0.y) * dy >= 0.0
+        let forward_r = (r1.x - r0.x) * dx + (r1.y - r0.y) * dy >= 0.0
+        if forward_l && forward_r {
+            ink(mut s, pen, l0, l1)
+            ink(mut s, pen, r1, r0)
+        } else {
+            turn(mut s, pen, a, b)
+        }
+    }
+}
+
+/// `v` moved along the path by `k` times half the line width.
+@inline
+priv fn moved_on(v: Vert, k: f64) -> Vert {
+    Vert { x: v.x + v.in_y * k, y: v.y - v.in_x * k, in_x: v.in_x, in_y: v.in_y, out_x: v.out_x, out_y: v.out_y }
+}
+
+/// A step of a curve tighter than the pen, whose inner side would run backwards: a straight piece with a round
+/// join at each end covers the same area without cancelling itself.
+@cold
+priv fn turn(mut s: Sink, pen: Pen, a: Vert, b: Vert) {
+    let n = normal(b.x - a.x, b.y - a.y, pen.half)
+    let p = geo.pt(a.x, a.y)
+    let q = geo.pt(b.x, b.y)
+    join(mut s, pen, p, geo.pt(a.out_x, a.out_y), n, .Round)
+    ink(mut s, pen, p.add(n), q.add(n))
+    ink(mut s, pen, q.sub(n), p.sub(n))
+    join(mut s, pen, q, n, geo.pt(b.in_x, b.in_y), .Round)
+}
+
+/// Fills the gap at `p` between a segment ending with normal `n0` and one starting with `n1`: the outside of the
+/// turn gets the join, the inside goes through `p`.
+priv fn join(mut s: Sink, pen: Pen, p: geo.Point, n0: geo.Point, n1: geo.Point, kind: Join) {
+    if n0 == n1 { return }
+    let cross = n0.x * n1.y - n0.y * n1.x
+    if cross > 0.0 {
+        // Turning towards the normals: the outside is on the other side, walked backwards.
+        ink(mut s, pen, p.add(n0), p)
+        ink(mut s, pen, p, p.add(n1))
+        corner(mut s, pen, p, geo.pt(-n1.x, -n1.y), geo.pt(-n0.x, -n0.y), kind)
+    } else {
+        ink(mut s, pen, p.sub(n1), p)
+        ink(mut s, pen, p, p.sub(n0))
+        corner(mut s, pen, p, n0, n1, kind)
+    }
+}
+
+/// The outside of a join, from `p + from` clockwise to `p + to`.
+priv fn corner(mut s: Sink, pen: Pen, p: geo.Point, from: geo.Point, to: geo.Point, kind: Join) {
+    let square = pen.half * pen.half
+    let dot = from.x * to.x + from.y * to.y
+    match kind {
+        .Round => arc(mut s, pen, p, from, to)
+        .Miter if 2.0 * square <= pen.miter_limit * pen.miter_limit * (square + dot) => {
+            let k = square / (square + dot)
+            let tip = geo.pt(p.x + (from.x + to.x) * k, p.y + (from.y + to.y) * k)
+            ink(mut s, pen, p.add(from), tip)
+            ink(mut s, pen, tip, p.add(to))
+        }
+        _ => ink(mut s, pen, p.add(from), p.add(to))
+    }
+}
+
+/// Walks the circle around `p` from `p + from` to `p + to`, against the winding of the normals. At most half a turn.
+priv fn arc(mut s: Sink, pen: Pen, p: geo.Point, from: geo.Point, to: geo.Point) {
+    let at = from
+    let limit = pen.half * pen.half * pen.step_c
+    let last = p.add(from)
+    loop (i: u32 = 0) {
+        if i > 512 || (at.x * to.x + at.y * to.y >= limit && at.x * to.y - at.y * to.x <= 0.0) { break }
+        if i > 0 && at.x * to.y - at.y * to.x > 0.0 { break }
+        at = geo.pt(at.x * pen.step_c + at.y * pen.step_s, at.y * pen.step_c - at.x * pen.step_s)
+        if at.x * to.y - at.y * to.x > 0.0 && at.x * to.x + at.y * to.y > 0.0 { break }
+        let next = p.add(at)
+        ink(mut s, pen, last, next)
+        last = next
+        continue(i + 1)
+    }
+    ink(mut s, pen, last, p.add(to))
+}
+
+/// Closes a stroke at `p`, where the path ends with normal `n`: from `p + n` round to `p - n`.
+priv fn cap(mut s: Sink, pen: Pen, p: geo.Point, n: geo.Point) {
+    let back = geo.pt(-n.x, -n.y)
+    match pen.cap {
+        .Butt => ink(mut s, pen, p.add(n), p.add(back))
+        .Round => arc(mut s, pen, p, n, back)
+        .Square => {
+            let out = geo.pt(p.x + n.y, p.y - n.x)
+            ink(mut s, pen, p.add(n), out.add(n))
+            ink(mut s, pen, out.add(n), out.add(back))
+            ink(mut s, pen, out.add(back), p.add(back))
+        }
+    }
+}
+
+/// Where the dash pattern is: `at` is the entry, `left` what remains of it.
+@derive(Copy)
+priv struct Phase { at: u64, left: f64 }
+
+priv fn phase_start(dash: [f64], offset: f64, scale: f64) -> (Phase, f64) {
+    let total: f64 = 0.0
+    for d in dash { total += d * scale }
+    (phase_skip(dash, scale, total, Phase { at: 0, left: dash[0] * scale }, offset), total)
+}
+
+/// Moves `by` along the pattern, which repeats every `total`.
+priv fn phase_skip(dash: [f64], scale: f64, total: f64, from: Phase, by: f64) -> Phase {
+    let rest = by - std.f64.floor(by / total) * total
+    let p = from
+    for _ in 0..dash.len() * 2 {
+        if rest < p.left || (rest == 0.0 && p.left == 0.0) { return Phase { at: p.at, left: p.left - rest } }
+        rest -= p.left
+        p.at = (p.at + 1) % dash.len()
+        p.left = dash[p.at] * scale
+    }
+    p
+}
+
+priv fn between(a: Vert, b: Vert, t: f64, half: f64) -> Vert {
+    let x = a.x + (b.x - a.x) * t
+    let y = a.y + (b.y - a.y) * t
+    if a.out_x == b.in_x && a.out_y == b.in_y {
+        return Vert { x, y, in_x: b.in_x, in_y: b.in_y, out_x: b.in_x, out_y: b.in_y }
+    }
+    let nx = a.out_x + (b.in_x - a.out_x) * t
+    let ny = a.out_y + (b.in_y - a.out_y) * t
+    let n = normal(ny, -nx, half)
+    Vert { x, y, in_x: n.x, in_y: n.y, out_x: n.x, out_y: n.y }
+}
+
+priv fn stroke_dashes(
+    mut s: Sink, mut w: StrokeScratch, pen: Pen, dash: [f64], offset: f64, scale: f64, closed: bool,
+) {
+    let (phase, total) = phase_start(dash, offset, scale)
+    let reach = pen.half * 2.0 + 2.0
+    let starts_on = phase.at % 2 == 0
+    // A closed path that starts and ends inside a dash has one dash across the seam, drawn last.
+    let first = closed && starts_on
+    w.head.clear()
+    w.piece.clear()
+    if starts_on { w.piece.push(w.verts[0]) }
+    for i in 0..w.verts.len() - 1 {
+        let a = w.verts[i]
+        let b = w.verts[i + 1]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let len = std.f64.sqrt(dx * dx + dy * dy)
+        let done: f64 = 0.0
+        let stop = len
+        if len > total * 32.0 && !pen.mapped {
+            let (t0, t1) = visible(s, reach, a, b)
+            let from = t0 * len
+            if from > phase.left || t1 <= t0 {
+                if phase.at % 2 == 0 { finish(mut s, mut w, pen, mut first) }
+                done = if t1 <= t0 { len } else { from }
+                phase = phase_skip(dash, scale, total, phase, done)
+                if phase.at % 2 == 0 && done < len { w.piece.push(between(a, b, done / len, pen.half)) }
+            }
+            if t1 > t0 && t1 < 1.0 { stop = t1 * len }
+        }
+        while done < stop && phase.left <= stop - done {
+            done += phase.left
+            let v = if done >= len { b } else { between(a, b, done / len, pen.half) }
+            if phase.at % 2 == 0 {
+                w.piece.push(v)
+                finish(mut s, mut w, pen, mut first)
+            } else {
+                w.piece.push(if done >= len && i + 2 < w.verts.len() { w.verts[i + 1] } else { v })
+            }
+            phase.at = (phase.at + 1) % dash.len()
+            phase.left = dash[phase.at] * scale
+        }
+        if done < stop {
+            phase.left -= stop - done
+            done = stop
+        }
+        if stop < len {
+            if phase.at % 2 == 0 { finish(mut s, mut w, pen, mut first) }
+            phase = phase_skip(dash, scale, total, phase, len - stop)
+            if phase.at % 2 == 0 { w.piece.push(b) }
+        } else if phase.at % 2 == 0 && w.piece.len() > 0 {
+            let last = w.piece[w.piece.len() - 1]
+            if last.x != b.x || last.y != b.y { w.piece.push(b) }
+        }
+    }
+    let on = phase.at % 2 == 0 && w.piece.len() > 0
+    if first && on {
+        stroke_run(mut s, pen, w.verts, true)
+        return
+    }
+    if w.head.len() > 0 {
+        if on {
+            let end = w.piece.len() - 1
+            w.piece[end].out_x = w.head[0].out_x
+            w.piece[end].out_y = w.head[0].out_y
+            for i in 1..w.head.len() { w.piece.push(w.head[i]) }
+        } else {
+            std.mem.swap(mut w.piece, mut w.head)
+        }
+        finish(mut s, mut w, pen, mut first)
+    } else if on {
+        finish(mut s, mut w, pen, mut first)
+    }
+}
+
+/// Draws the dash collected so far, or keeps it as the head of the dash across the seam.
+priv fn finish(mut s: Sink, mut w: StrokeScratch, pen: Pen, mut first: bool) {
+    if first {
+        first = false
+        std.mem.swap(mut w.piece, mut w.head)
+        w.piece.clear()
+        return
+    }
+    if w.piece.len() == 1 {
+        w.piece.push(w.piece[0])
+    }
+    if w.piece.len() > 1 { stroke_run(mut s, pen, w.piece, false) }
+    w.piece.clear()
+}
+
+/// The part of the segment that can show, as fractions of it.
+priv fn visible(s: Sink, reach: f64, a: Vert, b: Vert) -> (f64, f64) {
+    let (x0, x1) = within(a.x, b.x, -reach, s.w + reach)
+    let (y0, y1) = within(a.y, b.y, -reach, s.h + reach)
+    (most(x0, y0), least(x1, y1))
+}
+priv fn within(a: f64, b: f64, lo: f64, hi: f64) -> (f64, f64) {
+    if a == b { return if a >= lo && a <= hi { (0.0, 1.0) } else { (1.0, 0.0) } }
+    let t0 = (lo - a) / (b - a)
+    let t1 = (hi - a) / (b - a)
+    (most(least(t0, t1), 0.0), least(most(t0, t1), 1.0))
+}

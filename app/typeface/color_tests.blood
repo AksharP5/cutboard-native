@@ -1,0 +1,98 @@
+namespace typeface
+
+priv const TEXT_COLOR: raster.Color = raster.Color { r: 0xC0, g: 0x20, b: 0x40, a: 255 }
+
+/// How `drawn`, put with its glyph's origin at (`x`, `y`) of the browser's canvas, differs from what is there: the
+/// mean and the largest difference of a color, from 0 to 255, over the pixels either of them drew.
+priv fn picture_difference(drawn: ColorGlyph, want: raster.Pixels, x: f64, y: f64, size: f64) -> (f64, f64) {
+    let left = std.f64.round(x + drawn.left * size).to_i32()
+    let top = std.f64.round(y + drawn.top * size).to_i32()
+    let canvas = raster.Pixels.new(want.width, want.height)
+    canvas.blit(drawn.image, drawn.image.rect(), left, top)
+    let sum: f64 = 0.0
+    let largest: f64 = 0.0
+    let count: f64 = 0.0
+    for i in 0..want.data.len() / 4 {
+        if want.data[4 * i + 3] == 0 && canvas.data[4 * i + 3] == 0 { continue }
+        count += 1.0
+        for j in 4 * i..4 * i + 4 {
+            let off = (want.data[j].to_f64() - canvas.data[j].to_f64()).abs()
+            sum += off / 4.0
+            largest = std.num.max(largest, off)
+        }
+    }
+    (sum / count, largest)
+}
+
+priv fn open_font(mut fonts: Fonts, path: str, cp: u32) -> Option<u32> needs { std.sys.Fs } {
+    let found = Found.new()
+    let finder = FontFinder.new([], .None)
+    let _ = finder.try_font(path, cp, mut found)
+    if fonts.add(move found) { .Some((fonts.faces.len() - 1).to_u32()) } else { .None }
+}
+
+priv fn compare_drawn() -> str needs { std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, std.Malformed, NotFound, image.Error } {
+    let doc = std.json.Doc.parse(fixture("color/drawn")?)?
+    let fonts = test_fonts()?
+    defer fonts.close()
+    let report = Report {}
+    let root = doc.root()
+    let seen: u64 = 0
+    for i in 0..root.len() {
+        let page = item(root, i)?
+        let size = num(page, "size")
+        let path = "app/typeface/fixtures/color/${text_of(field(page, "file")?)}.ttf"
+        let glyphs = field(page, "glyphs")?
+        let first = char_from(text_of(field(item(glyphs, 0)?, "text")?), 0)
+        let .Some(face) = open_font(mut fonts, path, first) else { fail NotFound {} }
+        for j in 0..glyphs.len() {
+            let entry = item(glyphs, j)?
+            let name = text_of(field(entry, "name")?)
+            seen += 1
+            fonts.emoji = .Some(face)
+            let line = layout_line(mut fonts, text_of(field(entry, "text")?), Font { family: 5, size }, false)
+            let glyph = line.runs[0].glyphs[0].glyph
+            if line.runs[0].face != face { glyph = fonts.faces[face.to_u64()].glyph(fonts.files[fonts.files.len() - 1].view_of(), char_from(text_of(field(entry, "text")?), 0)) }
+            let drawn = fonts.color_glyph(face, glyph, size, TEXT_COLOR)
+            if name == "plain" {
+                if drawn is .Some(_) { note(mut report, "plain is drawn in color") }
+                continue
+            }
+            let .Some(stored) = model.parse_data_url("data:image/png;base64,${text_of(field(entry, "png")?)}") else { fail NotFound {} }
+            let decoded = image.decode(stored.bytes, image.Caps {})?
+            let want = raster.Pixels.from_straight(decoded.w, decoded.h, decoded.pixels.clone())
+            if drawn is .Some(picture) {
+                let (mean, largest) = picture_difference(picture, want, num(page, "x"), num(page, "y"), size)
+                if mean > 2.0 || largest > 60.0 { note(mut report, "${name} ${mean} ${largest}") }
+            } else {
+                note(mut report, "${name} isn't drawn")
+            }
+        }
+    }
+    "${report.wrong} of ${seen}${report.sample}"
+}
+
+test "color glyphs look as they do in Chromium" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        assert compare_drawn()? == "0 of 89"
+    }
+}
+
+test "a bitmap that is another's is found, at the size that suits best" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let fonts = test_fonts()?
+        defer fonts.close()
+        let path = "app/typeface/fixtures/color/strikes.ttf"
+        let .Some(face) = open_font(mut fonts, path, 0xE000) else { fail NotFound {} }
+        let d = std.sys.Fs.read(path)?
+        let first = fonts.faces[face.to_u64()].glyph(d, 0xE000)
+        let second = fonts.faces[face.to_u64()].glyph(d, 0xE001)
+        for (wanted, got) in [(8.0f64, 32u32), (32.0f64, 32u32), (33.0f64, 64u32), (500.0f64, 64u32)] {
+            let .Some(own) = fonts.color_glyph(face, first, wanted, TEXT_COLOR) else { fail NotFound {} }
+            let .Some(same) = fonts.color_glyph(face, second, wanted, TEXT_COLOR) else { fail NotFound {} }
+            assert own.image.width == got
+            assert own.image.data == same.image.data && own.left == same.left && own.top == same.top
+        }
+    }
+}

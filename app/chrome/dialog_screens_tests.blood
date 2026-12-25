@@ -1,0 +1,250 @@
+/// Every state of the dialogs, the sidebar and the overlays that was captured from the real upstream: their controls
+/// and words have to be where they are there. `scripts/chrome-dialogs.ts` writes the fixture.
+namespace chrome
+
+/// How far off a side may be.
+priv const SLACK: f64 = 0.6
+
+/// How a state is compared with its capture.
+priv struct Match {
+    /// What upstream has that this app leaves out, or has in other words.
+    skip: Vec<str> = []
+    /// Where the left sides of controls without a name are that this app leaves out.
+    without: Vec<f64> = []
+    /// How far everything from there on is up because of it.
+    gaps: Vec<Gap> = []
+}
+
+@derive(Copy)
+priv struct Gap { from: f64, up: f64 }
+
+/// Whether a box, from one place to another, is the one upstream has. The box of words may be wider in one of the two.
+priv fn is_same(from: f64, to: f64, start: f64, size: f64, is_words: bool = false) -> bool {
+    let near = (from - start).abs() <= SLACK
+    let far = (to - start - size).abs() <= SLACK
+    near && far || is_words && (near || far || (from + to - start * 2.0 - size).abs() <= SLACK * 2.0)
+}
+
+/// Whether a cap is one of the keys of a shortcut, which is described as a whole: it starts with its first key and ends
+/// with its last.
+priv fn is_key_of(shortcut: str, b: geo.Bounds, key: str, x: f64, y: f64, w: f64, h: f64) -> bool {
+    if !is_same(b.y1, b.y2, y, h) { return false }
+    if shortcut.starts_with("$key+") { return (b.x1 - x).abs() <= SLACK }
+    if shortcut.ends_with("+$key") { return (b.x2 - x - w).abs() <= SLACK }
+    shortcut.contains("+$key+") && x > b.x1 && x + w < b.x2
+}
+
+/// Says what is not where the capture has it.
+fn Stage.compare(mut s: Stage, state: str, m: Match = Match {}) needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let source = std.sys.Fs.read_text("app/chrome/fixtures/dialog_screens.json")?
+    let entries = std.json.Cursor.new(source).field(state)?
+    let seen = s.c.ui.access()
+    let folder = (try std.os.env("CHROME_PICTURES")).ok()
+    if folder is .Some(to) {
+        s.draw_to("$to/$state.light.pam", false)?
+        s.draw_to("$to/$state.dark.pam", true)?
+    }
+    let off = ""
+    let compared: u64 = 0
+    while entries.next_elem()? is .Some(entry) {
+        let kind = entry.index(0)?.as_str()?
+        let name = entry.index(1)?.as_str()?
+        let x = entry.index(2)?.as_f64()?
+        let y = entry.index(3)?.as_f64()?
+        let w = entry.index(4)?.as_f64()?
+        let h = entry.index(5)?.as_f64()?
+        if kind == "box" || m.skip.any({ skipped => skipped == name }) { continue }
+        if kind == "control" && name.is_empty() && m.without.contains(x) { continue }
+        let up: f64 = 0.0
+        for gap in m.gaps { if y >= gap.from { up += gap.up } }
+        y -= up
+        compared += 1
+        let is_found = false
+        let found = ""
+        for a in seen {
+            let b = a.bounds
+            if a.role is .Group && is_key_of(a.name, b, name, x, y, w, h) { is_found = true }
+            let is_unnamed = kind == "control" && name.is_empty() && !(a.role is .None)
+            if a.name.trim() != name && !is_unnamed { continue }
+            // The words of a control that is called by them are not listed by themselves.
+            if kind == "text" && a.checked.is_some() && x > b.x1 && x + w < b.x2 && ((b.y1 + b.y2) / 2.0 - y - h / 2.0).abs() <= SLACK { is_found = true }
+            // Upstream's input is the inner part of the field.
+            if is_unnamed && a.role is .TextField && b.x1 <= x && b.x2 >= x + w && b.y1 <= y && b.y2 >= y + h && b.y2 - b.y1 <= h + 26.0 { is_found = true }
+            // A paragraph may be higher than its words.
+            let is_padded = kind == "text" && b.y1 > y && b.y2 < y + h && (b.x1 + b.x2 - x * 2.0 - w).abs() <= SLACK * 2.0 && (b.y1 + b.y2 - y * 2.0 - h).abs() <= SLACK * 2.0
+            if is_padded { is_found = true }
+            let is_level = is_same(b.y1, b.y2, y, h) || kind == "text" && (b.y1 - y).abs() <= SLACK && b.y2 < y + h
+            is_found = is_found || is_level && is_same(b.x1, b.x2, x, w, kind == "text")
+            if !is_found && !is_unnamed { found.push(" (${b.x1} ${b.y1} ${b.x2 - b.x1} ${b.y2 - b.y1})") }
+        }
+        if !is_found { off.push("\n$state / $kind '$name':$found, upstream $x $y $w $h") }
+    }
+    if !off.is_empty() {
+        // With pictures every state is looked at, not only up to the first that is off.
+        if folder is .Some(to) { std.sys.write_text("$to/$state.off.txt", off)? } else { std.test.fail_msg("$compared compared$off") }
+    }
+    assert compared > 0
+}
+
+/// Opens a window whose text is measured as the captures were.
+fn open_page(w: f64 = 1440.0, h: f64 = 900.0) -> Stage needs { std.sys.Fs } fails { std.sys.IoError } { Stage.open(w, h)? }
+
+test "help" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let s = open_page()?
+    defer s.close()
+    s.key("?")
+    s.wait(500.0)
+    let skip: Vec<str> = ["Documentation", "Read our blog", "Found an issue? Submit", "YouTube", "or", "or or"]
+    s.compare("help", skip: skip, gaps: [Gap { from: 144.0, up: 62.0 }])?
+} }
+
+test "help on smaller windows" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let skip: Vec<str> = ["Documentation", "Read our blog", "Found an issue? Submit", "YouTube", "or", "or or"]
+    let states: [(str, f64, f64); 2] = [("help-narrow", 900.0, 900.0), ("help-phone", 390.0, 844.0)]
+    for (state, w, h) in states {
+        let s = open_page(w, h)?
+        defer s.close()
+        s.key("?")
+        s.wait(500.0)
+        s.compare(state, skip: skip.clone(), gaps: [Gap { from: 144.0, up: if state == "help-narrow" { 62.0 } else { 112.0 } }])?
+    }
+} }
+
+const PALETTE_WITHOUT: [str; 14] = ["Live collaboration...", "Share", "Export to Excalidraw+", "Text to diagram...", "Links", "GitHub", "Follow us", "Discord chat", "YouTube", "Excalidraw+", "Sign up", "", "", ""]
+
+test "command palette, searched" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let states: [(str, str, f64, f64); 2] = [("palette-narrow", "zoom", 800.0, 700.0), ("palette-none", "qqqqzzz", 1440.0, 900.0)]
+    for (state, query, w, h) in states {
+        let s = open_page(w, h)?
+        defer s.close()
+        s.key("/", CTRL)
+        s.type_text(query)
+        s.wait(500.0)
+        // Upstream's box of these words has the icon in it.
+        s.compare(state, skip: ["No matching commands..."])?
+    }
+} }
+
+test "clear canvas" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let s = open_page()?
+    defer s.close()
+    s.draw("r")
+    s.key("Delete", CTRL)
+    s.wait(500.0)
+    s.compare("reset-confirm")?
+    let s = open_page(390.0, 844.0)?
+    defer s.close()
+    s.draw("r", 120.0, 250.0, 240.0, 330.0)
+    s.key("Delete", CTRL)
+    s.wait(500.0)
+    s.compare("reset-confirm-phone")?
+} }
+
+test "toast" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let s = open_page()?
+    defer s.close()
+    s.draw("r")
+    s.key("c", editor.Mods { ctrl: true, alt: true })
+    s.wait(700.0)
+    s.compare("toast")?
+    let s = open_page()?
+    defer s.close()
+    s.point(.Move, 600.0, 400.0)
+    s.paste("one line\nanother line")
+    s.wait(700.0)
+    s.compare("toast-action")?
+} }
+
+test "error" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let s = open_page()?
+    defer s.close()
+    s.e.state.error_message = .Some("alerts.couldNotLoadInvalidFile")
+    s.c.invalidate()
+    s.wait(500.0)
+    s.compare("error-dialog")?
+} }
+
+test "save to a file" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let s = open_page()?
+    defer s.close()
+    s.click(.Button, "Menu")?
+    s.click(.MenuItem, "Save to...")?
+    s.wait(500.0)
+    s.compare("save-to")?
+    let s = open_page(390.0, 844.0)?
+    defer s.close()
+    s.e.state.open_dialog = .Some(.JsonExport)
+    s.c.invalidate()
+    s.wait(500.0)
+    s.compare("save-to-phone")?
+} }
+
+test "export to a picture" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    // The state, the window, and what is drawn first.
+    let states: [(str, f64, f64, f64, f64, f64, f64); 6] = [
+        ("export-image", 1440.0, 900.0, 600.0, 350.0, 800.0, 470.0)
+        ("export-image-empty", 1440.0, 900.0, 0.0, 0.0, 0.0, 0.0)
+        ("export-image-svg", 1440.0, 900.0, 600.0, 350.0, 800.0, 470.0)
+        ("export-image-dark", 1440.0, 900.0, 600.0, 350.0, 800.0, 470.0)
+        ("export-image-phone", 390.0, 844.0, 120.0, 250.0, 240.0, 330.0)
+        ("export-image-narrow", 800.0, 900.0, 300.0, 300.0, 420.0, 400.0)
+    ]
+    for (state, w, h, x1, y1, x2, y2) in states {
+        let s = open_page(w, h)?
+        defer s.close()
+        if x2 > 0.0 { s.draw("r", x1, y1, x2, y2) }
+        s.key("E", editor.Mods { ctrl: true, shift: true })
+        s.finish_pictures()
+        if state == "export-image-svg" { s.click(.Radio, "SVG")? }
+        if state == "export-image-dark" { s.click(.Switch, "Dark mode")? }
+        s.finish_pictures()
+        s.wait(300.0)
+        s.compare(state)?
+    }
+} }
+
+test "load over a drawing" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let states: [(str, f64, f64, f64); 2] = [("load-confirm", 1440.0, 900.0, 600.0), ("load-confirm-phone", 390.0, 844.0, 120.0)]
+    for (state, w, h, x) in states {
+        let s = open_page(w, h)?
+        defer s.close()
+        s.draw("r", x, 350.0, x + 100.0, 450.0)
+        s.c.ask(.ReplaceDrawing)
+        s.wait(500.0)
+        // The page counts the words in bold apart from their sentence. Where it ends shows in what follows.
+        s.compare(state, skip: ["Loading from a file will . You can back up your drawing first using one of the options below.", "replace your existing content"])?
+    }
+} }
+
+test "command palette" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    // Where what this app leaves out was: two commands, where this app has four of its own, then one, and one.
+    let states: [(str, f64, f64, f64); 4] = [
+        ("command-palette", 360.0, 610.0, 2235.0), ("palette-phone", 284.0, 535.0, 2080.0)
+        ("palette-recent", 451.0, 701.0, 2285.0), ("palette-selection", 360.0, 690.0, 2315.0)
+    ]
+    for (state, share, plus, generate) in states {
+        let s = if state == "palette-phone" { open_page(390.0, 844.0)? } else { open_page()? }
+        defer s.close()
+        if state == "palette-selection" { s.draw("r") }
+        if state == "palette-recent" {
+            s.key("/", CTRL)
+            s.type_text("rectangle")
+            s.key("Enter")
+            s.wait(500.0)
+        }
+        s.key("/", CTRL)
+        s.wait(500.0)
+        let gaps: Vec<Gap> = [Gap { from: share, up: -80.0 }, Gap { from: plus, up: 40.0 }, Gap { from: generate, up: 40.0 }]
+        let skip = [x.clone() for x in PALETTE_WITHOUT]
+        s.compare(state, skip: move skip, gaps: move gaps)?
+    }
+} }
+
+test "files dragged over the window" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let s = open_page()?
+    defer s.close()
+    s.send(.DragOver { x: 700.0, y: 400.0 })
+    s.wait(500.0)
+    // These are whole sentences here. The card is centered, so the title is in its place only if they are as high.
+    s.compare("drop-unknown", skip: ["Hold to keep existing content", "Shift", "( Library files will append )"])?
+} }

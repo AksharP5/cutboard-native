@@ -1,0 +1,274 @@
+/// Carries out the commands that only look.
+namespace service
+
+priv fn run_read(mut s: Session, mut e: editor.Editor, call: Call, p: std.json.Value, now: f64, mut w: std.json.Writer)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Failure }
+{
+    match call.method {
+        "commands" => s.commands.manifest(mut w, "commands")
+        "get_scene" => read_scene(e, p, mut w)?
+        "get_selection" => {
+            let ids = [id.clone() for id in e.state.selected_element_ids.items_view()]
+            let chosen = targets_of(e, .None, false)?
+            write_ids(mut w, "ids", ids)
+            put_elements(mut w, "elements", e, chosen)
+        }
+        "get_state" => read_state(s, e, p, mut w)
+        "get_stats" => read_stats(e, p, mut w)?
+        "search" => read_search(e, p, mut w)
+        "get_actions" => read_actions(mut e, mut w)
+        "get_context_menu" => read_context_menu(mut e, p, mut w)
+        "get_tools" => read_tools(mut w)
+        "get_color_palette" => read_palette(p, mut w)
+        "sample_color" => read_color(mut s, mut e, p, mut w)?
+        "get_font_picker" => read_fonts(e, text_of_field(p, "query"), mut w)
+        "get_locales" => write_languages(mut w, s.language)
+        "get_embeds" => read_embeds(s, e, mut w)
+        "get_generations" => s.list_jobs(e, call.client, mut w)
+        "inspect_file" => inspect_file(mut e, text_of_field(p, "path"), mut w)?
+        "copy" => {
+            let chosen = targets(e, p, true)?
+            write_copied(mut w, mut e, chosen)
+        }
+        "chart_preview" => read_chart(s, mut e, p, now, mut w)?
+        "export_file" => write_export(mut s, mut e, text_of_field(p, "format"), text_if(p, "path"), texts_if(p, "ids"), now, mut w)?
+        "project_list" => list_project(text_of_field(p, "path"), mut w)?
+        "library_get" => read_library_items(s.places, mut e, mut w)?
+        "asset_list" => list_assets(s.places, mut w)
+        _ => fail unknown_method(call.method)
+    }
+}
+
+/// `ping`: whether anybody is there, and who.
+fn Session.ping(s: Session) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ready", true)
+    w.field_u64("enginePid", s.pid)
+    put_path(mut w, "filePath", s.file.path)
+    w.field_u64("revision", s.revision)
+    w.end_object()
+    (move w).finish()
+}
+
+/// A text that may be missing.
+priv fn put_path(mut w: std.json.Writer, name: str, path: Option<str>) {
+    w.key(name)
+    if path is .Some(p) { w.str(p) } else { w.null() }
+}
+
+/// `get_state`
+priv fn read_state(s: Session, e: editor.Editor, p: std.json.Value, mut w: std.json.Writer) {
+    if number_if(p, "sinceRevision") == .Some(s.revision.to_f64()) {
+        w.field_bool("unchanged", true)
+        return
+    }
+    put_json(mut w, "document", s.file.text(e))
+    put_interface(mut w, "ui", e)
+    put_file_state(mut w, s, e)
+}
+
+/// The file behind the drawing and whether it has everything.
+priv fn put_file_state(mut w: std.json.Writer, s: Session, e: editor.Editor) {
+    put_path(mut w, "filePath", s.file.path)
+    w.field_bool("dirty", s.file.is_dirty)
+    put_path(mut w, "persistenceError", s.file.error)
+    w.field_bool("recovered", s.file.is_recovered)
+    w.field_bool("conflict", s.file.has_conflict)
+    w.field_bool("canUndo", !e.history.undo_stack.is_empty())
+    w.field_bool("canRedo", !e.history.redo_stack.is_empty())
+}
+
+/// `get_color_palette`
+priv fn read_palette(p: std.json.Value, mut w: std.json.Writer) {
+    w.key("groups")
+    w.begin_array()
+    for c in model.element_color_palette() {
+        w.begin_object()
+        w.field_str("name", c.name)
+        write_ids(mut w, "colors", c.shades)
+        w.end_object()
+    }
+    w.end_array()
+    write_ids(mut w, "strokePicks", model.DEFAULT_ELEMENT_STROKE_PICKS)
+    write_ids(mut w, "backgroundPicks", model.DEFAULT_ELEMENT_BACKGROUND_PICKS)
+    write_ids(mut w, "canvasPicks", model.DEFAULT_CANVAS_BACKGROUND_PICKS)
+    let given = std.text.lower(model.js_trim(text_if(p, "color") ?? "#1e1e1e"))
+    let color: Option<str> = if model.normalize_input_color(given) is .Some(c) { model.color_to_hex(c) } else { .None }
+    put_path(mut w, "color", color)
+}
+
+/// The fonts a person can choose, by name, and the kind of letters they have.
+priv const FONTS: [(u32, str, str); 7] = [
+    (3, "Cascadia", "code"), (8, "Comic Shanns", "code"), (5, "Excalifont", "hand-drawn"), (2, "Helvetica", "normal")
+    (7, "Lilita One", "heading"), (6, "Nunito", "normal"), (1, "Virgil", "hand-drawn")
+]
+priv const TOP_FONTS: [u32; 3] = [5, 6, 8]
+
+/// `get_font_picker`
+priv fn read_fonts(e: editor.Editor, query: str, mut w: std.json.Writer) {
+    let used: Set<u32> = Set.new()
+    for x in e.scene.elements {
+        if x.is_deleted || !(x.ty is .Text) { continue }
+        if x.font_family is .BuiltIn(id) { used.insert(id) }
+    }
+    let wanted = std.text.lower(model.js_trim(query))
+    w.key("fonts")
+    w.begin_array()
+    for in_scene in [true, false] {
+        for f in FONTS {
+            let is_old = if model.builtin_font_metadata(f.0) is .Some(m) { m.deprecated } else { false }
+            if used.contains(f.0) != in_scene || (!in_scene && is_old) || !std.text.lower(f.1).contains(wanted) { continue }
+            w.begin_object()
+            w.field_u64("value", f.0.to_u64())
+            w.field_str("text", f.1)
+            w.field_bool("deprecated", is_old)
+            w.field_str("icon", f.2)
+            w.field_bool("scene", in_scene)
+            w.end_object()
+        }
+    }
+    w.end_array()
+    put_top_fonts(mut w, e)
+}
+
+priv fn put_top_fonts(mut w: std.json.Writer, e: editor.Editor) {
+    let picks: Vec<u32> = []
+    if e.state.font_top_picks is .Some(chosen) {
+        for f in chosen { if f is .BuiltIn(id) { if picks.len() < TOP_FONTS.len() && !picks.contains(id) { picks.push(id) } } }
+    }
+    let customized = !picks.is_empty()
+    for id in TOP_FONTS { if picks.len() < TOP_FONTS.len() && !picks.contains(id) { picks.push(id) } }
+    put_numbers(mut w, "topPicks", picks)
+    put_numbers(mut w, "defaultTopPicks", TOP_FONTS)
+    w.field_bool("customized", customized)
+}
+
+priv fn put_numbers(mut w: std.json.Writer, name: str, numbers: [u32]) {
+    w.key(name)
+    w.begin_array()
+    for n in numbers { w.u64(n.to_u64()) }
+    w.end_array()
+}
+
+/// `set_font_top_picks`
+priv fn set_font_picks(mut e: editor.Editor, p: std.json.Value, mut w: std.json.Writer) {
+    let picks: Vec<model.FontFamily> = []
+    if p.get_view("fontFamilies") is .Some(list) {
+        for i in 0..list.len() {
+            let id = if list.at_view(i) is .Some(v) { v.as_f64() ?? 5.0 } else { 5.0 }
+            let family = model.FontFamily.BuiltIn(id.to_u32())
+            if picks.len() < TOP_FONTS.len() && !picks.contains(family) { picks.push(move family) }
+        }
+    }
+    e.state.font_top_picks = if picks.is_empty() { .None } else { .Some(move picks) }
+    put_top_fonts(mut w, e)
+}
+
+/// `get_locales`
+priv fn write_languages(mut w: std.json.Writer, language: chrome.Lang) {
+    w.field_str("language", language.code())
+    w.field_bool("rtl", language.is_rtl())
+    w.key("languages")
+    w.begin_array()
+    for l in chrome.languages() {
+        w.begin_object()
+        w.field_str("code", l.code())
+        w.field_str("label", l.label())
+        w.field_bool("rtl", l.is_rtl())
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// `get_embeds`: the pages in the drawing. `live` are those that a window has open.
+priv fn read_embeds(s: Session, e: editor.Editor, mut w: std.json.Writer) {
+    w.key("embeds")
+    w.begin_array()
+    for x in e.scene.elements {
+        if !is_page(x) { continue }
+        w.begin_object()
+        w.field_str("id", x.id)
+        w.field_str("type", x.ty.name())
+        put_path(mut w, "link", x.link)
+        w.field_bool("live", s.open_pages.contains(x.id))
+        put_bounds(mut w, "bounds", shape.get_element_bounds(x, e.scene))
+        w.end_object()
+    }
+    w.end_array()
+    w.key("activeEmbedId")
+    let active: Option<str> = if e.state.active_embeddable is .Some(a) { if a.state is .Active { .Some(a.element_id.clone()) } else { .None } } else { .None }
+    if active is .Some(id) { w.str(id) } else { w.null() }
+}
+
+/// `inspect_file`
+priv fn inspect_file(mut e: editor.Editor, given: str, mut w: std.json.Writer) needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let path = whole_path(given) catch { why => fail failure("UNREADABLE", "$why") }
+    let bytes = read_whole(path)?
+    let kind = extension_of(path)
+    w.field_str("path", path)
+    if kind == "excalidrawlib" {
+        let read = try model.read_library(std.text.from_utf8_lossy(bytes), .Unpublished)
+        let .Ok(library) = read else { fail failure("INVALID_FILE", "${base_name(path)} is not an Excalidraw library.") }
+        w.field_str("kind", "library")
+        w.field_u64("items", library.items.len())
+        return
+    }
+    let is_picture = kind != "excalidraw" && kind != "json"
+    let scene = try parse_drawing(path, bytes)
+    if move scene is .Ok((document, _)) {
+        w.field_str("kind", "scene")
+        w.field_u64("elements", document.elements.len())
+        return
+    }
+    if !is_picture { fail failure("INVALID_FILE", "${base_name(path)} is not an Excalidraw drawing.") }
+    let picture = read_picture(mut e.fonts, path, "", bytes)?
+    w.field_str("kind", "image")
+    w.field_str("mimeType", picture.mime)
+    put_field(mut w, "width", picture.width)
+    put_field(mut w, "height", picture.height)
+}
+
+/// Reads a file that has to be there.
+priv fn read_whole(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail failure("NOT_FOUND", "No such file: $path")
+        std.sys.IoError { kind: .IsDir, .. } => fail failure("NOT_A_FILE", "$path is a folder.")
+        why => fail failure("UNREADABLE", "Could not read $why")
+    }
+}
+
+/// The files of the drawings in a folder, in order.
+pub fn pages_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    let pages: Vec<str> = []
+    for entry in std.sys.Fs.list(folder) catch { why => fail folder_failure(why, folder) } {
+        if extension_of(entry.name) == "excalidraw" && !(entry.kind is .Dir) { pages.push(entry.name.clone()) }
+    }
+    pages.sort()
+    pages
+}
+
+/// `project_list`
+priv fn list_project(given: str, mut w: std.json.Writer) needs { std.sys.Fs } fails { Failure } {
+    let path = whole_path(given) catch { why => fail failure("UNREADABLE", "$why") }
+    let pages = pages_in(path)?
+    w.field_str("path", path)
+    w.key("pages")
+    w.begin_array()
+    for name in pages {
+        w.begin_object()
+        w.field_str("name", name)
+        w.field_str("path", join(path, name))
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn folder_failure(why: std.sys.IoError, path: str) -> Failure {
+    match why.kind {
+        .Exists => failure("FILE_EXISTS", "Path already exists: $path")
+        .NotFound => failure("NOT_FOUND", "Path or parent directory does not exist: $path")
+        .NotDir => failure("NOT_DIRECTORY", "Project path or parent is not a directory: $path")
+        _ => failure("WRITE_FAILED", "$why")
+    }
+}

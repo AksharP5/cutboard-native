@@ -1,0 +1,190 @@
+/// The palette, default picks and colour helpers. Port of `common/src/colors.ts`.
+namespace model
+
+pub const COLOR_TRANSPARENT: str = "transparent"
+pub const COLOR_BLACK: str = "#1e1e1e"
+pub const COLOR_WHITE: str = "#ffffff"
+pub const COLOR_CHARCOAL_BLACK: str = "#1e1e1e"
+
+pub const COLOR_GRAY: [str; 5] = ["#f8f9fa", "#e9ecef", "#ced4da", "#868e96", "#343a40"]
+pub const COLOR_RED: [str; 5] = ["#fff5f5", "#ffc9c9", "#ff8787", "#fa5252", "#e03131"]
+pub const COLOR_PINK: [str; 5] = ["#fff0f6", "#fcc2d7", "#f783ac", "#e64980", "#c2255c"]
+pub const COLOR_GRAPE: [str; 5] = ["#f8f0fc", "#eebefa", "#da77f2", "#be4bdb", "#9c36b5"]
+pub const COLOR_VIOLET: [str; 5] = ["#f3f0ff", "#d0bfff", "#9775fa", "#7950f2", "#6741d9"]
+pub const COLOR_BLUE: [str; 5] = ["#e7f5ff", "#a5d8ff", "#4dabf7", "#228be6", "#1971c2"]
+pub const COLOR_CYAN: [str; 5] = ["#e3fafc", "#99e9f2", "#3bc9db", "#15aabf", "#0c8599"]
+pub const COLOR_TEAL: [str; 5] = ["#e6fcf5", "#96f2d7", "#38d9a9", "#12b886", "#099268"]
+pub const COLOR_GREEN: [str; 5] = ["#ebfbee", "#b2f2bb", "#69db7c", "#40c057", "#2f9e44"]
+pub const COLOR_YELLOW: [str; 5] = ["#fff9db", "#ffec99", "#ffd43b", "#fab005", "#f08c00"]
+pub const COLOR_ORANGE: [str; 5] = ["#fff4e6", "#ffd8a8", "#ffa94d", "#fd7e14", "#e8590c"]
+pub const COLOR_BRONZE: [str; 5] = ["#f8f1ee", "#eaddd7", "#d2bab0", "#a18072", "#846358"]
+
+/// One cell of the colour picker's palette. A colour without shades has one entry.
+pub struct PaletteColor { pub name: str, pub shades: Vec<str> }
+
+priv fn shaded(name: str, shades: [str]) -> PaletteColor {
+    PaletteColor { name: name.clone(), shades: [s.clone() for s in shades] }
+}
+
+/// `DEFAULT_ELEMENT_STROKE_COLOR_PALETTE`, which is also the background palette, in picker order: rows of
+/// `COLORS_PER_ROW`.
+pub fn element_color_palette() -> Vec<PaletteColor> {
+    [
+        shaded("transparent", [COLOR_TRANSPARENT]),
+        shaded("white", [COLOR_WHITE]),
+        shaded("gray", COLOR_GRAY),
+        shaded("black", [COLOR_BLACK]),
+        shaded("bronze", COLOR_BRONZE),
+        shaded("cyan", COLOR_CYAN),
+        shaded("blue", COLOR_BLUE),
+        shaded("violet", COLOR_VIOLET),
+        shaded("grape", COLOR_GRAPE),
+        shaded("pink", COLOR_PINK),
+        shaded("green", COLOR_GREEN),
+        shaded("teal", COLOR_TEAL),
+        shaded("yellow", COLOR_YELLOW),
+        shaded("orange", COLOR_ORANGE),
+        shaded("red", COLOR_RED),
+    ]
+}
+
+/// `getAllColorsSpecificShade`: the ten colourful swatches at one shade, 0 to 4.
+pub fn get_all_colors_specific_shade(shade: u64) -> [str; 10] {
+    [
+        COLOR_CYAN[shade], COLOR_BLUE[shade], COLOR_VIOLET[shade], COLOR_GRAPE[shade], COLOR_PINK[shade],
+        COLOR_GREEN[shade], COLOR_TEAL[shade], COLOR_YELLOW[shade], COLOR_ORANGE[shade], COLOR_RED[shade],
+    ]
+}
+
+pub const MAX_CUSTOM_COLORS_USED_IN_CANVAS: u64 = 5
+pub const COLORS_PER_ROW: u64 = 5
+pub const DEFAULT_CHART_COLOR_INDEX: u64 = 4
+pub const DEFAULT_ELEMENT_STROKE_COLOR_INDEX: u64 = 4
+pub const DEFAULT_ELEMENT_BACKGROUND_COLOR_INDEX: u64 = 1
+pub const COLOR_TOP_PICKS_SLOTS: u64 = 5
+pub const DEFAULT_STICKY_NOTE_BG: str = "#ffdf6b"
+pub const COLOR_OUTLINE_CONTRAST_THRESHOLD: f64 = 240.0
+
+pub const DEFAULT_ELEMENT_STROKE_PICKS: [str; 5] = ["#1e1e1e", "#e03131", "#2f9e44", "#1971c2", "#f08c00"]
+pub const DEFAULT_ELEMENT_BACKGROUND_PICKS: [str; 5] = ["transparent", "#ffc9c9", "#b2f2bb", "#a5d8ff", "#ffec99"]
+pub const BUCKET_FILL_BACKGROUND_PICKS: [str; 5] = ["#ffffff", "#ffc9c9", "#b2f2bb", "#a5d8ff", "#ffec99"]
+pub const STICKY_NOTE_STROKE_PICKS: [str; 5] = DEFAULT_ELEMENT_STROKE_PICKS
+pub const STICKY_NOTE_BACKGROUND_PICKS: [str; 5] = ["#ffdf6b", "#fcc2d7", "#b2f2bb", "#a5d8ff", "#ffd8a8"]
+pub const DEFAULT_CANVAS_BACKGROUND_PICKS: [str; 5] = ["#ffffff", "#f8f9fa", "#f5faff", "#fffce8", "#fdf8f6"]
+
+/// `cssHueRotate` by 180 degrees.
+priv fn css_hue_rotate(c: Color) -> Color {
+    let r = c.r / 255.0
+    let g = c.g / 255.0
+    let b = c.b / 255.0
+    let (sin, cos) = geo.js.sin_cos(geo.degrees_to_radians(180.0))
+    let red = r * (0.213 + cos * 0.787 - sin * 0.213) + g * (0.715 - cos * 0.715 - sin * 0.715) +
+        b * (0.072 - cos * 0.072 + sin * 0.928)
+    let green = r * (0.213 - cos * 0.213 + sin * 0.143) + g * (0.715 + cos * 0.285 + sin * 0.14) +
+        b * (0.072 - cos * 0.072 - sin * 0.283)
+    let blue = r * (0.213 - cos * 0.213 - sin * 0.787) + g * (0.715 - cos * 0.715 + sin * 0.715) +
+        b * (0.072 + cos * 0.928 + sin * 0.072)
+    Color {
+        r: geo.js.round(geo.clamp(red, 0.0, 1.0) * 255.0),
+        g: geo.js.round(geo.clamp(green, 0.0, 1.0) * 255.0),
+        b: geo.js.round(geo.clamp(blue, 0.0, 1.0) * 255.0),
+        ..c
+    }
+}
+
+priv const DARK_MODE_INVERT: f64 = 93.0 / 100.0
+
+priv fn invert_channel(color: f64) -> f64 {
+    let inverted = color * (1.0 - DARK_MODE_INVERT) + (255.0 - color) * DARK_MODE_INVERT
+    geo.js.round(geo.clamp(inverted, 0.0, 255.0))
+}
+
+/// The colour a dark canvas shows for `color`: CSS `invert(93%) hue-rotate(180deg)`.
+pub fn Color.dark_mode(color: Color) -> Color {
+    let c = color.rounded()
+    css_hue_rotate(Color { r: invert_channel(c.r), g: invert_channel(c.g), b: invert_channel(c.b), ..c })
+}
+
+/// `applyDarkModeFilter`. Uncached; callers on a hot path keep `Color.dark_mode` of their parsed colour.
+pub fn apply_dark_mode_filter(color: str) -> str { parse_color(color).dark_mode().to_hex() }
+
+priv fn restore_channel(color: f64) -> f64 {
+    geo.js.round(geo.clamp((color - 255.0 * DARK_MODE_INVERT) / (1.0 - 2.0 * DARK_MODE_INVERT), 0.0, 255.0))
+}
+
+/// `removeDarkModeFilter`: the light-mode colour that shows as `color` on a dark canvas.
+pub fn remove_dark_mode_filter(color: str) -> str {
+    let c = css_hue_rotate(parse_color(color).rounded())
+    Color { r: restore_channel(c.r), g: restore_channel(c.g), b: restore_channel(c.b), ..c }.to_hex()
+}
+
+/// `rgbToHex`: `#rrggbb`, or `#rrggbbaa` when `a` is below 1. Channels must be whole.
+pub fn rgb_to_hex(r: f64, g: f64, b: f64, a: f64) -> str {
+    let out = "#"
+    out.push_hex_u64(r.to_u64(), 2)
+    out.push_hex_u64(g.to_u64(), 2)
+    out.push_hex_u64(b.to_u64(), 2)
+    if a < 1.0 { out.push_hex_u64(geo.js.round(a * 255.0).to_u64(), 2) }
+    out
+}
+
+pub fn Color.to_hex(color: Color) -> str {
+    let c = color.rounded()
+    rgb_to_hex(c.r, c.g, c.b, c.a)
+}
+
+/// `setColorAlpha`: invalid colours come back unchanged.
+pub fn set_color_alpha(color: str, alpha: f64) -> str {
+    let c = parse_color(color)
+    if c.is_valid() { Color { a: alpha, ..c }.to_hex() } else { color.clone() }
+}
+
+/// `colorToHex`: `.None` for an invalid colour.
+pub fn color_to_hex(color: str) -> Option<str> {
+    let c = parse_color(color)
+    if c.is_valid() { .Some(c.to_hex()) } else { .None }
+}
+
+pub fn is_transparent(color: str) -> bool { parse_color(color).a == 0.0 }
+/// Alpha exactly 1, which is not the opposite of `is_transparent`.
+pub fn is_opaque_color(color: str) -> bool { parse_color(color).a == 1.0 }
+
+/// `tinycolor.readability`: the WCAG contrast ratio of two colours.
+pub fn color_readability(a: str, b: str) -> f64 {
+    let la = parse_color(a).luminance()
+    let lb = parse_color(b).luminance()
+    (geo.js.max(la, lb) + 0.05) / (geo.js.min(la, lb) + 0.05)
+}
+
+/// `getMostReadableColor`: the given colour with the highest contrast to `background`, as `#rrggbb`.
+pub fn get_most_readable_color(background: str, colors: [str]) -> str {
+    let best = Color {}
+    let best_score: f64 = 0.0
+    for color in colors {
+        let score = color_readability(background, color)
+        if score > best_score {
+            best_score = score
+            best = parse_color(color)
+        }
+    }
+    Color { a: 1.0, ..best }.to_hex()
+}
+
+/// `isColorDark`, by YIQ brightness. No colour and invalid colours count as dark, transparent ones as light.
+pub fn is_color_dark(color: str, threshold: f64 = 160.0) -> bool {
+    if color == "" { return true }
+    let c = parse_color(color).rounded()
+    if c.a == 0.0 { return false }
+    if !c.is_valid() { return true }
+    (c.r * 299.0 + c.g * 587.0 + c.b * 114.0) / 1000.0 < threshold
+}
+
+/// `normalizeInputColor`: the typed colour, trimmed and with a missing `#` added, or `.None` when invalid.
+pub fn normalize_input_color(color: str) -> Option<str> {
+    let text = js_trim(color)
+    let c = parse_color(text)
+    if c.a == 0.0 { return .Some(move text) }
+    if !c.is_valid() { return .None }
+    if c.format is .Hex | .Hex8 && !text.starts_with("#") { return .Some("#$text") }
+    .Some(move text)
+}

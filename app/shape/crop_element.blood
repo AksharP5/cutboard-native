@@ -1,0 +1,164 @@
+/// Port of `element/src/cropElement.ts`: cropping images by their handles.
+namespace shape
+
+pub const MINIMAL_CROP_SIZE: f64 = 10.0
+
+/// Where a cropped image goes and what of it shows. No crop means all of it.
+@derive(Copy, Eq, Show)
+pub struct CroppedImage { pub x: f64, pub y: f64, pub width: f64, pub height: f64, pub crop: Option<model.ImageCrop> }
+
+pub fn CroppedImage.update(c: CroppedImage) -> model.ElementUpdate {
+    model.ElementUpdate { x: .Some(c.x), y: .Some(c.y), width: .Some(c.width), height: .Some(c.height), crop: .Some(c.crop) }
+}
+
+/// The furthest one axis can be cropped open to, from what stays put.
+priv fn max_crop_size(anchor: f64, offset: f64, size: f64, uncropped: f64) -> f64 {
+    let before = offset + anchor * size
+    let after = uncropped - before
+    if anchor == 0.0 { after } else if anchor == 1.0 { before } else { geo.js.min(before, after) * 2.0 }
+}
+
+/// `cropElement`: crops the image, as it was when the drag started, as resizing it would resize it, as far as the
+/// image reaches. `natural` is the size of the image file.
+pub fn crop_element(
+    e: model.Element,
+    scene: model.Scene,
+    handle: TransformHandle,
+    natural: geo.Size,
+    pointer: geo.Point,
+    options: ResizeOptions = ResizeOptions {},
+) -> CroppedImage {
+    let uncropped = get_uncropped_width_and_height(e)
+    let offset = get_flip_adjusted_crop_position(e) ?? geo.Point.ZERO
+    let only_center = ResizeOptions { should_resize_from_center: options.should_resize_from_center }
+    let next = get_next_single_width_and_height_from_pointer(e, e, handle, pointer, only_center)
+
+    // What stays put, as a fraction of the size: the opposite side, or the center.
+    let centered = options.should_resize_from_center
+    let anchor_x = if centered || !(handle.has_east() || handle.has_west()) { 0.5 } else if handle.has_west() { 1.0 } else { 0.0 }
+    let anchor_y = if centered || !(handle.has_north() || handle.has_south()) { 0.5 } else if handle.has_north() { 1.0 } else { 0.0 }
+    let max_width = max_crop_size(anchor_x, offset.x, e.width, uncropped.width)
+    let max_height = max_crop_size(anchor_y, offset.y, e.height, uncropped.height)
+    // An image already smaller than the minimal size crops no smaller.
+    let min_width = geo.js.min(MINIMAL_CROP_SIZE, e.width)
+    let min_height = geo.js.min(MINIMAL_CROP_SIZE, e.height)
+
+    let width = geo.clamp(next.width, min_width, max_width)
+    let height = geo.clamp(next.height, min_height, max_height)
+    if options.should_maintain_aspect_ratio {
+        let ratio = e.width / e.height
+        let wanted = match handle {
+            .N | .S => next.height * ratio
+            .E | .W => next.width
+            _ => geo.js.max(next.width, next.height * ratio)
+        }
+        width = geo.clamp(wanted, geo.js.max(min_width, min_height * ratio), geo.js.min(max_width, max_height * ratio))
+        height = width / ratio
+    }
+    let x1 = anchor_x * (e.width - width)
+    let y1 = anchor_y * (e.height - height)
+    crop_element_to_bounds(e, scene, natural, geo.Bounds { x1, y1, x2: x1 + width, y2: y1 + height })
+}
+
+/// `cropElementToBounds`: `b` is relative to the element as it shows, flipped.
+priv fn crop_element_to_bounds(e: model.Element, scene: model.Scene, natural: geo.Size, b: geo.Bounds) -> CroppedImage {
+    let old = e.crop ?? model.ImageCrop {
+        x: 0.0
+        y: 0.0
+        width: natural.width
+        height: natural.height
+        natural_width: natural.width
+        natural_height: natural.height
+    }
+    let scale_x = old.width / e.width
+    let scale_y = old.height / e.height
+    let width = b.x2 - b.x1
+    let height = b.y2 - b.y1
+    let middle = geo.pt(e.x + (b.x1 + b.x2) / 2.0, e.y + (b.y1 + b.y2) / 2.0)
+    let center = rotation(element_center_point(e, scene), e.angle).apply(middle)
+    let crop = model.ImageCrop {
+        x: old.x + (if e.scale.x == -1.0 { e.width - b.x2 } else { b.x1 }) * scale_x
+        y: old.y + (if e.scale.y == -1.0 { e.height - b.y2 } else { b.y1 }) * scale_y
+        width: width * scale_x
+        height: height * scale_y
+        natural_width: natural.width
+        natural_height: natural.height
+    }
+    let whole = geo.is_close_to(crop.width, natural.width) && geo.is_close_to(crop.height, natural.height)
+    CroppedImage {
+        x: center.x - width / 2.0
+        y: center.y - height / 2.0
+        width
+        height
+        crop: if whole { .None } else { .Some(crop) }
+    }
+}
+
+/// `uncropElementSides`: uncrops the image on the handle's sides and, `mirrored`, on the opposite ones too. None if
+/// the image isn't cropped.
+pub fn uncrop_element_sides(e: model.Element, scene: model.Scene, handle: TransformHandle, mirrored: bool = false) -> Option<CroppedImage> {
+    let .Some(crop) = e.crop else { return .None }
+    let size = get_uncropped_width_and_height(e)
+    let offset = get_flip_adjusted_crop_position(e) ?? geo.Point.ZERO
+    let west = handle.has_west() || mirrored && handle.has_east()
+    let east = handle.has_east() || mirrored && handle.has_west()
+    let north = handle.has_north() || mirrored && handle.has_south()
+    let south = handle.has_south() || mirrored && handle.has_north()
+    let b = geo.Bounds {
+        x1: if west { -offset.x } else { 0.0 }
+        y1: if north { -offset.y } else { 0.0 }
+        x2: if east { size.width - offset.x } else { e.width }
+        y2: if south { size.height - offset.y } else { e.height }
+    }
+    .Some(crop_element_to_bounds(e, scene, geo.Size { width: crop.natural_width, height: crop.natural_height }, b))
+}
+
+/// `getUncroppedImageElement`: where the whole image would be, for showing what the crop leaves out. None if the
+/// image isn't cropped and so is already whole.
+pub fn get_uncropped_image_element(e: model.Element, scene: model.Scene) -> Option<CroppedImage> {
+    let .Some(crop) = e.crop else { return .None }
+    let size = get_uncropped_width_and_height(e)
+    let c = get_element_absolute_coords(e, scene)
+    let spin = rotation(c.center(), e.angle)
+    let top_left = spin.apply(geo.pt(c.x1, c.y1))
+    let along = geo.vector_normalize(spin.apply(geo.pt(c.x2, c.y1)).sub(top_left))
+    let down = geo.vector_normalize(spin.apply(geo.pt(c.x1, c.y2)).sub(top_left))
+    let left = if e.scale.x == -1.0 { crop.natural_width - crop.x.abs() - crop.width } else { crop.x }
+    let top = if e.scale.y == -1.0 { crop.natural_height - crop.y.abs() - crop.height } else { crop.y }
+    let corner = top_left.add(along.scale(-left * size.width / crop.natural_width)).add(down.scale(-top * size.height / crop.natural_height))
+    let center = corner.add(along.scale(size.width / 2.0)).add(down.scale(size.height / 2.0))
+    let at = rotation(center, -e.angle).apply(corner)
+    .Some(CroppedImage { x: at.x, y: at.y, width: size.width, height: size.height, crop: .None })
+}
+
+/// `getUncroppedWidthAndHeight`: the size the element would have with all of its image showing.
+pub fn get_uncropped_width_and_height(e: model.Element) -> geo.Size {
+    let .Some(crop) = e.crop else { return geo.Size { width: e.width, height: e.height } }
+    geo.Size { width: e.width / (crop.width / crop.natural_width), height: e.height / (crop.height / crop.natural_height) }
+}
+
+/// `getFlipAdjustedCropPosition`: how far into the image the crop starts, as the image shows. In the image's own
+/// pixels if `natural`.
+pub fn get_flip_adjusted_crop_position(e: model.Element, natural: bool = false) -> Option<geo.Point> {
+    let .Some(crop) = e.crop else { return .None }
+    let x = if e.scale.x == -1.0 { crop.natural_width - crop.width - crop.x } else { crop.x }
+    let y = if e.scale.y == -1.0 { crop.natural_height - crop.height - crop.y } else { crop.y }
+    if natural { return .Some(geo.pt(x, y)) }
+    let size = get_uncropped_width_and_height(e)
+    .Some(geo.pt(x / (crop.natural_width / size.width), y / (crop.natural_height / size.height)))
+}
+
+/// Moves what shows of a cropped image by dragging it `by`, as far as the image reaches (the crop editor's part of
+/// `handleSelectionDragOnPointerMove` in `App.selectionTool.ts`). None if the image isn't cropped.
+pub fn move_crop(e: model.Element, by: geo.Point, natural: geo.Size) -> Option<model.ImageCrop> {
+    let .Some(crop) = e.crop else { return .None }
+    let size = get_uncropped_width_and_height(e)
+    let moved = geo.pt(by.x * (natural.width / size.width), by.y * (natural.height / size.height))
+    let (sin, cos) = geo.js.sin_cos(e.angle)
+    let along = moved.x * cos + moved.y * sin
+    let down = moved.y * cos - moved.x * sin
+    let next = crop
+    next.x = geo.clamp(crop.x - along * geo.js.sign(e.scale.x), 0.0, natural.width - crop.width)
+    next.y = geo.clamp(crop.y - down * geo.js.sign(e.scale.y), 0.0, natural.height - crop.height)
+    .Some(next)
+}

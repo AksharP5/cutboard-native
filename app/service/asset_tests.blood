@@ -1,0 +1,112 @@
+/// Assets: what is kept, what is placed, and where it says it is from. The web is a stand-in.
+namespace service
+
+priv const MARK: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"80\" height=\"40\"><path d=\"M10 10h60v20H10z\"/></svg>"
+priv const FIXTURE: str = "\"title\":\"Fixture logo\",\"entity\":\"Fixture project\",\"kind\":\"logo\",\"assetUrl\":\"https://fixture.example/logo.svg\",\"sourcePageUrl\":\"https://fixture.example/brand\",\"sourceKind\":\"official\",\"rationale\":\"The source page identifies this exact project mark.\""
+
+priv fn accepted(s: Session, method: str, params: str) -> std.json.Value fails { Failure } {
+    let given = std.json.Value.parse(params) catch { _ => fail failure("TEST", "not JSON: $params") }
+    let at = s.commands.find(method) ?? fail unknown_method(method)
+    s.commands.list[at].accept(given)?
+}
+
+/// `asset_import` the way a client meets it, with `MARK` at every address.
+priv fn Rig.import_asset(mut r: Rig, params: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Failure } {
+    r.now += 1.0
+    let p = accepted(r.s, "asset_import", params)?
+    let web = http.ClientStubConfig { default_reply: .Some(.Ok { status: 200, body: std.bytes.of_str(MARK) }) }
+    let outcome = provide { http.Client.Stub(move web) } { try carry_out(order_of("asset_import", p)?, Workplace { places: r.s.places.clone(), font_path: r.s.font_path.clone() }) }
+    let text = r.s.conclude(mut r.e, 1, move outcome, p, "", r.now)?
+    std.json.Value.parse(text) catch { _ => fail failure("TEST", "the answer is not JSON: $text") }
+}
+
+priv fn Rig.keep(mut r: Rig, params: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    r.now += 1000.0
+    let url = "https://fixture.example/logo.svg"
+    keep_asset(r.s.places, accepted(r.s, "asset_import", params)?, std.bytes.of_str(MARK), .None, .Some(url), r.now, mut r.e.fonts)?
+}
+
+priv fn Rig.revision(mut r: Rig) -> str needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio } fails { Failure } { at(r.ask("asset_list")?, "catalogRevision") }
+
+test "keeping an asset again changes nothing, and what changed is written once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig { mut r =>
+            let id = r.keep("{$FIXTURE}")?
+            let record = join(r.s.places.assets(), "$id.json")
+            let picture = join(r.s.places.assets(), "$id.svg")
+            let (first, drawn, listed) = (std.sys.Fs.stat(record)?, std.sys.Fs.stat(picture)?, r.revision()?)
+            assert first.mode & 0o777 == 0o600 && drawn.mode & 0o777 == 0o600 && is_private(r.s.places.assets())
+            assert r.keep("{$FIXTURE}")? == id
+            assert std.sys.Fs.stat(record)?.modified == first.modified && std.sys.Fs.stat(picture)?.modified == drawn.modified && r.revision()? == listed
+
+            let made = at(read_asset(r.s.places, id)?, "createdAt")
+            let renamed = "{${FIXTURE.replace("Fixture logo", "Updated verified title")}}"
+            assert r.keep(renamed)? == id
+            assert at(read_asset(r.s.places, id)?, "title") == "Updated verified title" && at(read_asset(r.s.places, id)?, "createdAt") == made
+            assert r.revision()? != listed && std.sys.Fs.stat(picture)?.modified == drawn.modified
+
+            let good = std.sys.Fs.read(picture)?
+            std.sys.Fs.write(picture, std.bytes.of_str("damaged"))?
+            let _ = r.keep(renamed)?
+            assert std.sys.Fs.read(picture)? == good
+        }?
+    }
+}
+
+test "a licence stays known until a source says another" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig { mut r =>
+            let id = r.keep("{$FIXTURE,\"license\":\"MIT\",\"licenseUrl\":\"https://fixture.example/mit\"}")?
+            let _ = r.keep("{$FIXTURE}")?
+            assert at(read_asset(r.s.places, id)?, "license") == "MIT" && at(read_asset(r.s.places, id)?, "licenseUrl") == "https://fixture.example/mit"
+            // The address belonged to the licence before.
+            let _ = r.keep("{$FIXTURE,\"license\":\"CC0\"}")?
+            assert at(read_asset(r.s.places, id)?, "license") == "CC0" && at(read_asset(r.s.places, id)?, "licenseUrl") == "nothing"
+        }?
+    }
+}
+
+test "a downloaded logo is placed as one step and says where it is from; undo leaves it saved" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig { mut r =>
+            let got = r.import_asset("{$FIXTURE,\"license\":\"MIT\",\"x\":40,\"y\":70,\"width\":160}")?
+            let (id, asset) = (at(got, "ids.0"), at(got, "asset.id"))
+            assert r.live() == id && r.number(id, "x") == 40.0 && r.number(id, "width") == 160.0 && r.number(id, "height") == 80.0
+            assert at(got, "asset.sourceUrl") == "https://fixture.example/logo.svg" && at(got, "asset.previewDataURL").starts_with("data:image/png;base64,iVBOR")
+            assert r.field(id, "customData.asset.license") == "MIT" && r.field(id, "customData.asset.sourcePageUrl") == "https://fixture.example/brand"
+            for name in ["path", "sourcePath", "previewDataURL"] { std.test.assert_eq(name, r.field(id, "customData.asset.$name"), "nothing") }
+            let _ = r.ask("undo")?
+            assert r.live() == "" && at(r.ask("asset_list")?, "assets.0.id") == asset
+            let again = r.ask("asset_place", "{\"id\":\"$asset\",\"x\":5}")?
+            assert r.live() == at(again, "ids.0") && r.number(at(again, "ids.0"), "width") == 80.0
+
+            // Somebody drew meanwhile: nothing is placed, and the asset is there for another try.
+            let late = try r.import_asset("{${FIXTURE.replace("Fixture project", "Another")},\"expectedRevision\":0}")
+            assert late is .Err(why) && why.code == "REVISION_CONFLICT"
+            assert r.live() == at(again, "ids.0") && at(r.ask("asset_list")?, "assets.0.entity") == "Another"
+        }?
+    }
+}
+
+test "an asset comes from one place, and a download needs to say what it is" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig { mut r =>
+            for params in [
+                "{\"title\":\"x\"}", "{$FIXTURE,\"path\":\"/tmp/a.png\"}", "{\"title\":\"x\",\"assetUrl\":\"https://a.example/x.png\"}"
+                "{\"title\":\"x\",\"assetUrl\":\"https://a.example/x.png\",\"entity\":\"x\",\"rationale\":\"y\"}", "{\"title\":\"x\",\"assetUrl\":\"file:///etc/passwd\"}"
+            ] {
+                let got = try r.import_asset(params)
+                std.test.assert_eq(params, if got is .Err(why) { why.code.clone() } else { "" }, "INVALID_PARAMS")
+            }
+            let missing = try r.import_asset("{\"title\":\"x\",\"path\":\"${r.home}/missing.png\"}")
+            assert missing is .Err(why) && why.code == "NOT_FOUND"
+
+            let file = join(r.home, "mark.svg")
+            std.sys.Fs.write(file, std.bytes.of_str(MARK))?
+            assert r.refused("batch", "{\"commands\":[{\"method\":\"asset_import\",\"params\":{$FIXTURE}}]}") == "INVALID_PARAMS"
+            let _ = r.ask("batch", "{\"commands\":[{\"method\":\"asset_import\",\"params\":{\"title\":\"Mark\",\"path\":\"$file\"}}]}")?
+            let _ = r.ask("undo")?
+            assert r.live() == "" && at(r.ask("asset_list")?, "assets.0.sourcePath") == file
+        }?
+    }
+}

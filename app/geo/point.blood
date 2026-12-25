@@ -1,0 +1,171 @@
+/// Port of `math/src/{point,vector}.ts` and `common/src/{points,bounds}.ts`. Vectors are `Point`s.
+namespace geo
+
+pub fn point_from_vector(v: Point, offset: Point = Point.ZERO) -> Point { pt(offset.x + v.x, offset.y + v.y) }
+
+pub fn points_equal(a: Point, b: Point, tolerance: f64 = PRECISION) -> bool {
+    (a.x - b.x).abs() < tolerance && (a.y - b.y).abs() < tolerance
+}
+
+/// Rotates `p` around `center`; a zero or NaN angle returns `p` untouched.
+pub fn point_rotate_rads(p: Point, center: Point, angle: f64) -> Point {
+    if angle == 0.0 || angle.is_nan() { return p }
+    let (sin, cos) = geo.js.sin_cos(angle)
+    point_rotate_sin_cos(p, center, sin, cos)
+}
+
+/// `point_rotate_rads` with the trigonometry done once for many points. Callers skip it for angle 0.
+@inline
+pub fn point_rotate_sin_cos(p: Point, center: Point, sin: f64, cos: f64) -> Point {
+    let dx = p.x - center.x
+    let dy = p.y - center.y
+    pt(dx * cos - dy * sin + center.x, dx * sin + dy * cos + center.y)
+}
+
+pub fn point_rotate_degs(p: Point, center: Point, degrees: f64) -> Point {
+    point_rotate_rads(p, center, degrees_to_radians(degrees))
+}
+
+pub fn point_translate(p: Point, v: Point) -> Point { pt(p.x + v.x, p.y + v.y) }
+pub fn point_center(a: Point, b: Point) -> Point { pt((a.x + b.x) / 2.0, (a.y + b.y) / 2.0) }
+pub fn point_distance(a: Point, b: Point) -> f64 { geo.js.hypot(b.x - a.x, b.y - a.y) }
+pub fn point_distance_sq(a: Point, b: Point) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    dx * dx + dy * dy
+}
+
+pub fn point_scale_from_origin(p: Point, mid: Point, multiplier: f64) -> Point {
+    point_translate(mid, vector_scale(vector_from_point(p, mid), multiplier))
+}
+
+/// Whether `q` lies in the box spanned by `p` and `r`.
+pub fn is_point_within_bounds(p: Point, q: Point, r: Point) -> bool {
+    q.x <= geo.js.max(p.x, r.x) && q.x >= geo.js.min(p.x, r.x) && q.y <= geo.js.max(p.y, r.y) && q.y >= geo.js.min(p.y, r.y)
+}
+
+/// `isValidPoint`: both coordinates are finite.
+pub fn Point.is_finite(p: Point) -> bool { std.f64.is_finite(p.x) && std.f64.is_finite(p.y) }
+
+pub fn vector_from_point(p: Point, origin: Point = Point.ZERO) -> Point { pt(p.x - origin.x, p.y - origin.y) }
+
+/// `vectorFromPoint` with a threshold: vectors shorter than it become `fallback`, which upstream defaults to (0, 1).
+pub fn vector_from_point_or(p: Point, origin: Point, threshold: f64, fallback: Point = Point { x: 0.0, y: 1.0 }) -> Point {
+    let v = vector_from_point(p, origin)
+    if threshold != 0.0 && vector_magnitude_sq(v) < threshold * threshold { fallback } else { v }
+}
+
+pub fn vector_cross(a: Point, b: Point) -> f64 { a.x * b.y - b.x * a.y }
+pub fn vector_dot(a: Point, b: Point) -> f64 { a.x * b.x + a.y * b.y }
+pub fn vector_add(a: Point, b: Point) -> Point { pt(a.x + b.x, a.y + b.y) }
+pub fn vector_subtract(a: Point, b: Point) -> Point { pt(a.x - b.x, a.y - b.y) }
+pub fn vector_scale(v: Point, scalar: f64) -> Point { pt(v.x * scalar, v.y * scalar) }
+pub fn vector_magnitude_sq(v: Point) -> f64 { v.x * v.x + v.y * v.y }
+pub fn vector_magnitude(v: Point) -> f64 { vector_magnitude_sq(v).sqrt() }
+pub fn vector_normalize(v: Point) -> Point {
+    let m = vector_magnitude(v)
+    if m == 0.0 { Point.ZERO } else { pt(v.x / m, v.y / m) }
+}
+/// The right-hand normal.
+pub fn vector_normal(v: Point) -> Point { pt(v.y, -v.x) }
+
+pub fn get_center_for_bounds(b: Bounds) -> Point { pt(b.x1 + (b.x2 - b.x1) / 2.0, b.y1 + (b.y2 - b.y1) / 2.0) }
+
+@derive(Copy, Eq, Show)
+pub struct Size { pub width: f64 = 0.0, pub height: f64 = 0.0 }
+
+/// Grown around points with `Math.min`/`Math.max`; starts inside out.
+pub const Bounds.EMPTY: Bounds = Bounds {
+    x1: std.f64.INFINITY
+    y1: std.f64.INFINITY
+    x2: std.f64.NEG_INFINITY
+    y2: std.f64.NEG_INFINITY
+}
+
+@inline
+pub fn Bounds.include(b: Bounds, p: Point) -> Bounds {
+    Bounds {
+        x1: geo.js.min(b.x1, p.x)
+        y1: geo.js.min(b.y1, p.y)
+        x2: geo.js.max(b.x2, p.x)
+        y2: geo.js.max(b.y2, p.y)
+    }
+}
+
+pub fn Bounds.union(a: Bounds, b: Bounds) -> Bounds {
+    a.include(pt(b.x1, b.y1)).include(pt(b.x2, b.y2))
+}
+
+pub fn Bounds.translate(b: Bounds, x: f64, y: f64) -> Bounds {
+    Bounds { x1: b.x1 + x, y1: b.y1 + y, x2: b.x2 + x, y2: b.y2 + y }
+}
+
+pub fn Bounds.of_points(points: [Point]) -> Bounds {
+    let b = Bounds.EMPTY
+    for p in points { b = b.include(p) }
+    b
+}
+
+pub fn get_size_from_points(points: [Point]) -> Size {
+    let b = Bounds.of_points(points)
+    Size { width: b.width(), height: b.height() }
+}
+
+/// The coordinate `rescale_points` scales; upstream's `dimension: 0 | 1`.
+@derive(Copy, Eq, Show)
+pub enum Axis { X, Y }
+
+pub fn Axis.of(axis: Axis, p: Point) -> f64 { if axis is .X { p.x } else { p.y } }
+pub fn Axis.with(axis: Axis, p: Point, value: f64) -> Point {
+    if axis is .X { pt(value, p.y) } else { pt(p.x, value) }
+}
+
+/// Scales one coordinate of `points` in place to span `new_size`. `normalize` keeps the minimum where it was, except
+/// for two-point lines, which are never translated.
+pub fn rescale_points(axis: Axis, new_size: f64, mut points: Vec<Point>, normalize: bool) {
+    let bounds = Bounds.of_points(points)
+    let min = axis.of(pt(bounds.x1, bounds.y1))
+    let size = axis.of(pt(bounds.x2, bounds.y2)) - min
+    let scale = if size == 0.0 { 1.0 } else { new_size / size }
+    let next_min = std.f64.INFINITY
+    for p in mut points {
+        let value = axis.of(p) * scale
+        p = axis.with(p, value)
+        if value < next_min { next_min = value }
+    }
+    if !normalize || points.len() == 2 { return }
+    let translation = min - next_min
+    for p in mut points { p = axis.with(p, axis.of(p) + translation) }
+}
+
+/// Snaps to the grid; no grid (or grid 0) leaves the point alone.
+pub fn get_grid_point(x: f64, y: f64, grid_size: Option<f64>) -> Point {
+    let size = grid_size ?? 0.0
+    if size == 0.0 { return pt(x, y) }
+    pt(geo.js.round(x / size) * size, geo.js.round(y / size) * size)
+}
+
+/// `getSvgPathFromStroke`.
+pub fn get_svg_path_from_stroke(points: [Point], closed: bool = true) -> str {
+    let len = points.len()
+    if len < 4 { return "" }
+    let out: str = "M"
+    push_pair(mut out, points[0])
+    out.push(" Q")
+    push_pair(mut out, points[1])
+    out.push(" ")
+    push_pair(mut out, point_center(points[1], points[2]))
+    out.push(" T")
+    for i in 2..len - 1 {
+        push_pair(mut out, point_center(points[i], points[i + 1]))
+        out.push(" ")
+    }
+    if closed { out.push("Z") }
+    out
+}
+
+priv fn push_pair(mut out: str, p: Point) {
+    geo.js.push_fixed(mut out, p.x, 2)
+    out.push(",")
+    geo.js.push_fixed(mut out, p.y, 2)
+}

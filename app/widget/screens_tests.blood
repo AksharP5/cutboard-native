@@ -1,0 +1,228 @@
+/// Describes parts of upstream's interface with this toolkit and compares where everything lands with captures of the
+/// real one. `scripts/widget-screens.ts` writes the fixture. The captures used Liberation Sans, so these do too.
+namespace widget
+
+priv const CAPTURE: Screen = Screen { w: 1440.0, h: 900.0 }
+/// Liberation Sans in `typeface`.
+priv const LIBERATION: u32 = 9
+
+fn at(x: f64, y: f64) -> Option<Pin> { .Some(Pin { l: x, t: y }) }
+
+priv fn divide(mut ui: Ui) {
+    ui.separator(length: .Px(24.0), is_upright: true)
+    ui.block()
+}
+
+fn scene_toolbar(mut ui: Ui) {
+    let tools: [(str, Icon, str)] = [
+        ("Selection", Icon.Selection, "V"), ("Rectangle", Icon.Rectangle, "R"), ("Diamond", Icon.Diamond, "D"), ("Ellipse", Icon.Ellipse, "O")
+        ("Arrow", Icon.Arrow, "A"), ("Line", Icon.Line, "L"), ("Draw", Icon.Freedraw, "P"), ("Text", Icon.Text, "T"), ("Sticky note", Icon.StickyNoteTool, "N")
+        ("Eraser", Icon.Eraser, "E")
+    ]
+    ui.island(Box { key: "toolbar", role: .Toolbar, name: "Shapes", pin: at(449.0, 16.0), pad: Pad.all(4.0) }) { ui =>
+        ui.row(gap: 4.0) { ui =>
+            let _ = ui.button("Keep selected tool active after drawing", skin: .Tool, icon: .Some(Icon.Unlocked), is_on: .Some(false))
+            divide(mut ui)
+            let _ = ui.button("Hand (panning tool)", skin: .Tool, icon: .Some(Icon.Hand), is_on: .Some(false))
+            for (name, icon, key) in tools { let _ = ui.button(name, skin: .Tool, icon: .Some(icon), keybinding: key.clone(), is_on: .Some(name == "Rectangle")) }
+            divide(mut ui)
+            let _ = ui.button("More tools", skin: .Tool, icon: .Some(Icon.Dots), opens: .Some(false))
+        }
+    }
+}
+
+priv fn squares(mut ui: Ui, title: str, names: [str], chosen: u64) {
+    section(mut ui, title, 4.0) { ui =>
+        let list = [Choice { name: n.clone(), icon: .Some(Icon.Close) } for n in names]
+        let _ = ui.choices(title, list, .Some(chosen), .Squares)
+    }
+}
+
+priv fn section(mut ui: Ui, title: str, gap: f64, body: (mut Ui) -> ()) {
+    ui.column(w: .Fill, gap: gap) { ui =>
+        ui.text(title, size: 12.0, ink: ui.theme.text_primary)
+        body(mut ui)
+    }
+}
+
+priv fn picks(mut ui: Ui, title: str, names: [str]) {
+    section(mut ui, title, 4.0) { ui =>
+        ui.row(w: .Fill, h: .Px(34.0), justify: .Between) { ui =>
+            let ids: Vec<u64> = [i for i in 0..names.len()]
+            let _ = ui.strip(title, ids, gap: 5.0) { ui, i => { let _ = ui.swatch(names[i], raster.Color.WHITE, is_on: i == 0) } }
+            ui.separator(length: .Px(16.0), is_upright: true)
+            let _ = ui.swatch(title, CLEAR, size: .Trigger, opens: .Some(false))
+        }
+    }
+}
+
+fn scene_properties(mut ui: Ui) {
+    ui.island(Box { key: "properties", pin: at(16.0, 76.0), w: .Px(195.0), pad: Pad.all(12.0), gap: 8.0 }) { ui =>
+        picks(mut ui, "Stroke", ["#1e1e1e", "#e03131", "#2f9e44", "#1971c2", "#f08c00"])
+        picks(mut ui, "Background", ["transparent", "#ffc9c9", "#b2f2bb", "#a5d8ff", "#ffec99"])
+        ui.column(w: .Fill, gap: 8.0) { ui =>
+            squares(mut ui, "Stroke width", ["Thin", "Medium", "Bold"], 1)
+            squares(mut ui, "Stroke style", ["Solid", "Dashed", "Dotted"], 0)
+            squares(mut ui, "Sloppiness", ["Architect", "Artist", "Cartoonist"], 1)
+            squares(mut ui, "Edges", ["Sharp", "Round"], 1)
+            ui.column(w: .Fill, pad: Pad { b: 4.0 }) { ui =>
+                ui.text("Opacity", size: 12.0)
+                let full = 100.0
+                let _ = ui.slider("Opacity in percent", mut full)
+            }
+            section(mut ui, "Layers", 4.0) { ui =>
+                ui.row(gap: 8.0, pad: Pad.xy(0.0, 4.0)) { ui =>
+                    for name in ["Send to back — Ctrl+Shift+[", "Send backward — Ctrl+[", "Bring forward — Ctrl+]", "Bring to front — Ctrl+Shift+]"] { let _ = ui.button(name, icon: .Some(Icon.SendToBack)) }
+                }
+            }
+            section(mut ui, "Actions", 4.0) { ui =>
+                ui.row(gap: 8.0, pad: Pad.xy(0.0, 4.0)) { ui => for name in ["Duplicate", "Delete", "Add link"] { let _ = ui.button(name, icon: .Some(Icon.Trash)) } }
+            }
+        }
+    }
+}
+
+fn scene_menu(mut ui: Ui) {
+    let items = [("Open", "Ctrl+O"), ("Save to...", ""), ("Export image...", "Ctrl+Shift+E"), ("Live collaboration...", ""), ("Command palette", "Ctrl+/"), ("Find on canvas", "Ctrl+F"), ("Help", "?"), ("Reset the canvas", "")]
+    ui.row(pin: at(16.0, 16.0)) { ui => let _ = ui.button("Main menu", skin: .Corner, icon: .Some(Icon.HamburgerMenu), opens: .Some(true)) }
+    let _ = ui.menu(true, ui.last(), name: "Main menu") { ui =>
+        for (name, keys) in items { let _ = ui.menu_item(name, icon: .Some(Icon.Help), shortcut: keys.clone(), is_promoted: name == "Command palette") }
+        ui.menu_separator()
+        for name in ["Excalidraw+", "GitHub"] { let _ = ui.menu_item(name, icon: .Some(Icon.Help)) }
+    }
+}
+
+fn scene_submenu(mut ui: Ui) {
+    ui.block(key: "anchor", pin: at(24.0, 485.0), w: .Px(221.64), h: .Px(32.0))
+    ui.last = ui.id("anchor")
+    let f = Float { anchor: ui.last, side: .Right, gap: 4.0, shift: -4.0, margin: 8.0, flip: false, laps: true, dismiss: false, focus: false }
+    let _ = ui.menu_box(true, f, MenuStyle { name: "Preferences", max_w: 320.0 }, "beside", false) { ui =>
+        ui.menu_row(.Some(Icon.Settings), "Select on") { ui => let _ = ui.choices("Select on", [Choice { name: "Wrap" }, Choice { name: "Overlap" }], .Some(0), .Segments) }
+        ui.menu_row(.Some(Icon.Settings), "Input") { ui => let _ = ui.choices("Input", [Choice { name: "Trackpad" }, Choice { name: "Mouse" }], .Some(1), .Segments) }
+        let items = [("Tool lock", "Q"), ("Snap to objects", "Alt+S"), ("Toggle grid", "Ctrl+'"), ("Zen mode", "Alt+Z"), ("View mode", "Alt+R"), ("Minimap", ""), ("Canvas & Shape properties", "Alt+/"), ("Arrow binding", ""), ("Snap to midpoints", ""), ("Toolbar hints", "")]
+        for (name, keys) in items { let _ = ui.menu_item(name, is_on: .Some(false), shortcut: keys.clone()) }
+    }
+}
+
+fn scene_context(mut ui: Ui) {
+    let items = [
+        ("Cut", "Ctrl+X"), ("Copy", "Ctrl+C"), ("Paste", "Ctrl+V"), ("", ""), ("Wrap selection in frame", ""), ("", ""), ("Copy to clipboard as PNG", "Shift+Alt+C"), ("Copy to clipboard as SVG", ""), ("", "")
+        ("Copy styles", "Ctrl+Alt+C"), ("Paste styles", "Ctrl+Alt+V"), ("", ""), ("Add to library", ""), ("", ""), ("Arrange", ">"), ("", ""), ("Add link", "Ctrl+K"), ("Copy link to object", ""), ("", ""), ("Duplicate", "Ctrl+D")
+        ("Lock", "Ctrl+Shift+L"), ("", ""), ("Delete", "Delete")
+    ]
+    let _ = ui.context_menu(.Some(geo.pt(602.0, 400.0)), "Canvas menu") { ui =>
+        for (name, keys) in items {
+            if name.is_empty() {
+                ui.menu_separator()
+            } else if keys == ">" {
+                ui.submenu(name, MenuItem {}) { _ui => () }
+            } else {
+                let _ = ui.menu_item(name, shortcut: keys.clone(), is_danger: name == "Delete")
+            }
+        }
+    }
+}
+
+fn scene_confirm(mut ui: Ui) {
+    let _ = ui.dialog(true, "Clear canvas", size: .Small) { ui =>
+        ui.text("This will clear the whole canvas. Are you sure?", size: 16.0)
+        ui.block(h: .Px(16.0))
+        ui.dialog_buttons() { ui =>
+            let _ = ui.button("Cancel", skin: .Action(.None))
+            let _ = ui.button("Confirm", skin: .Action(.Some(.Danger)))
+        }
+    }
+}
+
+fn scene_stats(mut ui: Ui) {
+    ui.island(Box { key: "stats", pin: at(1220.0, 367.0), w: .Px(204.0), pad: Pad.all(12.0), gap: 5.0 }) { ui =>
+        for (name, value) in [("X", 600.0f64), ("Y", 400.0), ("W", 200.0), ("H", 120.0)] { let _ = ui.number_input(name, .Some(value), label: name.clone()) }
+    }
+}
+
+fn scene_toast(mut ui: Ui) { let _ = ui.toast("Copied styles.") }
+
+fn scene_colors(mut ui: Ui) {
+    let names = ["Transparent — q", "White — w", "Gray — e", "Black — r", "Bronze — t", "Cyan — a", "Blue — s", "Violet — d", "Grape — f", "Pink — g", "Green — z", "Teal — x", "Yellow — c", "Orange — v", "Red — b"]
+    ui.row(pin: at(173.0, 170.0)) { ui => let _ = ui.swatch("Trigger", CLEAR, size: .Trigger, opens: .Some(true)) }
+    let _ = ui.popover(true, ui.last(), name: "Colors") { ui =>
+        ui.column(w: .Px(184.0), gap: 8.0) { ui =>
+            ui.text("Colors", size: 12.0)
+            ui.row(w: .Fill, pad: Pad.xy(8.0, 0.0), gap: 4.0, wrap: true) { ui =>
+                for name in names { let _ = ui.swatch(name, raster.Color.WHITE, size: .Large, hotkey: name[name.len() - 1..].clone()) }
+            }
+        }
+    }
+}
+
+fn scene_export(mut ui: Ui) {
+    ui.column(pin: at(923.0, 151.0), w: .Px(312.0)) { ui =>
+        let _ = ui.choices("Format", [Choice { name: "PNG", icon: .Some(Icon.Png) }, Choice { name: "SVG", icon: .Some(Icon.Svg) }], .Some(0), .Cards)
+    }
+    ui.column(pin: at(923.0, 237.0), w: .Px(312.0)) { ui =>
+        let _ = ui.choices("Scales", [Choice { name: "1×" }, Choice { name: "2×" }, Choice { name: "3×" }], .Some(0), .Track)
+    }
+}
+
+priv fn describe(scene: str, mut ui: Ui) {
+    if scene == "toolbar" { scene_toolbar(mut ui) }
+    if scene == "properties" { scene_properties(mut ui) }
+    if scene == "main menu" { scene_menu(mut ui) }
+    if scene == "submenu" { scene_submenu(mut ui) }
+    if scene == "context menu" { scene_context(mut ui) }
+    if scene == "confirm" { scene_confirm(mut ui) }
+    if scene == "stats" { scene_stats(mut ui) }
+    if scene == "toast" { scene_toast(mut ui) }
+    if scene == "colors" { scene_colors(mut ui) }
+    if scene == "export" { scene_export(mut ui) }
+}
+
+/// Set in bold or, for want of a fallback font there, in a serif: how wide they are can't be compared.
+priv const OTHER_FONT: [str; 8] = ["Wrap", "Overlap", "Trackpad", "Mouse", "Cancel", "Confirm", "Clear canvas", "Command palette"]
+
+/// Whether a box, from one place to another, is the one upstream has. The box of words may be wider in one of the two.
+priv fn is_same(from: f64, to: f64, start: f64, size: f64, is_words: bool) -> bool {
+    let near = (from - start).abs() <= 0.6
+    let far = (to - start - size).abs() <= 0.6
+    near && far || is_words && (near || far || (from + to - start * 2.0 - size).abs() <= 1.2)
+}
+
+test "controls and words are where upstream has them" { provide { std.sys.SystemFs } {
+    let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
+    defer fonts.close()
+    let source = std.sys.Fs.read_text("app/widget/fixtures/screens.json")?
+    let scenes = std.json.Cursor.new(source)
+    let compared: u64 = 0
+    let off = ""
+    while scenes.next_field()? is .Some(field) {
+        let scene = std.bytes.to_str(field.key_raw)?
+        let ui = Ui.new()
+        ui.font = LIBERATION
+        ui.frame(CAPTURE, 0.0, mut fonts) { ui => describe(scene, mut ui) }
+        let entries = field.value
+        while entries.next_elem()? is .Some(entry) {
+            let name = entry.index(0)?.as_str()?
+            let x = entry.index(1)?.as_f64()?
+            let y = entry.index(2)?.as_f64()?
+            let w = entry.index(3)?.as_f64()?
+            let h = entry.index(4)?.as_f64()?
+            if name.is_empty() { continue }
+            let is_measured = OTHER_FONT.find_index({ other => other == name }) is .None
+            let is_found = false
+            let seen = ""
+            for i in 0..ui.nodes.len() {
+                if ui.said(ui.nodes[i].name) != name { continue }
+                let b = ui.places[i].rect()
+                let is_words = ui.nodes[i].what is .Text { .. }
+                is_found = is_found || is_same(b.y1, b.y2, y, h, is_words) && (!is_measured || is_same(b.x1, b.x2, x, w, is_words))
+                seen.push(" (${b.x1} ${b.y1} ${b.x2 - b.x1} ${b.y2 - b.y1})")
+            }
+            // Not every part of a capture is described here.
+            if seen.is_empty() { continue }
+            compared += 1
+            if !is_found { off.push("\n$scene / $name:$seen, upstream $x $y $w $h") }
+        }
+    }
+    if !off.is_empty() { std.test.fail_msg(off) }
+    assert compared == 187
+} }

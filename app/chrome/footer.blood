@@ -1,0 +1,136 @@
+/// The corners at the bottom: zoom, the minimap's switch, undo and redo, help, and the way out of zen mode. Port of the
+/// footer of `LayerUI.tsx` and of `ZoomActions`, `UndoRedoActions` and `ExitZenModeButton` in `components/Actions.tsx`.
+namespace chrome
+
+pub struct FooterState { pub is_zoom_open: bool = false }
+
+fn describe_footer(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, is_faded: bool) {
+    let t = ui.theme
+    let r = p.regions
+    let h = ui.metrics.large_button
+    let is_linking = e.is_linking()
+    ui.row(key: "footer", pin: .Some(widget.Pin { l: r.area.x1, t: r.footer })) { ui =>
+        let on_canvas = widget.Style { base: widget.Look { fill: t.surface_low, ring: t.surface_lowest, ring_width: 1.0 }, radii: raster.Radii.all(8.0) }
+        let bare = widget.Style { radii: raster.Radii.all(8.0) }
+        ui.row(key: "zoom", style: .Some(if e.state.zen_mode_enabled { bare } else { on_canvas }), is_solid: true) { ui =>
+            zoom_menu(mut p, mut e, mut ui)
+            if p.zen_fade(mut ui, is_faded) is .Some(look) { ui.row(key: "minimap toggle", style: .Some(look)) { ui => minimap_toggle(mut p, mut e, mut ui) } }
+        }
+        if !e.state.view_mode_enabled && !is_linking {
+            if p.zen_fade(mut ui, is_faded) is .Some(look) {
+                ui.row(key: "history", pad: widget.Pad { l: 9.6 }, style: .Some(look)) { ui =>
+                    ui.row(key: "undo and redo", style: .Some(on_canvas), is_solid: true) { ui =>
+                        history_button(mut p, mut e, mut ui, .Undo, widget.Icon.Undo, raster.Radii { tl: 8.0, bl: 8.0, ..raster.Radii {} })
+                        history_button(mut p, mut e, mut ui, .Redo, widget.Icon.Redo, raster.Radii { tr: 8.0, br: 8.0, ..raster.Radii {} })
+                    }
+                }
+            }
+        }
+    }
+    if p.zen_fade(mut ui, is_faded) is .Some(look) {
+        ui.row(key: "help corner", style: .Some(look), pin: .Some(widget.Pin { l: r.area.x2 - h, t: r.footer })) { ui => help_button(mut p, mut e, mut ui) }
+    }
+    if e.state.zen_mode_enabled { exit_zen_mode(mut p, mut e, mut ui) }
+}
+
+/// `72%`, as `toFixed(0)` writes it.
+pub fn percent(zoom: f64) -> str { "${geo.js.round(zoom * 100.0).to_i64()}%" }
+
+priv fn zoom_menu(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let level = percent(e.state.zoom)
+    let corners = raster.Radii { tl: 8.0, bl: 8.0, ..raster.Radii {} }
+    if ui.button("${p.t("labels.zoom")}: $level", key: "zoom", label: level, skin: .Plain, w: .Px(60.0), radii: .Some(corners), opens: .Some(p.footer.is_zoom_open)) {
+        p.footer.is_zoom_open = !p.footer.is_zoom_open
+        e.state.open_menu = .None
+        e.state.open_popup = .None
+    }
+    p.footer.is_zoom_open = ui.menu(p.footer.is_zoom_open, ui.last(), name: p.t("labels.zoom"), side: .Above) { ui =>
+        zoom_item(mut p, mut e, mut ui, .ZoomIn, widget.Icon.ZoomIn, "buttons.zoomIn", e.state.zoom >= model.MAX_ZOOM)
+        zoom_item(mut p, mut e, mut ui, .ZoomOut, widget.Icon.ZoomOut, "buttons.zoomOut", e.state.zoom <= model.MIN_ZOOM)
+        ui.menu_separator()
+        zoom_item(mut p, mut e, mut ui, .ZoomToFit, widget.Icon.ZoomArea, "buttons.zoomToFit", false)
+        zoom_item(mut p, mut e, mut ui, .ZoomToFitSelectionInViewport, widget.Icon.ZoomArea, "helpDialog.zoomToSelection", false)
+        zoom_item(mut p, mut e, mut ui, .ResetZoom, widget.Icon.ZoomReset, "buttons.resetZoom", false)
+    }
+}
+
+priv fn zoom_item(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, name: editor.ActionName, icon: widget.Icon, label: str, disabled: bool) {
+    // Its first shortcut is Ctrl+0; upstream shows the one that goes with the two above.
+    let shortcut = if name is .ResetZoom { p.keys("Shift+0") } else { p.shortcut(name) }
+    if !ui.menu_item(p.t(label), icon: .Some(icon), shortcut: shortcut, disabled: disabled) { return }
+    let _ = match name {
+        .ZoomIn => p.run(mut e, .ZoomIn { anchor: .None })
+        .ZoomOut => p.run(mut e, .ZoomOut { anchor: .None })
+        .ResetZoom => p.run(mut e, .ResetZoom { anchor: .None })
+        _ => p.run_named(mut e, name)
+    }
+}
+
+priv fn minimap_toggle(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let name = p.t("labels.minimap")
+    let is_on = e.state.minimap_enabled
+    let corners = raster.Radii { tr: 8.0, br: 8.0, ..raster.Radii {} }
+    if ui.button(name, skin: if is_on { .Tool } else { .Plain }, icon: .Some(widget.Icon.Minimap), is_on: .Some(is_on), radii: .Some(corners)) { let _ = p.run_named(mut e, .Minimap) }
+    ui.tooltip(name, delay: TOOLTIP_DELAY)
+}
+
+/// `Tooltip` with `delay`.
+const TOOLTIP_DELAY: f64 = 300.0
+
+priv fn history_button(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, action: editor.ActionName, icon: widget.Icon, corners: raster.Radii) {
+    let name = p.t(action.label())
+    let is_idle = if action is .Undo { e.history.undo_stack.is_empty() } else { e.history.redo_stack.is_empty() }
+    if ui.button(name, skin: .Plain, icon: .Some(icon), disabled: is_idle, radii: .Some(corners)) { let _ = p.run_named(mut e, action) }
+    ui.tooltip(name, delay: TOOLTIP_DELAY)
+}
+
+priv fn help_button(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let name = p.t("helpDialog.title")
+    if ui.button(name, skin: .Corner, icon: .Some(widget.Icon.Help)) { let _ = p.run_named(mut e, .ToggleShortcuts) }
+    ui.tooltip("$name — ?", delay: TOOLTIP_DELAY)
+}
+
+priv fn exit_zen_mode(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let t = ui.theme
+    let name = p.t("buttons.exitZenMode")
+    let base = widget.Look { fill: t.island_bg, border: t.default_border, ink: t.text_primary }
+    let look = widget.Style {
+        base: widget.Look { fill: CLEAR, border: t.default_border, ink: t.text_primary }, hover: .Some(widget.Look { fill: t.button_hover_bg, ..base }), press: .Some(widget.Look { border: t.button_active_border, fill: t.button_hover_bg, ..base })
+        radii: raster.Radii.all(8.0), border_width: 1.0, enter: .Fade(500.0)
+    }
+    let place = widget.Pin { r: ui.screen().w - p.regions.area.x2, b: ui.metrics.margin }
+    let is_clicked = ui.control(widget.Box { name: name.clone(), pin: .Some(place), pad: widget.Pad.all(10.0), style: .Some(look) }, widget.Control {}) { ui => ui.text(name, size: 12.0, weight: .Medium, is_hidden: true) }
+    if is_clicked { let _ = p.run_named(mut e, .ZenMode) }
+}
+
+/// `FloatingStatusStack` with the button back to the drawing: in the middle of the footer if there is room between its
+/// corners, or else above it.
+fn describe_scroll_back(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    if !e.state.scrolled_outside || e.state.toast.is_some() { return }
+    let area = p.regions.area
+    let h = ui.metrics.large_button
+    let corner = if e.state.view_mode_enabled || e.is_linking() { 60.0 + h } else { 60.0 + h * 3.0 + 9.6 }
+    let is_between = area.x2 - area.x1 - 2.0 * ((geo.js.max(corner, h)).ceil() + 8.0) >= p.scroll_back_width
+    let x = (area.x1 + area.x2 - p.scroll_back_width) / 2.0
+    scroll_back_button(mut p, mut e, mut ui, .Some(widget.Pin { l: x, t: if is_between { p.regions.footer } else { p.regions.footer - 8.0 - h } }), h)
+}
+
+fn scroll_back_button(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, place: Option<widget.Pin>, h: f64) {
+    let t = ui.theme
+    let base = widget.Look { fill: t.island_bg, border: t.default_border, ink: t.icon_fill }
+    let look = widget.Style { base, hover: .Some(widget.Look { fill: t.button_hover_bg, ..base }), press: .Some(widget.Look { fill: t.button_hover_bg, border: t.button_active_border, ..base }), focus: .Some(t.focus_ring(base)), radii: raster.Radii.all(8.0), border_width: 1.0 }
+    if e.state.zen_mode_enabled && !p.device.is_phone() { look.base = widget.Look { fill: CLEAR, border: CLEAR, ink: t.icon_fill } }
+    let name = p.t("buttons.scrollBackToContent")
+    let b = widget.Box { key: "scroll back", name: name.clone(), h: .Px(h), pad: widget.Pad.xy(20.0, 0.0), justify: .Center, pin: place, style: .Some(look), cursor: .Pointer }
+    let is_clicked = ui.control(b, widget.Control {}) { ui => ui.text(name, size: 13.3328, is_hidden: true) }
+    if ui.rect(ui.last()) is .Some(r) {
+        if (r.x2 - r.x1 - p.scroll_back_width).abs() > 0.01 {
+            p.scroll_back_width = r.x2 - r.x1
+            ui.invalidate()
+        }
+    }
+    if !is_clicked { return }
+    let to = e.scroll_to_content()
+    e.set_view(to)
+    p.commit(mut e)
+}

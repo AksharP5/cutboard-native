@@ -1,0 +1,69 @@
+/// Dragging a tool out of the toolbar, to drop an element of the usual size. Port of `components/App.toolDrag.ts`.
+/// `chrome` sends `Event.DragTool` when the button goes down, and `render` draws `preview` see-through.
+namespace editor
+
+pub struct ToolDrag {
+    /// The element under the pointer while dragging. It is not in the scene.
+    pub preview: Option<model.Element> = .None
+    priv armed: Option<Armed> = .None
+}
+
+@derive(Copy)
+priv struct Armed { pointer: u64, at: geo.Point }
+
+/// `isDraggable`.
+pub fn is_draggable_tool(tool: model.ToolType) -> bool { tool is .StickyNote }
+
+/// `handleButtonPointerDown`. A press that does not travel is a click on the button, which `chrome` handles.
+priv fn tool_drag_start(mut e: Editor, tool: model.ToolType, event: Pointer) {
+    if !is_draggable_tool(tool) || !(event.button is .Left) { return }
+    tool_drag_cancel(mut e)
+    e.tool_drag.armed = .Some(Armed { pointer: event.id, at: geo.pt(event.x, event.y) })
+}
+
+pub fn tool_drag_cancel(mut e: Editor) { e.tool_drag = ToolDrag {} }
+
+/// `true` when the event belongs to the drag.
+priv fn tool_drag_pointer(mut e: Editor, event: Pointer) -> bool {
+    let .Some(armed) = e.tool_drag.armed else { return false }
+    if event.id != armed.pointer { return false }
+    match event.phase {
+        .Down => return false
+        .Move => tool_drag_move(mut e, armed, event)
+        .Up => {
+            let dropped = std.mem.take(mut e.tool_drag.preview)
+            tool_drag_cancel(mut e)
+            if dropped is .Some(note) { if event.target is .Canvas { drop_tool(mut e, move note) } }
+        }
+        .Cancel => tool_drag_cancel(mut e)
+    }
+    true
+}
+
+priv fn tool_drag_move(mut e: Editor, armed: Armed, event: Pointer) {
+    if e.tool_drag.preview.is_none() && geo.js.hypot(event.x - armed.at.x, event.y - armed.at.y) < model.DRAGGING_THRESHOLD { return }
+    let center = e.state.to_scene(event.x, event.y)
+    let size = model.DEFAULT_STICKY_NOTE_SIZE
+    // The grid comes after centering, as for a click with the tool.
+    let note = e.styled_element(.StickyNote, e.grid_point(geo.pt(center.x - size / 2.0, center.y - size / 2.0), event.mods))
+    note.width = size
+    note.height = size
+    if e.get_top_layer_frame_at(center) is .Some(f) { note.frame_id = .Some(e.scene.elements[f].id.clone()) }
+    e.tool_drag.preview = .Some(model.new_sticky_note_element(move note, mut e.scene.env, .Some(size)))
+}
+
+priv fn drop_tool(mut e: Editor, move note: model.Element) {
+    let id = note.id.clone()
+    let start = StartText { at: geo.pt(note.x + note.width / 2.0, note.y + note.height / 2.0), container: .Some(id.clone()) }
+    e.insert_new_element(move note)
+    e.store.schedule_capture()
+    e.state.selected_element_ids.clear()
+    e.state.selected_group_ids.clear()
+    e.state.selected_element_ids.insert(move id)
+    start_text_editing(mut e, move start)
+    let cursor = e.cursor.shown.clone()
+    // Whatever tool was on must not go on under the new element.
+    e.set_active_tool(e.preferred_selection_tool(), ToolChoice { keep_selection: true })
+    // The canvas keeps the cursor of the tool until the pointer moves.
+    e.set_cursor(move cursor)
+}

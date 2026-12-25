@@ -1,0 +1,36 @@
+/// The files of `oracle/render-decode.ts` against what Chromium reads from them.
+namespace render
+
+test "icons and turned photos are read as browsers do" {
+    provide { std.sys.Host } {
+        let source: str = std.sys.Fs.read_text("app/render/fixtures/decoded.json")?
+        let cases = std.json.Cursor.new(source)
+        let count: u64 = 0
+        let wrong: Vec<str> = []
+        while cases.next_elem()? is .Some(c) {
+            let name = c.field("name")?.as_str()?
+            let file = c.field("file")?.as_str()?
+            let picture = c.field("picture")?.as_str()?
+            let ours = read_upright(std.enc.base64_decode_vec(file, .Standard) ?? [])?
+            let theirs = image.decode(std.enc.base64_decode_vec(picture, .Standard) ?? [], image.Caps.default())?
+            count += 1
+            if ours.w != theirs.w || ours.h != theirs.h {
+                wrong.push("$name: ${ours.w}x${ours.h}")
+                continue
+            }
+            let (mean, far) = difference(on_white(ours.pixels), on_white(theirs.pixels))
+            if mean > 1.5 || far > 0.0 { wrong.push("$name: mean $mean, far $far") }
+        }
+        for line in wrong { std.sys.Stdio.write_out("$line\n")? }
+        assert wrong.is_empty()
+        assert count == 16
+    }
+}
+
+test "a picture becomes a bitmap on white, as Windows programs paste it" {
+    // One row: red, half see-through blue, nothing.
+    let png = std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAMAAAABCAYAAAAb4BS0AAAAEUlEQVR42mP4z8AAQg0MQAAAHXIDfuEAeGgAAAAASUVORK5CYII=", .Standard) ?? []
+    let read = image.decode(bitmap_file(png)?, image.Caps.default())?
+    assert read.w == 3 && read.h == 1
+    assert read.pixels == [255, 0, 0, 255, 127, 127, 255, 255, 255, 255, 255, 255]
+}

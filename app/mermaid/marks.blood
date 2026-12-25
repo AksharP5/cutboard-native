@@ -1,0 +1,123 @@
+/// Tokens that go by the names Mermaid's grammars give them, for lexers and parsers written by hand: the messages show the names.
+namespace mermaid
+
+struct Mark { name: str, text: str, start: u64 }
+
+/// A lexer's place in a text, the state that decides which rules apply, and the tokens so far.
+struct MarkScan { src: str, state: str = "", p: u64 = 0, stack: Vec<str> = [], out: Vec<Mark> = [] }
+
+fn MarkScan.of(src: str, state: str = "") -> MarkScan { MarkScan { src: src[..].clone(), state: state[..].clone() } }
+
+fn MarkScan.done(l: MarkScan) -> bool { l.p >= l.src.len() }
+
+/// The byte `k` past the current place, 0 past the end.
+fn MarkScan.byte(l: MarkScan, k: u64 = 0) -> u8 { at(l.src, l.p + k) }
+
+/// A token from the current place to `end`.
+fn MarkScan.emit(mut l: MarkScan, name: str, end: u64) {
+    l.out.push(Mark { name: name[..].clone(), text: l.src[l.p..end].clone(), start: l.p })
+    l.p = end
+}
+
+/// Where a pattern that is at the current place ends, or 0 when it isn't there.
+fn MarkScan.past(l: MarkScan, pattern: str, flags: str = "i") -> u64 {
+    let e = rx(pattern, flags).end_at(l.src, l.p)
+    if e < 0 { 0 } else { e.to_u64() }
+}
+
+/// Whether `word`, in lower case, is at the current place in either case.
+fn MarkScan.sees_word(l: MarkScan, word: str) -> bool { word_at(l.src, word, l.p) }
+
+fn MarkScan.push(mut l: MarkScan, state: str) {
+    l.stack.push(l.state.clone())
+    l.state = state[..].clone()
+}
+
+fn MarkScan.pop(mut l: MarkScan) {
+    let n = l.stack.len()
+    if n == 0 { return }
+    l.state = l.stack[n - 1].clone()
+    l.stack.truncate(n - 1)
+}
+
+/// A token up to the next `stop`, or to the end of the text.
+fn MarkScan.emit_until(mut l: MarkScan, name: str, stop: str) { l.emit(name, index_or_end(l.src, stop, l.p)) }
+
+/// A token of the characters from the current place on that `fits` takes, at least one.
+fn MarkScan.emit_run(mut l: MarkScan, name: str, fits: fn(u8) -> bool) {
+    let e = l.p + 1
+    while e < l.src.len() && fits(at(l.src, e)) { e += 1 }
+    l.emit(name, e)
+}
+
+/// Passes over comments and white space, up to a line break that isn't part of white space: that one is a token.
+fn MarkScan.skip_trivia(mut l: MarkScan) {
+    while !l.done() {
+        let c = l.byte()
+        if c == '%' && l.byte(1) != '{' || c == '#' {
+            l.p = index_or_end(l.src, "\n", l.p)
+        } else if c != '\n' && is_space(l.src, l.p) {
+            l.p = skip_space(l.src, l.p)
+        } else {
+            return
+        }
+    }
+}
+
+/// An `accTitle` or `accDescr` statement of the grammars that share these rules; false when there is none here.
+fn MarkScan.accessibility(mut l: MarkScan) -> bool {
+    let descr = l.sees_word("accdescr")
+    if !descr && !l.sees_word("acctitle") { return false }
+    let q = skip_space(l.src, l.p + 8)
+    if at(l.src, q) == ':' {
+        l.emit(if descr { "acc_descr" } else { "acc_title" }, skip_space(l.src, q + 1))
+        l.emit_until(if descr { "acc_descr_value" } else { "acc_title_value" }, "\n")
+        return true
+    }
+    if !descr || at(l.src, q) != '{' { return false }
+    l.p = skip_space(l.src, q + 1)
+    while l.byte() != '}' {
+        // Without a closing brace, an empty value at the very end follows the rest.
+        let ended = l.done()
+        l.emit_until("acc_descr_multiline_value", "}")
+        if ended { return true }
+    }
+    l.p += 1
+    true
+}
+
+/// The end of the text. A value that matched nothing at the very end ends it without the usual token.
+fn MarkScan.end_marks(mut l: MarkScan) {
+    if l.out.is_empty() || l.out[l.out.len() - 1].start < l.src.len() { l.emit("EOF", l.p) }
+    l.emit("1", l.p)
+}
+
+/// A parser's place among tokens. One without a name is what the lexer has no rule for.
+struct MarkReader { marks: Vec<Mark>, i: u64 = 0 }
+
+fn MarkReader.name(r: MarkReader, ahead: u64 = 0) -> str { r.marks[r.i + ahead].name.clone() }
+
+fn MarkReader.text(r: MarkReader) -> str { r.marks[r.i].text.clone() }
+
+fn MarkReader.sees(r: MarkReader, name: str) -> bool { r.marks[r.i].name == name }
+
+fn MarkReader.wrong(r: MarkReader, expected: str) -> Fault {
+    let m = r.marks[r.i]
+    if m.name.is_empty() { lexical_fault(m.start) } else { syntax_fault(m.start, "Expecting $expected, got '${m.name}'") }
+}
+
+fn MarkReader.next(mut r: MarkReader) -> str {
+    r.i += 1
+    r.marks[r.i - 1].text.clone()
+}
+
+fn MarkReader.take(mut r: MarkReader, name: str) -> str fails { Fault } {
+    if !r.sees(name) { fail r.wrong("'$name'") }
+    r.next()
+}
+
+fn MarkReader.eat(mut r: MarkReader, name: str) -> bool {
+    if !r.sees(name) { return false }
+    r.i += 1
+    true
+}

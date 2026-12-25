@@ -1,0 +1,128 @@
+/// Every definition of the corpus against what the real converter and Pele made of it (`oracle/mermaid.ts`).
+/// `MERMAID_FIXTURES=<folder>` plays another corpus.
+namespace mermaid
+
+/// FNV-1a over the bytes, in hex, as the fixtures hold outputs.
+pub fn fnv_hex(text: str) -> str {
+    let h: u64 = 0xcbf29ce484222325
+    let b: [u8] = text
+    for c in b { h = (h ^ c.to_u64()).wrapping_mul(0x100000001b3) }
+    let out = ""
+    let k: u32 = 64
+    while k > 0 {
+        k -= 4
+        let d = (h >> k & 15).to_u8()
+        std.text.push_scalar(mut out, (if d < 10 { 48 + d } else { 87 + d }).to_u32())
+    }
+    out
+}
+
+const CORPUS_KINDS: [str; 33] = [
+    "agentflow", "architecture", "block", "c4", "class", "cynefin", "er", "eventmodeling", "flowchart", "gantt", "gitGraph", "info", "ishikawa", "journey", "kanban", "mindmap", "packet", "pie", "quadrantChart", "radar", "railroad", "requirement", "sankey", "sequence", "state", "swimlane", "timeline", "treeView", "treemap", "usecase", "venn", "wardley", "xychart"
+]
+
+struct Case { text: str, maybe: bool, error: str, svg: str, elements: str, sized: Option<Sized> }
+
+/// What it becomes with `themeVariables.fontSize`.
+struct Sized { font_size: f64, svg: str, elements: str }
+
+priv fn read_cases(kind: str) -> Vec<Case> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let folder = std.os.env("MERMAID_FIXTURES") ?? "app/mermaid/fixtures"
+    let corpus = parse_json(std.sys.Fs.read_text("$folder/corpus/$kind.json")?)
+    let expected = parse_json(std.sys.Fs.read_text("$folder/expected/$kind.json")?)
+    let out: Vec<Case> = []
+    if corpus is .Some(.List(texts)) && expected is .Some(.List(results)) {
+        for i in 0..texts.len() {
+            let r = results[i].clone()
+            let z = r.get("sized")
+            let sized: Option<Sized> = if z.get("fontSize").text() is .Some(size) { .Some(Sized { font_size: to_number(size), svg: z.get("svg").text() ?? "", elements: z.get("elements").text() ?? "" }) } else { .None }
+            out.push(Case { text: texts[i].show(), maybe: r.get("maybe").is_true(), error: r.get("error").text() ?? "",
+                            svg: r.get("svg").text() ?? "", elements: r.get("elements").text() ?? "", sized })
+        }
+    }
+    assert !out.is_empty()
+    out
+}
+
+test "text that may be a definition is told apart" {
+    provide { std.sys.Host } {
+        for kind in CORPUS_KINDS {
+            let cases = read_cases(kind)?
+            for i in 0..cases.len() {
+                if is_maybe_mermaid_definition(cases[i].text) != cases[i].maybe { std.test.assert_eq("$kind[$i]", !cases[i].maybe, cases[i].maybe) }
+            }
+        }
+    }
+}
+
+test "definitions that can't be read say why" {
+    provide { std.sys.Host } {
+        for kind in CORPUS_KINDS {
+            let cases = read_cases(kind)?
+            for i in 0..cases.len() {
+                let want: view str = cases[i].error
+                let read = try read_source(cases[i].text, MAX_TEXT_SIZE, converter_config(true))
+                match move read {
+                    .Err(e) => std.test.assert_eq("$kind[$i]", e.message, want)
+                    .Ok(_) => if want.starts_with("No diagram type") || want.starts_with("Front matter") || want.starts_with("Diagram source") {
+                        std.test.assert_eq("$kind[$i]", "read", want)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// When the oracle says it is.
+const NOW: f64 = 1705321800000.0
+
+/// Fails with all that is wrong, as one case often tells what another leaves open.
+priv fn assert_none(wrong: Vec<str>) needs { std.test.Asserts } { std.test.assert_eq(join(wrong, "\n"), wrong.len(), 0) }
+
+test "definitions are drawn as Pele draws them" {
+    provide { std.sys.Host, Widths.Estimate } {
+        let wrong = Vec<str>.new()
+        for kind in CORPUS_KINDS {
+            let cases = read_cases(kind)?
+            for i in 0..cases.len() {
+                let drawn = try render_svg(cases[i].text, NOW)
+                match move drawn {
+                    .Err(e) => if e.message != cases[i].error { wrong.push("$kind[$i]: ${e.message}, not ${cases[i].error}") }
+                    .Ok(d) => if cases[i].error != "" { wrong.push("$kind[$i]: no error, not ${cases[i].error}") } else if fnv_hex(d.svg) != cases[i].svg { wrong.push("$kind[$i]: another picture") }
+                }
+            }
+        }
+        assert_none(wrong)
+    }
+}
+
+test "definitions become the elements the converter makes" {
+    provide { std.sys.Host, Widths.Estimate } {
+        let wrong = Vec<str>.new()
+        for kind in CORPUS_KINDS {
+            let cases = read_cases(kind)?
+            for i in 0..cases.len() {
+                if cases[i].elements.is_empty() { continue }
+                let converted = mermaid_to_excalidraw(cases[i].text, "image", NOW)?
+                if fnv_hex(skeletons_json(converted.elements)) != cases[i].elements { wrong.push("$kind[$i]: other elements") }
+            }
+        }
+        assert_none(wrong)
+    }
+}
+
+test "definitions are converted for the font size that is asked for" {
+    provide { std.sys.Host, Widths.Estimate } {
+        let wrong = Vec<str>.new()
+        for kind in CORPUS_KINDS {
+            let cases = read_cases(kind)?
+            for i in 0..cases.len() {
+                let .Some(want) = cases[i].sized else { continue }
+                if fnv_hex(render_svg(cases[i].text, NOW, want.font_size)?.svg) != want.svg { wrong.push("$kind[$i]: another picture") }
+                let converted = mermaid_to_excalidraw(cases[i].text, "image", NOW, want.font_size)?
+                if fnv_hex(skeletons_json(converted.elements)) != want.elements { wrong.push("$kind[$i]: other elements") }
+            }
+        }
+        assert_none(wrong)
+    }
+}

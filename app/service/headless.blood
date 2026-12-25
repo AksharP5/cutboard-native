@@ -1,0 +1,229 @@
+/// Drawings without a window: one call on a file, or a host that keeps the drawing open for others.
+namespace service
+
+/// What was said on the command line about where the drawing is.
+pub struct Whereabouts {
+    pub places: Places
+    pub font_path: str
+    /// The whole path of the drawing, if one was named.
+    pub file: Option<str> = .None
+    pub socket: Option<str> = .None
+    /// Only use a Cutboard that is running already.
+    pub is_attached: bool = false
+}
+
+/// The same with another drawing.
+fn Whereabouts.on(o: Whereabouts, file: str) -> Whereabouts {
+    Whereabouts { places: o.places.clone(), font_path: o.font_path.clone(), file: .Some(file.clone()), socket: o.socket.clone(), is_attached: o.is_attached }
+}
+
+/// `Date.now()`
+fn wall_ms() -> f64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000).to_f64() }
+
+/// Connects to the process that has the drawing. Without a name for it, that is the window that was used last, or
+/// whoever has the untitled drawing.
+fn Whereabouts.reach(o: Whereabouts) -> Option<Wire> needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    let addresses: Vec<str> = []
+    if o.socket is .Some(path) {
+        addresses.push(address_at(path))
+    } else {
+        if o.file.is_none() { if find_address(o.places, .None) is .Some(a) { addresses.push(a) } }
+        if find_address(o.places, .Some(o.drawing())) is .Some(a) { addresses.push(a) }
+    }
+    for address in addresses {
+        let reached = try Wire.open(address)
+        if move reached is .Ok(wire) { return .Some(move wire) }
+    }
+    .None
+}
+
+/// The drawing that is opened when nobody has it yet.
+fn Whereabouts.drawing(o: Whereabouts) -> str needs { std.sys.Fs } { o.file.clone() ?? ((try whole_path(o.places.untitled())).ok() ?? o.places.untitled()) }
+
+priv fn not_attached(o: Whereabouts) -> Failure { failure("NOT_RUNNING", "No Cutboard is running with ${o.file.clone() ?? o.socket.clone() ?? "a drawing open"}. Open it, or leave out --no-start.") }
+
+priv fn new_editor(font_path: str, now: f64) -> editor.Editor needs { std.sys.Fs, std.sys.Random } fails { Failure } {
+    let fonts = typeface.Fonts.open(font_path) catch { why => fail failure("NO_FONTS", "Could not read the fonts at $font_path: $why") }
+    let seed = std.sys.Random.bytes(8) catch { _ => [7u8].to_vec() }
+    let entropy: u64 = 1
+    for b in seed { entropy = (entropy % 0x100_0000_0000) * 256 + b.to_u64() }
+    empty_editor(move fonts, entropy, now)
+}
+
+/// One call on a drawing that nobody has open. A change is saved before this returns.
+fn call_alone(o: Whereabouts, method: str, move params: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, http.Client } fails { Failure }
+{
+    // Others may open the drawing while an errand takes its time.
+    let errand: Option<Outcome> = .None
+    if is_errand(method) {
+        let commands = Commands.new()
+        let at = commands.find(method) ?? fail unknown_method(method)
+        params = commands.list[at].accept(params)?
+        errand = .Some(carry_out(order_of(method, params)?, Workplace { places: o.places.clone(), font_path: o.font_path.clone() })?)
+    }
+    let now = wall_ms()
+    let e = new_editor(o.font_path, now)?
+    defer e.close().close()
+    let s = Session.new(o.places, o.font_path, std.sys.Process.pid().to_u64())
+    let claim = s.open_patiently(mut e, o.file, o.drawing(), now)?
+    defer claim.release()
+    let only_looks = if s.commands.find(method) is .Some(at) { s.commands.list[at].effect is .Reads } else { false }
+    let before = if only_looks { "" } else { content_hash(s.file.text(e)) }
+    let result = if move errand is .Some(outcome) { s.conclude(mut e, 1, .Ok(move outcome), params, text_if(params, "jobId") ?? "1", now)? } else {
+        s.call(mut e, Call { client: 1, method: method.clone(), params: move params }, now)?
+    }
+    s.finish_typing(mut e, now)
+    s.finish_interaction(mut e, now)
+    if !only_looks && s.file.path.is_some() && content_hash(s.file.text(e)) != before { s.file.save(s.places, e, false)? }
+    result
+}
+
+/// Holds a drawing open until another process takes it over or this one is asked to end. `opened` hears the address
+/// once others can connect, or why it can't be opened. Returns whether it was asked to end.
+fn hold_drawing(o: Whereabouts, opened: std.sync.Channel<std.Result<str, Failure>>, move signals: Option<std.sys.SignalWatcher>) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.tasks.Tasks, http.Client }
+{
+    let made = try open_door(o.places, o.socket, false, move signals)
+    match move made {
+        .Err(why) => {
+            let _ = opened.try_send(.Err(why))
+            false
+        }
+        .Ok(door) => {
+            let was_ended = provide { Quiet } {
+                scope {
+                    let work = fork { door.work() }
+                    let kept = try keep_open(o, door, opened)
+                    door.stop()
+                    work.join_ok()
+                    if kept is .Err(why) { let _ = opened.try_send(.Err(failure(why.code, why.message))) }
+                    kept.ok() ?? false
+                }
+            }
+            door.close()
+            was_ended
+        }
+    }
+}
+
+priv fn keep_open(o: Whereabouts, door: Door, opened: std.sync.Channel<std.Result<str, Failure>>) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { Failure }
+{
+    let e = new_editor(o.font_path, wall_ms())?
+    defer e.close().close()
+    let h = Host.new(o.places, o.font_path, std.sys.Process.pid().to_u64(), door.address, false)
+    let shown = try h.show(mut e, o.file, wall_ms())
+    if shown is .Err(why) {
+        h.close(mut e, wall_ms())
+        fail why
+    }
+    let _ = opened.try_send(.Ok(door.address.clone()))
+    while !h.is_released && !h.is_ending {
+        let now = wall_ms()
+        let due = h.turn(mut e, door, now) ?? (now + 60000.0)
+        h.session.requests = []
+        h.wishes = []
+        if h.is_released || h.is_ending { break }
+        if door.take(((due - now).max(1.0) * 1000000.0).to_u64()) is .Some(a) { h.meet(mut e, door, move a, wall_ms()) }
+    }
+    let was_ended = h.is_ending
+    h.close(mut e, wall_ms())
+    was_ended
+}
+
+/// The second thread of `rpc` and `mcp`: holds the drawing whenever nobody else does, so that others can join and a
+/// window can take over.
+struct Keeper {
+    o: Whereabouts
+    priv wanted: std.sync.Channel<bool>
+    priv opened: std.sync.Channel<std.Result<str, Failure>>
+}
+
+fn Keeper.new(move o: Whereabouts) -> Keeper { Keeper { o: move o, wanted: std.sync.Channel.unbounded<bool>(), opened: std.sync.Channel.unbounded<std.Result<str, Failure>>() } }
+
+/// For its own fork; ends after `Keeper.stop`.
+fn Keeper.work(k: Keeper)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.tasks.Tasks, http.Client }
+{
+    while (try k.wanted.recv()) is .Ok(_) { let _ = hold_drawing(k.o, k.opened, .None) }
+}
+
+fn Keeper.stop(k: Keeper) { k.wanted.close() }
+
+fn Keeper.close(move k: Keeper) {
+    let Keeper { wanted, opened, .. } = move k
+    std.sync.Channel.release(move wanted)
+    std.sync.Channel.release(move opened)
+}
+
+/// The connection of `rpc` and `mcp` to whoever has the drawing. It outlives them: when a window takes the drawing
+/// over, or is closed, the next call goes to who has it then.
+linear struct Link { priv wire: Option<Wire> = .None, priv is_own: bool = false, priv address: str = "" }
+
+fn Link.ask(mut l: Link, k: Keeper, method: str, params: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } fails { Failure } {
+    while true {
+        l.connect_again(k)?
+        let held = std.mem.replace<Option<Wire>>(mut l.wire, .None)
+        let .Some(wire) = move held else { fail not_attached(k.o) }
+        let answer = try wire.ask(method, params, k.o.file)
+        l.pick_up(move wire, l.is_own)
+        // It was refused before anything happened, so this is safe to repeat.
+        if answer is .Err(why) && why.code == "RELEASED" { l.hang_up() } else { return (move answer)? }
+    }
+    ""
+}
+
+/// A second connection to who has the drawing, for a call that others shouldn't wait for.
+fn Link.beside(mut l: Link, k: Keeper) -> Wire needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } fails { Failure } {
+    l.connect_again(k)?
+    Wire.open(l.address)?
+}
+
+/// Makes sure that somebody is at the other end.
+priv fn Link.connect_again(mut l: Link, k: Keeper) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } fails { Failure } {
+    let held = std.mem.replace<Option<Wire>>(mut l.wire, .None)
+    if move held is .Some(wire) {
+        if wire.is_alive() {
+            l.pick_up(move wire, l.is_own)
+            return
+        }
+        wire.close()
+    }
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    while true {
+        if k.o.reach() is .Some(wire) { l.pick_up(move wire, false); return }
+        if k.o.is_attached { fail not_attached(k.o) }
+        let _ = k.wanted.try_send(true)
+        let opened = (try k.opened.recv()).ok() ?? .Err(lost())
+        match opened {
+            .Ok(address) => { l.pick_up(Wire.open(address)?, true); return }
+            // Somebody else was faster.
+            .Err(why) => if why.code != "BUSY" && why.code != "ALREADY_RUNNING" || std.sys.Clock.now() > until { fail why }
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+priv fn Link.pick_up(mut l: Link, move wire: Wire, is_own: bool) needs { std.sys.Net } {
+    l.hang_up()
+    l.address = wire.address.clone()
+    let old = std.mem.replace<Option<Wire>>(mut l.wire, .Some(move wire))
+    if move old is .Some(w) { w.close() }
+    l.is_own = is_own
+}
+
+priv fn Link.hang_up(mut l: Link) needs { std.sys.Net } {
+    let old = std.mem.replace<Option<Wire>>(mut l.wire, .None)
+    if move old is .Some(w) { w.close() }
+    l.is_own = false
+}
+
+/// Saves the drawing if this process has it, and ends the connection.
+fn Link.close(move l: Link) needs { std.sys.Net } {
+    let Link { wire, is_own, .. } = move l
+    if move wire is .Some(w) {
+        if is_own { let _ = try w.ask("hand_over", "{}") }
+        w.close()
+    }
+}

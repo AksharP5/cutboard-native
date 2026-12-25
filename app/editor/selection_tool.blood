@@ -1,0 +1,288 @@
+/// The selection tool, and the selecting that the lasso shares with it: what a press selects, what a click does, and
+/// the handles of the selection. Port of `components/App.selectionTool.ts`; dragging is in `selection_drag.blood`,
+/// resizing and cropping in `selection_resize.blood`.
+namespace editor
+
+/// A handle of the selection. `element` is missing when the handle is of a box around several.
+@derive(Copy)
+pub struct HandleHit { pub element: Option<u64>, pub handle: shape.TransformHandle }
+
+/// `handleSelectionOnPointerDown`. `true` when the press is completely handled.
+priv fn selection_pointer_down(mut e: Editor, mut p: Press, event: Pointer, was_selected: Set<str>) -> bool {
+    if !model.is_selection_like_tool(e.state.active_tool.ty) { return false }
+    if hit_edited_element(mut e, mut p) { return false }
+    let selected = e.selection()
+    if e.get_transform_handle_at(selected, p.origin, event.device) is .Some(grabbed) {
+        grab_handle(mut e, mut p, event, selected, grabbed)
+        return false
+    }
+
+    let line: Option<str> = .None
+    let is_editing_line = false
+    if e.state.selected_linear_element is .Some(editor) {
+        line = .Some(editor.element_id.clone())
+        is_editing_line = editor.is_editing
+    }
+    if line.is_some() {
+        let pressed = linear_editor_pointer_down(mut e, mut p, event)
+        if pressed.hit_element is .Some(id) { p.hit.element = .Some(id.clone()) }
+        p.hit.arrow_label = pressed.hit_bound_text
+        if pressed.done is .Some(done) { return done }
+    }
+
+    let hits = e.get_elements_at_position(p.origin, HitOptions { include_locked: true })
+    let unlocked = [i for i in hits if !e.scene.elements[i].locked]
+    let top = e.pick_hit(p.origin, hits)
+    if top is .Some(i) {
+        if !is_id(e.state.active_locked_id, e.scene.elements[i].id) { e.state.active_locked_id = .None }
+    } else {
+        e.state.active_locked_id = .None
+    }
+    let is_covered = if top is .Some(i) {
+        e.scene.elements[i].locked && !unlocked.any({ u => was_selected.contains(e.scene.elements[u].id) })
+    } else {
+        false
+    }
+    if is_covered {
+        p.hit.element = .None
+    } else if p.hit.element.is_none() {
+        if e.pick_hit(p.origin, unlocked) is .Some(i) { p.hit.element = .Some(e.scene.elements[i].id.clone()) }
+    }
+
+    e.links.hit = get_element_link_at_position(e, p.origin, top)
+    if e.links.hit.is_some() { return true }
+    if e.state.cropping_element_id.is_some() && p.hit.element != e.state.cropping_element_id { e.finish_image_cropping() }
+    let hit = e.find(p.hit.element)
+    if hit is .Some(_) { if get_element_link_at_position(e, p.origin, hit).is_some() { return false } }
+
+    p.hit.all = [e.scene.elements[i].id.clone() for i in unlocked]
+    if e.get_selection_cycle_target(event.mods, unlocked) is .Some(i) {
+        // Selected on release, or duplicated by an alt-drag.
+        p.hit.cycle_target = .Some(e.scene.elements[i].id.clone())
+        e.state.previous_selected_element_ids = was_selected.clone()
+        return false
+    }
+
+    let some_hit_is_selected = p.hit.all.any({ id => was_selected.contains(id) })
+        || (if p.hit.element is .Some(id) { was_selected.contains(id) } else { false })
+    let is_another = p.hit.element.is_some() && p.hit.element != line
+    if (hit.is_none() || !some_hit_is_selected) && !event.mods.shift && !p.hit.common_bounding_box && (!is_editing_line || is_another) {
+        e.clear_selection_for(hit)
+    }
+
+    if is_editing_line {
+        e.state.selected_element_ids.clear()
+        if e.state.selected_linear_element is .Some(editor) { e.state.selected_element_ids.insert(editor.element_id.clone()) }
+        let stays = p.hit.element.is_some() && !is_another
+        if std.mem.take(mut e.state.selected_linear_element) is .Some(editor) {
+            editor.is_editing = stays
+            e.state.selected_linear_element = .Some(move editor)
+        }
+        e.state.previous_selected_element_ids = was_selected.clone()
+        return false
+    }
+    let .Some(i) = hit else {
+        e.state.previous_selected_element_ids = was_selected.clone()
+        return false
+    }
+    let id = e.scene.elements[i].id.clone()
+    let was_hit_selected = was_selected.contains(id)
+    if event.mods.command() {
+        if event.mods.alt {
+            if e.is_linking() { e.state.open_dialog = .None }
+            lasso_start(mut e, p.origin, event.mods.shift)
+            e.set_active_tool(.Lasso, ToolChoice { from_selection: true })
+            return false
+        }
+        if !was_hit_selected { p.hit.was_added_to_selection = true }
+        e.state.previous_selected_element_ids = was_selected.clone()
+        e.select([i], SelectOptions { deep: true })
+        return false
+    }
+    if !was_hit_selected {
+        if e.state.editing_group_id is .Some(group) {
+            if !shape.is_element_in_group(e.scene.elements[i], group) { e.clear_selection() }
+        }
+        if !some_hit_is_selected && !p.hit.common_bounding_box {
+            e.add_to_selection([i])
+            p.hit.was_added_to_selection = true
+        }
+    }
+    e.state.previous_selected_element_ids = was_selected.clone()
+    false
+}
+
+priv fn grab_handle(mut e: Editor, mut p: Press, event: Pointer, selected: [u64], grabbed: HandleHit) {
+    if grabbed.element is .Some(i) && e.state.cropping_element_id.is_none() {
+        e.state.resizing_element = .Some(e.scene.elements[i].id.clone())
+    }
+    p.resize.handle = .Some(grabbed.handle)
+    p.resize.is_resizing = true
+    p.resize.offset = shape.get_resize_offset_xy(.Some(grabbed.handle), e.scene, selected, p.origin)
+    // Undoing can leave another image being cropped than the one that is selected.
+    p.originals = .Some(if e.find(e.state.cropping_element_id) is .Some(i) { shape.Originals.of(e.scene, [i]) } else { shape.Originals.of(e.scene, selected) })
+    if selected.len() == 1 {
+        let x = e.scene.elements[selected[0]]
+        if x.is_linear() && x.points.len() == 2 { p.resize.arrow_direction = shape.get_resize_arrow_direction(.Some(grabbed.handle), x) }
+    }
+    if grabbed.handle is .Rotation { return }
+    let hits = e.get_elements_at_position(p.origin)
+    if e.get_selection_cycle_target(event.mods, hits) is .Some(i) { p.hit.cycle_target = .Some(e.scene.elements[i].id.clone()) }
+}
+
+/// The position of a live element.
+pub fn Editor.find(e: Editor, id: Option<str>) -> Option<u64> {
+    let .Some(name) = id else { return .None }
+    let .Some(i) = e.scene.position(name) else { return .None }
+    if e.scene.elements[i].is_deleted { .None } else { .Some(i) }
+}
+
+/// `clearSelection`: goes on editing the group that `hit` is in.
+priv fn Editor.clear_selection_for(mut e: Editor, hit: Option<u64>) {
+    let stays = if e.state.editing_group_id is .Some(group) && hit is .Some(i) {
+        shape.is_element_in_group(e.scene.elements[i], group)
+    } else {
+        false
+    }
+    if !stays { e.state.editing_group_id = .None }
+    e.state.selected_element_ids.clear()
+    e.state.selected_group_ids.clear()
+    e.state.active_embeddable = .None
+    e.state.selected_linear_element = .None
+}
+
+/// `getTransformHandleAt`: the handle of the selection at the point. A line whose points are edited or hovered has
+/// none, nor do elbow arrows, lines of two points, the text being edited, and anything while a link is made.
+pub fn Editor.get_transform_handle_at(mut e: Editor, selected: [u64], p: geo.Point, device: model.PointerType) -> Option<HandleHit> {
+    if selected.is_empty() || e.is_linking() { return .None }
+    if selected.len() > 1 {
+        let b = e.common_bounds(selected)
+        let .Some(handle) = shape.get_transform_handle_type_from_coords(b, p, e.state.zoom, device) else { return .None }
+        return .Some(HandleHit { element: .None, handle })
+    }
+    let x = e.scene.elements[selected[0]]
+    if e.state.selected_linear_element is .Some(editor) { if editor.is_editing || editor.hover_point_index.is_some() { return .None } }
+    if x.is_elbow_arrow() || is_id(e.state.editing_text_element, x.id) { return .None }
+    if x.is_linear() && (e.ui.is_mobile_device || x.points.len() == 2) { return .None }
+    let .Some(grabbed) = shape.get_element_with_transform_handle_type(e.scene, selected, e.state, p, e.state.zoom, device) else { return .None }
+    .Some(HandleHit { element: .Some(grabbed.element), handle: grabbed.handle })
+}
+
+/// `handleSelectionOnPointerUp`: what a click does, one that did not drag. `was_resizing` is from before the release.
+/// `true` when the release is completely handled.
+priv fn selection_pointer_up(mut e: Editor, p: Press, event: Pointer, was_resizing: bool, was_dragging_point: bool) -> bool {
+    if e.state.context_menu.is_some() { return false }
+    let is_click = !p.drag.has_occurred
+    let is_lasso = e.state.active_tool.ty is .Lasso
+    let is_editing_line = false
+    if e.state.selected_linear_element is .Some(editor) {
+        is_editing_line = editor.is_editing
+    }
+    let hit = e.find(p.hit.element)
+
+    if is_click && !was_resizing {
+        if e.find(p.hit.cycle_target) is .Some(target) {
+            e.select([target])
+            return false
+        }
+    }
+
+    if hit is .Some(i) && is_click && !p.hit.was_added_to_selection && (!is_editing_line || !p.box_selected) && !is_lasso {
+        let id = e.scene.elements[i].id.clone()
+        if !event.mods.shift || is_editing_line || is_id(e.state.cropping_element_id, id) {
+            e.select([i])
+        } else if e.is_selected(id) {
+            let is_in_group = shape.is_selected_via_group(e.scene.elements[i], e.state.editing_group_id, e.state.selected_group_ids)
+            if is_in_group || !was_dragging_point { e.remove_from_selection([i]) }
+        } else if e.scene.elements[i].frame_id is .Some(frame) && e.is_selected(frame) {
+            e.swap_frame_for_child(i)
+        } else {
+            e.state.selected_element_ids.insert(move id)
+        }
+    }
+
+    // What was pressed is gone since, like a line that was left with one point: clicking it selects nothing.
+    if hit.is_none() && p.hit.element.is_some() && is_click && !p.hit.was_added_to_selection && !(is_editing_line && p.box_selected) && !is_lasso {
+        e.select([])
+        is_editing_line = false
+    }
+
+    // The move that pulls a new point out of a line is no drag yet, but no click either.
+    if is_lasso || !is_click || was_resizing || p.hit.pulled_midpoint { return false }
+    if hit is .Some(i) { if e.scene.elements[i].is_elbow_arrow() { return false } }
+    let hits_only_box = if hit is .Some(i) {
+        let threshold = e.get_element_hit_threshold(i)
+        let name = e.frame_name_bounds(i, p.origin)
+        shape.hit_element_bounding_box_only(p.origin, e.scene.elements[i], e.scene, threshold, name)
+    } else {
+        p.hit.common_bounding_box
+    }
+    if !hits_only_box { return false }
+    if is_editing_line { let _ = perform(mut e, .Do(.ToggleLinearEditor), .Ui) } else { e.clear_selection() }
+    e.set_cursor(.Auto)
+    true
+}
+
+/// A shift-click on the child of a selected frame selects the child instead of the frame.
+priv fn Editor.swap_frame_for_child(mut e: Editor, i: u64) {
+    let ids = e.state.selected_element_ids.clone()
+    ids.insert(e.scene.elements[i].id.clone())
+    let frame = e.scene.elements[i].frame_id ?? ""
+    ids.remove(frame)
+    if e.scene.get_any(frame) is .Some(x) {
+        for other in e.scene.elements {
+            if !other.is_deleted && other.group_ids.any({ g => x.group_ids.contains(g) }) { ids.remove(other.id) }
+        }
+    }
+    let next = select_groups_for_selected_elements(e.scene, move ids, e.state.editing_group_id.clone())
+    let shows_link = (e.scene.elements[i].link ?? "") != "" || e.scene.elements[i].ty is .Embeddable
+    let Selection { ids: selected, groups, editing_group } = move next
+    e.state.selected_element_ids = move selected
+    e.state.selected_group_ids = move groups
+    e.state.editing_group_id = move editing_group
+    e.state.show_hyperlink_popup = if shows_link { .Info } else { .Hidden }
+}
+
+/// `getSelectableUnit`: what a click on the element would select: its group, or itself.
+priv fn selectable_unit(x: model.Element, editing_group: Option<str>) -> view str {
+    group_to_select(x.group_ids.view_of(), editing_group) ?? x.id
+}
+
+/// `getCyclableSelectedUnit`: the one unit that is selected, if an alt-click may move on from it.
+priv fn Editor.cyclable_selected_unit(mut e: Editor) -> Option<str> {
+    if e.state.cropping_element_id.is_some() { return .None }
+    if e.state.selected_linear_element is .Some(editor) { if editor.is_editing { return .None } }
+    let unit: Option<str> = .None
+    for i in e.selection() {
+        let next = selectable_unit(e.scene.elements[i], e.state.editing_group_id)
+        if unit is .Some(first) {
+            if first != next { return .None }
+        } else {
+            unit = .Some(next.to_owned())
+        }
+    }
+    unit
+}
+
+/// `canCycleSelection`, for hints.
+pub fn Editor.can_cycle_selection(mut e: Editor) -> bool { e.cyclable_selected_unit().is_some() }
+
+/// `getSelectionCycleTarget`: what an alt-click selects: the unit just below the selected one among `hits`, or again
+/// the topmost. Inside of an edited group only its elements count.
+priv fn Editor.get_selection_cycle_target(mut e: Editor, mods: Mods, hits: [u64]) -> Option<u64> {
+    if !mods.alt || mods.command() || mods.shift { return .None }
+    let .Some(selected) = e.cyclable_selected_unit() else { return .None }
+    let units: Vec<u64> = []
+    let selected_at: Option<u64> = .None
+    for n in 0..hits.len() {
+        let i = hits[hits.len() - 1 - n]
+        let x = e.scene.elements[i]
+        if e.state.editing_group_id is .Some(group) { if !shape.is_element_in_group(x, group) { continue } }
+        let unit = selectable_unit(x, e.state.editing_group_id)
+        if units.any({ u => selectable_unit(e.scene.elements[u], e.state.editing_group_id) == unit }) { continue }
+        if unit == selected { selected_at = .Some(units.len()) }
+        units.push(i)
+    }
+    let .Some(at) = selected_at else { return .None }
+    .Some(units[(at + 1) % units.len()])
+}

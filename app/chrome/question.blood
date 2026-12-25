@@ -1,0 +1,60 @@
+/// Questions the window has about files. It asks with `Chrome.ask`, one at a time, and looks for the answer with
+/// `Chrome.take_choice` after every event.
+namespace chrome
+
+pub enum Question {
+    /// Another drawing takes the place of this one, which has changes that no file has.
+    ReplaceDrawing
+    /// A file with this name is already there.
+    OverwriteFile { name: str }
+    /// Another program changed the file since it was opened.
+    FileChanged { name: str }
+    /// The drawing has changes that its file doesn't have, and is about to go away.
+    Unsaved { name: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Choice {
+    /// Go on: replace, or leave the changes behind.
+    Yes
+    /// Save first. Only `Unsaved` offers it.
+    Save
+    No
+}
+
+pub fn Chrome.ask(mut c: Chrome, question: Question) {
+    c.parts.question = .Some(question.clone())
+    c.parts.choice = .None
+    c.is_behind = true
+}
+
+pub fn Chrome.take_choice(mut c: Chrome) -> Option<Choice> { std.mem.take(mut c.parts.choice) }
+
+fn describe_question(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let question = p.question.clone() ?? return
+    let choice: Option<Choice> = match question {
+        .ReplaceDrawing => match load_dialog(mut p, mut e, mut ui) { .Waiting => .None, .Yes => .Some(.Yes), .No => .Some(.No) }
+        .OverwriteFile { name } => file_dialog(p, "app.overwrite", name, false, mut ui)
+        .FileChanged { name } => file_dialog(p, "app.fileChanged", name, false, mut ui)
+        .Unsaved { name } => file_dialog(p, "app.unsaved", name, true, mut ui)
+    }
+    if choice.is_none() { return }
+    p.question = .None
+    p.choice = choice
+    ui.invalidate()
+}
+
+/// `words` begins the keys of the title, the text and the button that goes on.
+priv fn file_dialog(p: Parts, words: str, name: str, can_save: bool, mut ui: widget.Ui) -> Option<Choice> {
+    let choice: Option<Choice> = .None
+    let stays = show_dialog(p, t_with(p.lang, "$words.title", [("name", name.clone())]), .Small, mut ui) { ui =>
+        ui.text(p.t("$words.text"), size: 16.0, line: 21.0, wrap: true)
+        ui.block(h: .Px(16.0))
+        ui.dialog_buttons { ui =>
+            if ui.button(p.t("buttons.cancel"), skin: .Action(.None), autofocus: !can_save) { choice = .Some(.No) }
+            if ui.button(p.t("$words.yes"), skin: .Action(.Some(.Danger))) { choice = .Some(.Yes) }
+            if can_save && ui.button(p.t("app.save"), skin: .Action(.Some(.Primary)), autofocus: true) { choice = .Some(.Save) }
+        }
+    }
+    if stays { choice } else { .Some(.No) }
+}

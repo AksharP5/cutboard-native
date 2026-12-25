@@ -1,0 +1,33 @@
+namespace widget
+
+/// The largest difference between two color channels of a pixel.
+priv fn most_colorful(pixels: raster.Pixels) -> u8 {
+    let most: u8 = 0
+    for i in 0..pixels.data.len() / 4 {
+        let (r, g, b) = (pixels.data[4 * i], pixels.data[4 * i + 1], pixels.data[4 * i + 2])
+        most = std.num.max(most, std.num.max(r, std.num.max(g, b)) - std.num.min(r, std.num.min(g, b)))
+    }
+    most
+}
+
+test "emojis have their colors once their font is found" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
+        defer fonts.close()
+        let finder = typeface.FontFinder.new(["app/typeface/fixtures/color/NotoColorEmoji.ttf"], .None)
+        let ui = Ui.new()
+        let screen = Screen { w: 100.0, h: 40.0 }
+        let renderer = raster.Renderer.new()
+        let pixels = raster.Pixels.new(100, 40)
+        ui.frame(screen, 0.0, mut fonts) { ui => ui.text("Hi \u{1F600}", TextStyle { size: 20.0 }) }
+        let _ = ui.take_damage()
+        shoot(mut ui, mut fonts, mut renderer, mut pixels, everything(ui))
+        assert most_colorful(pixels) < 40
+        assert fonts.needs_system() && fonts.load_missing(mut finder)
+        ui.fonts_changed()
+        assert ui.is_stale()
+        ui.frame(screen, 1.0, mut fonts) { ui => ui.text("Hi \u{1F600}", TextStyle { size: 20.0 }) }
+        shoot(mut ui, mut fonts, mut renderer, mut pixels, ui.take_damage())
+        assert most_colorful(pixels) > 150
+    }
+}

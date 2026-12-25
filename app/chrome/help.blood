@@ -1,0 +1,186 @@
+/// The help dialog: every shortcut, for the system it runs on. Port of `components/HelpDialog.tsx`, without its links
+/// to upstream's own pages.
+namespace chrome
+
+pub struct HelpState {}
+
+fn describe_help(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    if !(e.state.open_dialog is .Some(.Help)) { return }
+    if !show_dialog(p, p.t("helpDialog.title"), .Width(960.0), mut ui, { ui => describe_shortcuts(p, mut ui) }) {
+        e.state.open_dialog = .None
+        p.commit(mut e)
+    }
+}
+
+priv fn describe_shortcuts(p: Parts, mut ui: widget.Ui) {
+    ui.text(p.t("helpDialog.shortcuts"), size: 18.0, weight: .Bold, line: 23.0, role: .Heading)
+    ui.block(h: .Px(24.0))
+    if ui.screen().w < 1024.0 {
+        ui.column(w: .Fill, gap: 32.0) { ui =>
+            describe_tools(p, mut ui)
+            describe_view(p, mut ui)
+            describe_editor(p, mut ui)
+        }
+        return
+    }
+    ui.row(w: .Fill, gap: 24.0, align: .Start) { ui =>
+        ui.column(w: .Px(0.0), grow: 1.0, gap: 32.0) { ui =>
+            describe_tools(p, mut ui)
+            describe_view(p, mut ui)
+        }
+        ui.column(w: .Px(0.0), grow: 1.0) { ui => describe_editor(p, mut ui) }
+    }
+}
+
+/// `ShortcutIsland`
+priv fn shortcut_table(p: Parts, title: str, rows: [ShortcutRow], mut ui: widget.Ui) {
+    let line = ui.theme.dialog_border
+    ui.column(w: .Fill, role: .Group, name: title.clone()) { ui =>
+        ui.text(title, size: 16.0, weight: .Bold, line: 21.0, role: .Heading)
+        ui.block(h: .Px(10.0))
+        let frame = widget.Style { base: widget.Look { border: line }, border_width: 1.0, radii: raster.Radii.all(8.0) }
+        ui.column(w: .Fill, style: .Some(frame)) { ui =>
+            for i in 0..rows.len() {
+                shortcut_row(p, rows[i], mut ui)
+                if i + 1 < rows.len() { ui.block(w: .Fill, h: .Px(1.0), style: .Some(widget.Style.fill(line, 0.0))) }
+            }
+        }
+    }
+}
+
+/// What to press for something. Any of `keys` does it, unless they follow each other. Keys are written as in
+/// `ActionName.shortcut`; `click`, `drag` and `double-click` stand for the words of the language.
+priv struct ShortcutRow { label: str, keys: Vec<str>, is_sequence: bool = false }
+
+priv fn shortcut_row(p: Parts, row: ShortcutRow, mut ui: widget.Ui) {
+    // On a phone, long keys go on in the next line before they leave no room for a word of the label.
+    let most = if p.device.is_phone() { ui.screen().w - 178.0 } else { std.f64.INFINITY }
+    ui.row(w: .Fill, pad: widget.Pad.xy(12.0, 6.0), gap: 8.0, justify: .Between) { ui =>
+        ui.text(p.t(row.label), size: 14.0, line: 18.0, wrap: true)
+        ui.row(gap: 4.0, line_gap: 4.0, wrap: true, max_w: most, justify: .End) { ui =>
+            for i in 0..row.keys.len() {
+                if i > 0 && !row.is_sequence { ui.text(p.t("helpDialog.or"), size: 14.0, line: 18.0) }
+                ui.kbd(p.key_words(row.keys[i]))
+            }
+        }
+    }
+}
+
+priv fn Parts.key_words(p: Parts, keys: str) -> str {
+    let out = ""
+    for part in keys.split("+") {
+        if out.len() > 0 { out.push("+") }
+        match part {
+            "click" => out.push(p.t("helpDialog.click"))
+            "drag" => out.push(p.t("helpDialog.drag"))
+            "double-click" => out.push(p.t("helpDialog.doubleClick"))
+            _ => out.push(p.keys(part))
+        }
+    }
+    out
+}
+
+priv fn row(label: str, move keys: Vec<str>) -> ShortcutRow { ShortcutRow { label: label.clone(), keys } }
+
+/// One that an action has, so that it is not written twice.
+priv fn row_of(label: str, name: editor.ActionName) -> ShortcutRow { row(label, [name.shortcut()]) }
+
+priv fn describe_tools(p: Parts, mut ui: widget.Ui) {
+    shortcut_table(p, p.t("helpDialog.tools"), [
+        row("toolBar.hand", ["H"])
+        row("toolBar.selection", ["V", "1"])
+        row("toolBar.rectangle", ["R", "2"])
+        row("toolBar.diamond", ["D", "3"])
+        row("toolBar.ellipse", ["O", "4"])
+        row("toolBar.arrow", ["A", "5"])
+        row("toolBar.line", ["L", "6"])
+        row("toolBar.freedraw", ["P", "7"])
+        row("toolBar.text", ["T", "8"])
+        row("toolBar.stickynote", ["N"])
+        row("toolBar.image", ["9"])
+        row("toolBar.eraser", ["E", "0"])
+        row("toolBar.frame", ["F"])
+        row("toolBar.laser", ["K"])
+        row("toolBar.bucketfill", ["B"])
+        row("labels.eyeDropper", ["I", "Shift+S", "Shift+G"])
+        row("helpDialog.editLineArrowPoints", ["CtrlOrCmd+Enter"])
+        row("helpDialog.editText", ["Enter"])
+        row("helpDialog.textNewLine", ["Enter", "Shift+Enter"])
+        row("helpDialog.textFinish", ["Esc", "CtrlOrCmd+Enter"])
+        ShortcutRow { label: "helpDialog.curvedArrow", keys: ["A", "click", "click", "click"], is_sequence: true }
+        ShortcutRow { label: "helpDialog.curvedLine", keys: ["L", "click", "click", "click"], is_sequence: true }
+        row("helpDialog.cropStart", ["double-click", "Enter"])
+        row("helpDialog.cropFinish", ["Enter", "Escape"])
+        row("toolBar.lock", ["Q"])
+        row("helpDialog.preventBinding", ["CtrlOrCmd"])
+        row_of("toolBar.link", .Hyperlink)
+        row("toolBar.convertElementType", ["Tab", "Shift+Tab"])
+    ], mut ui)
+}
+
+priv fn describe_view(p: Parts, mut ui: widget.Ui) {
+    shortcut_table(p, p.t("helpDialog.view"), [
+        row_of("buttons.zoomIn", .ZoomIn)
+        row_of("buttons.zoomOut", .ZoomOut)
+        row_of("buttons.resetZoom", .ResetZoom)
+        row_of("helpDialog.zoomToFit", .ZoomToFit)
+        row_of("helpDialog.zoomToSelection", .ZoomToFitSelectionInViewport)
+        row("helpDialog.movePageUpDown", ["PgUp/PgDn"])
+        row("helpDialog.movePageLeftRight", ["Shift+PgUp/PgDn"])
+        row_of("buttons.zenMode", .ZenMode)
+        row_of("buttons.objectsSnapMode", .ObjectsSnapMode)
+        row_of("labels.toggleGrid", .GridMode)
+        row_of("labels.viewMode", .ViewMode)
+        row("labels.toggleTheme", ["Alt+Shift+D"])
+        row_of("stats.fullTitle", .Stats)
+        row_of("search.title", .SearchMenu)
+        row("commandPalette.title", [editor.ActionName.CommandPalette.shortcut(), "CtrlOrCmd+Shift+P"])
+    ], mut ui)
+}
+
+priv fn describe_editor(p: Parts, mut ui: widget.Ui) {
+    let redo: Vec<str> = if IS_WINDOWS { ["CtrlOrCmd+Y", "CtrlOrCmd+Shift+Z"] } else { ["CtrlOrCmd+Shift+Z"] }
+    shortcut_table(p, p.t("helpDialog.editor"), [
+        row("helpDialog.createFlowchart", ["CtrlOrCmd+Arrow Key"])
+        row("helpDialog.navigateFlowchart", ["Alt+Arrow Key"])
+        row("labels.moveCanvas", ["Space+drag", "Wheel+drag"])
+        row_of("buttons.clearReset", .ClearCanvas)
+        row_of("labels.delete", .DeleteSelectedElements)
+        row_of("labels.cut", .Cut)
+        row_of("labels.copy", .Copy)
+        row_of("labels.paste", .Paste)
+        row("labels.pasteAsPlaintext", ["CtrlOrCmd+Shift+V"])
+        row_of("labels.selectAll", .SelectAll)
+        row("labels.multiSelect", ["Shift+click"])
+        row("helpDialog.deepSelect", ["CtrlOrCmd+click"])
+        row("helpDialog.deepBoxSelect", ["CtrlOrCmd+drag"])
+        row_of("labels.copyAsPng", .CopyAsPng)
+        row_of("labels.copyStyles", .CopyStyles)
+        row_of("labels.pasteStyles", .PasteStyles)
+        row_of("labels.sendToBack", .SendToBack)
+        row_of("labels.bringToFront", .BringToFront)
+        row_of("labels.sendBackward", .SendBackward)
+        row_of("labels.bringForward", .BringForward)
+        row_of("labels.alignTop", .AlignTop)
+        row_of("labels.alignBottom", .AlignBottom)
+        row_of("labels.alignLeft", .AlignLeft)
+        row_of("labels.alignRight", .AlignRight)
+        row("labels.duplicateSelection", [editor.ActionName.DuplicateSelection.shortcut(), "Alt+drag"])
+        row_of("helpDialog.toggleElementLock", .ToggleElementLock)
+        row("buttons.undo", ["CtrlOrCmd+Z"])
+        row("buttons.redo", redo)
+        row_of("labels.group", .Group)
+        row_of("labels.ungroup", .Ungroup)
+        row_of("labels.toggleWrap", .ToggleWrap)
+        row_of("labels.toggleAutoResize", .AutoResize)
+        row_of("labels.flipHorizontal", .FlipHorizontal)
+        row_of("labels.flipVertical", .FlipVertical)
+        row("labels.showStroke", ["S"])
+        row("labels.showBackground", ["G"])
+        row("labels.showFonts", ["Shift+F"])
+        row("labels.decreaseFontSize", ["CtrlOrCmd+Shift+<"])
+        row("labels.increaseFontSize", ["CtrlOrCmd+Shift+>"])
+    ], mut ui)
+}
+
+priv const IS_WINDOWS: bool = std.os.target() is .Windows

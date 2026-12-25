@@ -1,0 +1,272 @@
+/// What the command palette offers: the actions of the editor, the tools, and what is neither. Port of the lists in
+/// `components/CommandPalette/CommandPalette.tsx`, without what upstream offers for its website.
+namespace chrome
+
+/// Where a command is listed, in the order of the palette.
+@derive(Copy, Eq, Show)
+enum Category { App, Export, Editor, Tools, Elements, Library }
+
+/// Upstream has these in English only.
+fn category_name(c: Category) -> str {
+    match c {
+        .App => "App"
+        .Export => "Export"
+        .Editor => "Editor"
+        .Tools => "Tools"
+        .Elements => "Elements"
+        .Library => "Library"
+    }
+}
+
+/// What a command does.
+@derive(Copy, Eq)
+enum Deed {
+    Run(editor.ActionName)
+    /// "Zoom to selection" without a selection, which fits everything and also zooms in past 100%.
+    FitEnlarged
+    ConfirmClear
+    ExportImage
+    Library
+    Search
+    Assets
+    Pages
+    NewProject
+    OpenProject
+    Popup(model.Popup)
+    CanvasBackground
+    Choose(model.ToolType)
+    Lock
+    Mermaid
+    /// Puts an item of the library on the canvas, which is known by a hash of its id.
+    Insert(u64)
+}
+
+struct Command {
+    label: str
+    icon: widget.Icon
+    category: Category
+    shortcut: str
+    /// The label and the keywords, as they are searched.
+    haystack: str
+    deed: Deed
+}
+
+priv const EXPORT_ACTIONS: [editor.ActionName; 5] = [.LoadScene, .SaveToActiveFile, .SaveFileToDisk, .CopyAsPng, .CopyAsSvg]
+
+priv const EDITOR_ACTIONS: [editor.ActionName; 6] = [.Undo, .Redo, .ZoomIn, .ZoomOut, .ResetZoom, .ZoomToFit]
+
+priv const VIEW_ACTIONS: [editor.ActionName; 11] = [
+    .ZenMode, .ViewMode, .GridMode, .Minimap, .ObjectsSnapMode, .ShowHints, .ToggleShortcuts, .SelectAll, .ToggleElementLock
+    .UnlockAllElements, .Stats
+]
+
+/// Those that act on the selection.
+priv const ELEMENT_ACTIONS: [editor.ActionName; 43] = [
+    .Group, .Ungroup, .Cut, .Copy, .DeleteSelectedElements, .WrapSelectionInFrame, .ToggleWrap, .CopyStyles, .PasteStyles
+    .BringToFront, .BringForward, .SendBackward, .SendToBack, .AlignTop, .AlignBottom, .AlignLeft, .AlignRight
+    .AlignVerticallyCentered, .AlignHorizontallyCentered, .DuplicateSelection, .FlipHorizontal, .FlipVertical
+    .ZoomToFitSelection, .ZoomToFitSelectionInViewport, .IncreaseFontSize, .DecreaseFontSize, .ToggleLinearEditor, .CropEditor
+    .TogglePolygon, .ConvertToPieSlice, .Hyperlink, .CopyElementLink, .LinkToElement, .DistributeHorizontally
+    .DistributeVertically, .AddToLibrary, .SelectAllElementsInFrame, .RemoveAllElementsFromFrame, .WrapTextInContainer
+    .BindText, .UnbindText, .CopyText, .ToggleShapeSwitch
+]
+
+/// In the order of `TOOLS`.
+priv const TOOL_ORDER: [model.ToolType; 18] = [
+    .Hand, .Selection, .Rectangle, .Diamond, .Ellipse, .Arrow, .Line, .Freedraw, .Text, .StickyNote, .Image, .Eraser, .Frame
+    .Autoshape, .Embeddable, .Laser, .BucketFill, .Lasso
+]
+
+/// Every command, in the order of the palette. Which of them apply is for `is_command_available`.
+fn Parts.commands(p: Parts, mut e: editor.Editor) -> Vec<Command> {
+    let out: Vec<Command> = []
+    out.push(p.action_command(mut e, .ToggleTheme, .App))
+    out.push(command(p.t("toolBar.library"), widget.Icon.Library, .App, "", "", .Library))
+    out.push(command(p.t("search.title"), widget.Icon.Search, .App, "", "", .Search))
+    out.push(command(p.t("app.assets"), widget.Icon.Image, .App, "", "logos images icons pictures find web", .Assets))
+    out.push(command(p.t("app.pages"), widget.Icon.Load, .App, "", "project folder drawings files", .Pages))
+    out.push(command(p.t("app.project.new"), widget.Icon.Plus, .App, "", "folder pages", .NewProject))
+    out.push(command(p.t("app.project.open"), widget.Icon.Load, .App, "", "folder pages", .OpenProject))
+
+    out.push(command(p.t("buttons.exportImage"), widget.Icon.ExportImage, .Export, p.keys("CtrlOrCmd+Shift+E"), "export image png jpeg svg clipboard picture", .ExportImage))
+    for name in EXPORT_ACTIONS { out.push(p.action_command(mut e, name, .Export)) }
+
+    for name in EDITOR_ACTIONS { out.push(p.action_command(mut e, name, .Editor)) }
+    out.push(command(p.t("labels.zoomToFitEnlarge"), widget.Icon.ZoomArea, .Editor, p.shortcut(.ZoomToFitSelection), "", .FitEnlarged))
+    for name in VIEW_ACTIONS { out.push(p.action_command(mut e, name, .Editor)) }
+    out.push(command(p.t("labels.clearCanvas"), widget.Icon.Trash, .Editor, p.shortcut(.ClearCanvas), "delete destroy", .ConfirmClear))
+    out.push(command(p.t("labels.canvasBackground"), widget.Icon.BucketFill, .Editor, "", "color", .CanvasBackground))
+
+    for ty in TOOL_ORDER {
+        let tool = Tool.of(ty)
+        out.push(command(p.t(tool.name), tool.icon, .Tools, tool.key(), "toolbar", .Choose(ty)))
+    }
+    let lock = if e.state.active_tool.locked { widget.Icon.Locked } else { widget.Icon.Unlocked }
+    out.push(command(p.t("toolBar.lock"), lock, .Tools, "Q", "", .Lock))
+    out.push(command("${p.t("toolBar.mermaidToExcalidraw")}...", widget.Icon.MermaidLogo, .Tools, "", "", .Mermaid))
+
+    for name in ELEMENT_ACTIONS { out.push(p.action_command(mut e, name, .Elements)) }
+    out.push(command(p.t("labels.changeStroke"), widget.Icon.BucketFill, .Elements, "", "color outline", .Popup(.ElementStroke)))
+    out.push(command(p.t("labels.changeBackground"), widget.Icon.BucketFill, .Elements, "", "color fill", .Popup(.ElementBackground)))
+    for item in e.library {
+        let name = item.name ?? ""
+        if !name.is_empty() { out.push(command(name.clone(), widget.Icon.Library, .Library, "", "", .Insert(item_hash(item)))) }
+    }
+    out
+}
+
+priv fn command(move label: str, icon: widget.Icon, category: Category, shortcut: str, words: str, deed: Deed) -> Command {
+    let name = deburr(std.text.lower(label))
+    // An item of the library has only its name, so that typing all of it puts it first.
+    let haystack = if category is .Library { name } else { "$name $words" }
+    Command { label, icon, category, shortcut: shortcut.clone(), haystack, deed }
+}
+
+priv fn Parts.action_command(p: Parts, mut e: editor.Editor, name: editor.ActionName, category: Category) -> Command {
+    let label = match name {
+        // Without the selection of a context menu, "Add to library" is vague.
+        .AddToLibrary => p.t("labels.addSelectionToLibrary")
+        _ => p.t(e.action_label(name))
+    }
+    let icon = match name {
+        .ToggleTheme => if e.state.theme is .Dark { widget.Icon.Sun } else { widget.Icon.Moon }
+        .ToggleElementLock => if editor.should_lock(mut e) { widget.Icon.Locked } else { widget.Icon.Unlocked }
+        _ => action_icon(name)
+    }
+    command(move label, icon, category, p.shortcut(name), action_words(name), .Run(name))
+}
+
+priv fn action_icon(name: editor.ActionName) -> widget.Icon {
+    match name {
+        .AddToLibrary => widget.Icon.Library
+        .AlignTop => widget.Icon.AlignTop
+        .AlignBottom => widget.Icon.AlignBottom
+        .AlignLeft => widget.Icon.AlignLeft
+        .AlignRight => widget.Icon.AlignRight
+        .AlignVerticallyCentered => widget.Icon.CenterVertically
+        .AlignHorizontallyCentered => widget.Icon.CenterHorizontally
+        .UnbindText => widget.Icon.UnbindText
+        .BindText | .WrapTextInContainer => widget.Icon.TextInContainer
+        .ZoomIn => widget.Icon.ZoomIn
+        .ZoomOut => widget.Icon.ZoomOut
+        .ResetZoom => widget.Icon.ZoomReset
+        .ZoomToFit | .ZoomToFitSelection | .ZoomToFitSelectionInViewport => widget.Icon.ZoomArea
+        .Copy => widget.Icon.Duplicate
+        .Cut => widget.Icon.Cut
+        .CopyAsSvg => widget.Icon.Svg
+        .CopyAsPng => widget.Icon.Png
+        .CopyText | .CopyElementLink => widget.Icon.Copy
+        .CropEditor => widget.Icon.Crop
+        .DeleteSelectedElements => widget.Icon.Trash
+        .DistributeHorizontally => widget.Icon.DistributeHorizontally
+        .DistributeVertically => widget.Icon.DistributeVertically
+        .DuplicateSelection => widget.Icon.DuplicateSelection
+        .LinkToElement => widget.Icon.ElementLink
+        .UnlockAllElements => widget.Icon.Unlocked
+        .SaveToActiveFile | .SaveFileToDisk => widget.Icon.Export
+        .LoadScene => widget.Icon.Load
+        .FlipHorizontal => widget.Icon.FlipHorizontal
+        .FlipVertical => widget.Icon.FlipVertical
+        .SelectAllElementsInFrame | .RemoveAllElementsFromFrame | .WrapSelectionInFrame => widget.Icon.FrameTool
+        .Group => widget.Icon.Group
+        .Ungroup => widget.Icon.Ungroup
+        .Undo => widget.Icon.Undo
+        .Redo => widget.Icon.Redo
+        .ToggleLinearEditor => widget.Icon.LineEditor
+        .TogglePolygon => widget.Icon.Polygon
+        .Hyperlink => widget.Icon.Link
+        .ToggleShortcuts => widget.Icon.HelpIconThin
+        .ConvertToPieSlice => widget.Icon.ArcSweep
+        .IncreaseFontSize | .DecreaseFontSize => widget.Icon.FontSize
+        .SelectAll => widget.Icon.SelectAll
+        .CopyStyles | .PasteStyles => widget.Icon.Paint
+        .GridMode => widget.Icon.Grid
+        .Minimap => widget.Icon.Minimap
+        .ObjectsSnapMode => widget.Icon.Magnet
+        .ShowHints => widget.Icon.MessageCircle
+        .Stats => widget.Icon.Abacus
+        .ViewMode => widget.Icon.Eye
+        .ZenMode => widget.Icon.Coffee
+        .SendBackward => widget.Icon.SendBackward
+        .BringForward => widget.Icon.BringForward
+        .SendToBack => widget.Icon.SendToBack
+        .BringToFront => widget.Icon.BringToFront
+        _ => widget.Icon.Bolt
+    }
+}
+
+/// `keywords`.
+priv fn action_words(name: editor.ActionName) -> str {
+    match name {
+        .ToggleTheme => "toggle dark light mode theme"
+        .CopyAsSvg => "svg clipboard copy"
+        .CopyAsPng => "png clipboard copy"
+        .CopyText => "text clipboard copy"
+        .CropEditor => "image crop"
+        .ToggleLinearEditor => "line"
+        .TogglePolygon => "loop"
+        .ConvertToPieSlice => "arc wedge sector chart partial circle ellipse"
+        .GridMode => "snap"
+        .Minimap => "map overview navigator navigation"
+        .ShowHints => "hint hints tip tips"
+        .Stats => "edit attributes customize"
+        .SendBackward | .SendToBack => "move down zindex layer"
+        .BringForward | .BringToFront => "move up zindex layer"
+        _ => ""
+    }
+}
+
+/// `isCommandAvailable`: whether it applies to the selection and the state there are now.
+fn is_command_available(mut e: editor.Editor, c: Command) -> bool {
+    let is_viewing = e.state.view_mode_enabled
+    let has_selection = !e.state.selected_element_ids.is_empty()
+    match c.deed {
+        .Run(name) => {
+            if is_viewing && !name.works_in_view_mode() && !(name is .Copy | .CopyAsPng | .CopyAsSvg | .CopyText | .CopyElementLink) { return false }
+            if c.category is .Elements && !has_selection { return false }
+            // Offered even with nothing to undo.
+            name is .Undo | .Redo || e.is_enabled(name)
+        }
+        .FitEnlarged => !has_selection && e.is_enabled(.ZoomToFitSelection)
+        .ExportImage | .Search | .NewProject | .OpenProject => true
+        .Popup(popup) => {
+            if is_viewing || !has_selection { return false }
+            let sections = e.style_sections()
+            if popup is .ElementStroke { sections.stroke_color } else { sections.background_color }
+        }
+        .ConfirmClear | .Library | .Assets | .Pages | .CanvasBackground | .Choose(_) | .Lock | .Mermaid | .Insert(_) => !is_viewing
+    }
+}
+
+fn item_hash(item: model.LibraryItem) -> u64 { std.hash.wyhash(item.id, 0) }
+
+fn Parts.do_command(mut p: Parts, mut e: editor.Editor, deed: Deed) {
+    match deed {
+        .Run(name) => { let _ = p.run_named(mut e, name, .CommandPalette) }
+        .FitEnlarged => { let _ = p.run_named(mut e, .ZoomToFitSelection, .CommandPalette) }
+        .Search => { let _ = p.run_named(mut e, .SearchMenu) }
+        .ConfirmClear => e.ui.clear_canvas_confirm = true
+        .ExportImage => e.state.open_dialog = .Some(.ImageExport { confirm_clipboard_size: false })
+        .Library => {
+            let is_showing = if e.state.open_sidebar is .Some(s) { s.tab is .None | .Some(.Library) } else { false }
+            e.state.open_sidebar = if is_showing { .None } else { .Some(model.OpenSidebar { tab: .Some(.Library) }) }
+        }
+        .Assets => p.go_to_tab(mut e, .Assets)
+        .Pages => p.go_to_tab(mut e, .Pages)
+        .NewProject => p.sidebar.pages.wishes.push(.New)
+        .OpenProject => p.sidebar.pages.wishes.push(.Open)
+        .Popup(popup) => e.state.open_popup = .Some(popup)
+        .CanvasBackground => {
+            e.state.open_menu = if e.state.open_menu is .Some(.Canvas) { .None } else { .Some(.Canvas) }
+            e.state.open_popup = .Some(.CanvasBackground)
+        }
+        .Choose(ty) => e.set_active_tool(ty)
+        .Lock => e.toggle_lock()
+        .Mermaid => e.state.open_dialog = .Some(.Ttd { tab: .Mermaid })
+        .Insert(of) => {
+            let ids = [x.id.clone() for x in e.library if item_hash(x) == of]
+            p.requests.append_move(e.handle(.Library(.Insert { ids }), p.now))
+        }
+    }
+    p.commit(mut e)
+}

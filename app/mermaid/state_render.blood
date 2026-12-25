@@ -1,0 +1,619 @@
+/// Draws state diagrams. Port of Pele's `diagrams/state/render.ts`.
+namespace mermaid
+
+const STATE_GROUP_PAD: f64 = 16.0
+const REGION_PAD: f64 = 10.0
+const STATE_PAD_X: f64 = 16.0
+const STATE_PAD_Y: f64 = 10.0
+const NOTE_WRAP: f64 = 320.0
+const STATE_CORNER: f64 = 10.0
+const BAR: f64 = 8.0
+const RULE: str = " fill=\"none\" stroke=\"var(--_b)\""
+
+@derive(Copy, Eq)
+enum StateShape { State, Described, Start, End, Choice, Fork, Join, Note, Composite, Region, Hidden }
+
+fn StateShape.classes(shape: StateShape) -> str {
+    match shape {
+        .Start => "pele-node pele-state-start"
+        .End => "pele-node pele-state-end"
+        .Choice => "pele-node pele-state-choice"
+        .Fork => "pele-node pele-state-fork"
+        .Join => "pele-node pele-state-join"
+        .Note => "pele-note"
+        .Composite => "pele-cluster pele-state-composite"
+        _ => "pele-node pele-state"
+    }
+}
+
+fn StateVertex.drawn_shape(node: StateVertex) -> StateShape {
+    if node.is_group { return if node.shape == "divider" { .Region } else { .Composite } }
+    match node.shape {
+        "rectWithTitle" => .Described
+        "stateStart" => .Start
+        "stateEnd" => .End
+        "choice" => .Choice
+        "fork" => .Fork
+        "join" => .Join
+        "note" => .Note
+        "divider" => .Hidden
+        _ => .State
+    }
+}
+
+/// `node` is `NONE` for the unseen helpers the layout needs.
+struct StateView { node: u64, shape: StateShape, style: ResolvedStyle = ResolvedStyle {}, label: Label = Label {}, lines: Vec<Label> = [], w: f64 = 0.0, h: f64 = 0.0, title_h: f64 = 0.0 }
+
+/// A state diagram being drawn. The first `count` of `views` and `nodes` are the states, and the rest unseen helpers.
+struct StateDrawing {
+    look: Look
+    small: f64
+    wrap: f64
+    root: Dir
+    graph: StateGraph
+    count: u64 = 0
+    views: Vec<StateView> = []
+    nodes: Vec<CNode> = []
+    index: Map<str, u64> = Map.new()
+    /// The composite each state is in, whatever unseen groups are put between.
+    logical: Vec<u64> = []
+    /// The state each note is for.
+    owners: Vec<u64> = []
+    /// When each state first takes part in a transition. Layout follows this order rather than the order of declaration, so a state declared up
+    /// front does not become the top of the flow.
+    appear: Vec<f64> = []
+    degree: Vec<f64> = []
+    noted: Vec<bool> = []
+    edges: Vec<CEdge> = []
+    labels: Vec<Label> = []
+    /// The edges of the graph that are drawn.
+    drawn: Vec<u64> = []
+    /// The transitions each state makes to itself: how many, their widest label, and their labels' height.
+    loop_count: Vec<f64> = []
+    loop_width: Vec<f64> = []
+    loop_height: Vec<f64> = []
+    /// A transition between a composite and a state inside it runs between that state and a point just inside the composite, and is then drawn
+    /// on to the composite's border.
+    anchors: Map<u64, u64> = Map.new()
+}
+
+fn StateDrawing.add_views(mut d: StateDrawing) {
+    for i in 0..d.graph.nodes.len() {
+        let node = d.graph.nodes[i]
+        if node.shape == "noteGroup" { continue }
+        d.index.insert(node.id.clone(), d.views.len())
+        d.views.push(StateView { node: i, shape: node.drawn_shape() })
+    }
+    d.count = d.views.len()
+    for i in 0..d.count {
+        let parent = d.index.lookup(d.graph.nodes[d.views[i].node].parent) ?? NONE
+        d.logical.push(if parent != NONE && parent != i && d.graph.nodes[d.views[parent].node].is_group { parent } else { NONE })
+    }
+    d.break_rings()
+    for i in 0..d.count {
+        let note_for = d.graph.nodes[d.views[i].node].note_for
+        let owner = if note_for.is_empty() { NONE } else { d.index.lookup(note_for) ?? NONE }
+        d.owners.push(owner)
+        if owner != NONE { d.logical[i] = d.logical[owner] }
+    }
+}
+
+/// Composites that are redeclared inside each other form a ring with no way in from the root. One member of each ring moves to the root, which
+/// leaves a tree.
+fn StateDrawing.break_rings(mut d: StateDrawing) {
+    let inside: Vec<Vec<u64>> = []
+    for _ in 0..d.count { inside.push([]) }
+    let placed: Vec<bool> = std.Vec.filled(d.count, false)
+    let queue: Vec<u64> = []
+    for i in 0..d.count {
+        if d.logical[i] == NONE {
+            placed[i] = true
+            queue.push(i)
+        } else {
+            inside[d.logical[i]].push(i)
+        }
+    }
+    let done: u64 = 0
+    let seen: Vec<u64> = std.Vec.filled(d.count, NONE)
+    for i in 0..d.count + 1 {
+        while done < queue.len() {
+            for kid in inside[queue[done]] {
+                if placed[kid] { continue }
+                placed[kid] = true
+                queue.push(kid)
+            }
+            done += 1
+        }
+        if i == d.count || placed[i] { continue }
+        let ring = i
+        while seen[ring] != i {
+            seen[ring] = i
+            ring = d.logical[ring]
+        }
+        d.logical[ring] = NONE
+        placed[ring] = true
+        queue.push(ring)
+    }
+}
+
+/// As in Mermaid, a composite that sets no direction runs top to bottom whatever surrounds it.
+fn StateDrawing.inner_dir(d: StateDrawing, composite: u64) -> Dir { direction(d.graph.nodes[d.views[composite].node].dir) }
+
+/// Whether the flow around a state runs top to bottom or bottom to top.
+fn StateDrawing.upright(d: StateDrawing, i: u64) -> bool { !(if d.logical[i] == NONE { d.root } else { d.inner_dir(d.logical[i]) }).is_sideways() }
+
+fn StateDrawing.count_edges(mut d: StateDrawing) {
+    d.degree = std.Vec.filled(d.count, 0.0)
+    d.noted = std.Vec.filled(d.count, false)
+    d.appear = std.Vec.filled(d.count, std.f64.INFINITY)
+    let appeared = 0.0
+    let counts: Vec<f64> = std.Vec.filled(2 * d.count, 0.0)
+    for edge in d.graph.edges {
+        let src = d.index.lookup(edge.start) ?? NONE
+        let dst = d.index.lookup(edge.end) ?? NONE
+        if src == NONE || dst == NONE { continue }
+        if edge.note {
+            d.noted[if d.views[src].shape is .Note { dst } else { src }] = true
+            continue
+        }
+        for (i, slot) in [(src, 2 * src), (dst, 2 * dst + 1)] {
+            counts[slot] += 1.0
+            d.degree[i] = geo.js.max(d.degree[i], counts[slot])
+            if d.appear[i] == std.f64.INFINITY {
+                d.appear[i] = appeared
+                appeared += 1.0
+            }
+        }
+    }
+}
+
+priv fn state_group(dir: Dir, pad_x: f64, pad_top: f64, pad_bottom: f64) -> CNode { CNode { w: 0.0, h: 0.0, is_group: true, dir: .Some(dir), pad_x, pad_top, pad_bottom } }
+
+/// Measures a state. The transitions on one side of its box spread along it, clear of its corners.
+fn StateDrawing.measure(mut d: StateDrawing, i: u64) needs { Widths } {
+    let node = d.graph.nodes[d.views[i].node].clone()
+    let shape = d.views[i].shape
+    let styles = node.class_styles.clone()
+    for s in node.styles { styles.push(s.clone()) }
+    let style = resolve_style(styles)
+    let base = (if style.bold { STYLE_BOLD } else { 0 }) | (if style.italic { STYLE_ITALIC } else { 0 })
+    let size = style.font_size ?? d.look.size
+    let face = d.look.face
+    let upright = d.upright(i)
+    let v = StateView { node: d.views[i].node, shape, style }
+    match shape {
+        .Composite => {
+            v.label = layout_label(node.label, true, face, size, 4000.0, base)
+            v.title_h = if v.label.height > 0.0 { v.label.height + 12.0 } else { 0.0 }
+            let c = state_group(d.inner_dir(i), STATE_GROUP_PAD, v.title_h + STATE_GROUP_PAD, STATE_GROUP_PAD)
+            c.min_w = v.label.width + 2.0 * STATE_GROUP_PAD
+            d.nodes.push(c)
+        }
+        .Region => d.nodes.push(state_group(d.inner_dir(i), REGION_PAD, REGION_PAD, REGION_PAD))
+        .Start | .End | .Choice => {
+            v.w = if shape is .Start { 14.0 } else if shape is .End { 18.0 } else { 30.0 }
+            v.h = v.w
+        }
+        .Fork | .Join => {
+            let length = geo.js.min(geo.js.max(40.0 * d.degree[i] + 16.0, 72.0), 320.0)
+            v.w = if upright { length } else { BAR }
+            v.h = if upright { BAR } else { length }
+        }
+        .Hidden => {}
+        .Note => {
+            v.label = layout_label(node.label, true, face, d.small, geo.js.max(d.wrap, NOTE_WRAP))
+            v.w = v.label.width + 24.0
+            v.h = v.label.height + 16.0
+        }
+        .State | .Described => {
+            v.label = layout_label(node.label, true, face, size, d.wrap, base)
+            let width = v.label.width
+            v.h = v.label.height + 2.0 * STATE_PAD_Y
+            if shape is .Described {
+                v.h += 14.0
+                for line in node.description {
+                    let label = layout_label(if line.is_empty() { " " } else { line }, true, face, d.small, d.wrap, base)
+                    width = geo.js.max(width, label.width)
+                    v.h += label.height
+                    v.lines.push(label)
+                }
+            }
+            v.w = geo.js.max(width + 2.0 * STATE_PAD_X, 56.0)
+        }
+    }
+    if d.nodes.len() == i { d.nodes.push(CNode { w: v.w, h: v.h, span: if shape is .State | .Described { (if upright { v.w } else { v.h }) - 24.0 } else { 0.0 } }) }
+    d.views[i] = v
+}
+
+fn StateDrawing.encloses(d: StateDrawing, composite: u64, item: u64) -> bool {
+    if !d.nodes[composite].is_group { return false }
+    let p = d.logical[item]
+    while p != NONE {
+        if p == composite { return true }
+        p = d.logical[p]
+    }
+    false
+}
+
+/// Adds an unseen node, and answers its place.
+fn StateDrawing.add_hidden(mut d: StateDrawing, move c: CNode, appear: f64) -> u64 {
+    d.views.push(StateView { node: NONE, shape: .Hidden })
+    d.nodes.push(c)
+    d.appear.push(appear)
+    d.views.len() - 1
+}
+
+fn StateDrawing.add_edges(mut d: StateDrawing) needs { Widths } {
+    d.loop_count = std.Vec.filled(d.count, 0.0)
+    d.loop_width = std.Vec.filled(d.count, 0.0)
+    d.loop_height = std.Vec.filled(d.count, 0.0)
+    for k in 0..d.graph.edges.len() {
+        let src = d.index.lookup(d.graph.edges[k].start) ?? NONE
+        let dst = d.index.lookup(d.graph.edges[k].end) ?? NONE
+        if src == NONE || dst == NONE { continue }
+        let label = layout_label(d.graph.edges[k].label, true, d.look.face, d.small, d.wrap)
+        let label_w = if label.width > 0.0 { label.width + 12.0 } else { 0.0 }
+        if src == dst {
+            d.loop_count[src] += 1.0
+            d.loop_width[src] = geo.js.max(d.loop_width[src], label_w)
+            d.loop_height[src] += label.height
+        } else if d.encloses(src, dst) {
+            d.anchors.insert(d.edges.len(), src)
+            src = d.add_hidden(CNode { w: 0.0, h: 0.0, parent: src }, -1.0)
+        } else if d.encloses(dst, src) {
+            d.anchors.insert(d.edges.len(), dst)
+            dst = d.add_hidden(CNode { w: 0.0, h: 0.0, parent: dst }, std.f64.INFINITY)
+        }
+        d.drawn.push(k)
+        d.edges.push(CEdge { src, dst, label_w, label_h: if label.height > 0.0 { label.height + 4.0 } else { 0.0 } })
+        d.labels.push(label)
+    }
+}
+
+/// A state with notes, or a composite with self-transitions, sits in an unseen group of its own: the notes go beside the state, across the
+/// flow, without disturbing its transitions.
+fn StateDrawing.wrap_noted(mut d: StateDrawing) {
+    for i in 0..d.count {
+        if d.owners[i] != NONE { continue }
+        let upright = d.upright(i)
+        // Loops hang off the right, or below when the flow is horizontal, with their labels beyond them.
+        let room = 0.0
+        if d.loop_count[i] > 0.0 {
+            let reach = LOOP + (d.loop_count[i] - 1.0) * 8.0
+            room = if upright { reach + d.loop_width[i] } else { reach * 0.75 + 4.0 + d.loop_height[i] }
+            if !d.nodes[i].is_group {
+                if upright {
+                    d.nodes[i].w += 2.0 * room
+                    d.nodes[i].h = geo.js.max(d.nodes[i].h, d.loop_height[i])
+                } else {
+                    d.nodes[i].h += 2.0 * room
+                    d.nodes[i].w = geo.js.max(d.nodes[i].w, d.loop_width[i])
+                }
+                room = 0.0
+            }
+        }
+        if !d.noted[i] && room == 0.0 {
+            d.nodes[i].parent = d.logical[i]
+            continue
+        }
+        let c = if upright { state_group(.LR, room, 0.0, 0.0) } else { state_group(.TB, 0.0, room, room) }
+        c.parent = d.logical[i]
+        d.nodes[i].parent = d.add_hidden(c, d.appear[i])
+    }
+    for i in 0..d.count { if d.owners[i] != NONE { d.nodes[i].parent = d.nodes[d.owners[i]].parent } }
+}
+
+/// What is in each node, and what is in none.
+priv fn node_members(nodes: [CNode], mut top: Vec<u64>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for _ in nodes { out.push([]) }
+    for i in 0..nodes.len() { if nodes[i].parent != NONE { out[nodes[i].parent].push(i) } else { top.push(i) } }
+    out
+}
+
+fn StateDrawing.sort_by_flow(d: StateDrawing, mut list: Vec<u64>) {
+    list.sort_by { a, b =>
+        let first = (d.views[a].shape is .Start, d.views[b].shape is .Start)
+        if first.0 != first.1 { if first.0 { .Less } else { .Greater } } else if d.appear[a] != d.appear[b] { compare(d.appear[a], d.appear[b]) } else { a.cmp(b) }
+    }
+}
+
+/// Numbers the tree so that, at every level, initial states come first and the rest follow in the order the transitions introduce them.
+fn StateDrawing.number_nodes(mut d: StateDrawing) {
+    let pending: Vec<u64> = []
+    let members = node_members(d.nodes, mut pending)
+    d.sort_by_flow(mut pending)
+    let stack: Vec<u64> = []
+    for k in 0..pending.len() { stack.push(pending[pending.len() - 1 - k]) }
+    let seq = 0.0
+    while !stack.is_empty() {
+        let i = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        d.nodes[i].seq = seq
+        seq += 1.0
+        d.sort_by_flow(mut members[i])
+        for k in 0..members[i].len() { stack.push(members[i][members[i].len() - 1 - k]) }
+    }
+}
+
+priv fn box_svg(x: f64, y: f64, w: f64, h: f64, rest: str) -> str { "<rect x=\"${num(x)}\" y=\"${num(y)}\" width=\"${num(w)}\" height=\"${num(h)}\"$rest/>" }
+
+/// The dashed lines between the regions among a composite's members.
+fn StateDrawing.dividers(d: StateDrawing, items: [u64], left: f64, top: f64, right: f64, bottom: f64) -> str {
+    let regions: Vec<u64> = []
+    for i in items { if d.views[i].shape is .Region { regions.push(i) } }
+    if regions.len() < 2 { return "" }
+    let out = ""
+    for across in [true, false] {
+        let spans: Vec<(f64, f64, u64)> = []
+        for i in regions {
+            let c = d.nodes[i]
+            spans.push(if across { (c.x - c.w / 2.0, c.x + c.w / 2.0, i) } else { (c.y - c.h / 2.0, c.y + c.h / 2.0, i) })
+        }
+        spans.sort_by { a, b => if a.0 != b.0 { compare(a.0, b.0) } else { a.2.cmp(b.2) } }
+        let apart = true
+        for k in 1..spans.len() { if spans[k - 1].1 > spans[k].0 + 0.5 { apart = false } }
+        if !apart { continue }
+        for k in 1..spans.len() {
+            let at = num((spans[k - 1].1 + spans[k].0) / 2.0 + PAD)
+            out.push("<path class=\"pele-divider\" d=\"M${if across { "$at,${num(top)}V${num(bottom)}" } else { "${num(left)},${at}H${num(right)}" }}\"/>")
+        }
+        return out
+    }
+    // Regions that sit neither side by side nor in a stack each get an outline.
+    for i in regions {
+        let c = d.nodes[i]
+        out.push(box_svg(c.x - c.w / 2.0 + PAD, c.y - c.h / 2.0 + PAD, c.w, c.h, " class=\"pele-divider\" rx=\"10\""))
+    }
+    out
+}
+
+/// Where a composite's title sits in its title bar so that edges entering from above do not cross it.
+priv fn state_title_x(c: CNode, width: f64, crossings: Crossings) -> f64 {
+    if width == 0.0 { return c.x }
+    let left = c.x - c.w / 2.0
+    clear_title_x([c.x, left + STATE_GROUP_PAD + width / 2.0, left + c.w - STATE_GROUP_PAD - width / 2.0], width, crossed_at(crossings, c))
+}
+
+/// The parts of a drawing, in groups that lie one over the other.
+@derive(Default)
+struct StateLayers { clusters: str = "", dividers: str = "", nodes: str = "", notes: str = "", fills: Vec<Fill> = [] }
+
+fn StateDrawing.composite_svg(d: StateDrawing, i: u64, inside: [u64], crossings: Crossings, mut out: StateLayers) -> str {
+    let v = d.views[i]
+    let c = d.nodes[i]
+    let shape = v.style.shape
+    let left = c.x + PAD - c.w / 2.0
+    let top = c.y + PAD - c.h / 2.0
+    if paints(shape) { out.fills.push(Fill { box: (left, top, left + c.w, top + c.h), shape: shape.clone() }) }
+    let body = box_svg(left, top, c.w, c.h, " rx=\"10\" fill=\"var(--_a)\"${if sets_fill(shape) { "" } else { " fill-opacity=\"0.5\"" }} stroke=\"var(--_b)\"$shape")
+    if v.title_h > 0.0 {
+        body.push("<path d=\"M${num(left)},${num(top + v.title_h)}H${num(left + c.w)}\"$RULE${v.style.line}/>")
+        body.push(label_svg(v.label, state_title_x(c, v.label.width, crossings) + PAD, top + v.title_h / 2.0, " class=\"pele-cluster-label\"${ink_fill(v.style)}${v.style.text}"))
+    }
+    out.dividers.push(d.dividers(inside, left, top + v.title_h, left + c.w, top + c.h))
+    body
+}
+
+/// A state that isn't a composite, around its middle.
+fn StateDrawing.state_svg(d: StateDrawing, v: StateView) -> str {
+    let r = v.w / 2.0
+    let b = v.h / 2.0
+    let shape = v.style.shape
+    match v.shape {
+        .Start => return "<circle r=\"7\" fill=\"var(--_l)\"$shape/>"
+        .End => return "<circle r=\"8.5\" fill=\"var(--_bg)\" stroke=\"var(--_l)\"${v.style.line}/><circle r=\"5\" fill=\"var(--_l)\"$shape/>"
+        .Choice => return "<polygon points=\"0,${num(-b)} ${num(r)},0 0,${num(b)} ${num(-r)},0\"$SHAPE_ATTRS$shape/>"
+        .Fork | .Join => return box_svg(-r, -b, v.w, v.h, " rx=\"2\" fill=\"var(--_l)\"$shape")
+        .Note => {
+            let fold = num(r - FOLD)
+            let corner = num(FOLD - b)
+            let sheet = "<path d=\"M-${num(r)},-${num(b)}H${fold}L${num(r)},${corner}V${num(b)}H-${num(r)}Z\" fill=\"var(--_bg)\" stroke=\"var(--_b)\"/>"
+            return "$sheet<path d=\"M$fold,-${num(b)}V${corner}H${num(r)}\"$RULE/>${label_svg(v.label, 0.0, 0.0, " class=\"pele-label\" font-size=\"${number_text(d.small)}\" fill=\"var(--_m)\"")}"
+        }
+        _ => {}
+    }
+    let ink = ink_fill(v.style)
+    let label_attrs = " class=\"pele-label\"$ink${v.style.text}"
+    let body = box_svg(-r, -b, v.w, v.h, " rx=\"${num(geo.js.min(STATE_CORNER, b))}\"$SHAPE_ATTRS$shape")
+    if v.shape is .State {
+        body.push(label_svg(v.label, 0.0, 0.0, label_attrs))
+        return body
+    }
+    let at = STATE_PAD_Y - b + v.label.height
+    body.push("<path d=\"M${num(-r)},${num(at + 6.0)}H${num(r)}\"$RULE${v.style.line}/>${label_svg(v.label, 0.0, at - v.label.height / 2.0, label_attrs)}")
+    at += 14.0
+    for line in v.lines {
+        body.push(label_svg(line, 0.0, at + line.height / 2.0, " class=\"pele-state-description\" font-size=\"${number_text(d.small)}\"$ink${v.style.text}"))
+        at += line.height
+    }
+    body
+}
+
+/// Mermaid keeps the quotes of a click statement's strings and strips them when it draws.
+priv fn without_quotes(text: str) -> str { rx("\"+$$").replace_all(rx("^\"+").replace_all(text, ""), "") }
+
+fn StateDrawing.nodes_svg(d: StateDrawing, db: StateDb, width: f64, height: f64) -> StateLayers {
+    let crossings = Crossings { at: Map.new() }
+    for e in d.edges { if e.route.len() > 6 { crossings.mark(e.route[3..e.route.len() - 3]) } }
+    let order: Vec<u64> = []
+    let members = node_members(d.nodes, mut order)
+    let out = StateLayers {}
+    out.dividers.push(d.dividers(order, PAD / 2.0, PAD / 2.0, width - PAD / 2.0, height - PAD / 2.0))
+    let next: u64 = 0
+    while next < order.len() {
+        for child in members[order[next]] { order.push(child) }
+        next += 1
+    }
+    for i in order {
+        let v = d.views[i]
+        if v.node == NONE || v.shape is .Region | .Hidden { continue }
+        let node = d.graph.nodes[v.node]
+        let composite = v.shape is .Composite
+        let body = if composite { d.composite_svg(i, members[i], crossings, mut out) } else { d.state_svg(v) }
+        if db.links.lookup(node.id) is .Some(link) {
+            // Entity codes are resolved first, so the URL is checked in the form a browser would follow.
+            let tooltip = decode_entities(without_quotes(link.tooltip))
+            if !tooltip.is_empty() { body = "<title>${esc(tooltip)}</title>$body" }
+            body = linked(body, safe_url(without_quotes(link.url)), " target=\"_blank\"")
+        }
+        let own = rx("(?:^| )statediagram-(?:state|cluster-alt|cluster|note)(?= |$$)").replace_all(node.css, "")
+        let at = if composite { "" } else { " transform=\"translate(${num(d.nodes[i].x + PAD)},${num(d.nodes[i].y + PAD)})\"" }
+        let group = "<g class=\"${v.shape.classes()}${class_names(own)}\" data-id=\"${esc_text(node.id)}\"$at>$body</g>"
+        if composite { out.clusters.push(group) } else if v.shape is .Note { out.notes.push(group) } else { out.nodes.push(group) }
+    }
+    out
+}
+
+/// Moves a route end from the layout box onto the drawn shape, and spreads the ends along a bar.
+fn StateDrawing.attach(d: StateDrawing, mut route: Vec<f64>, at: u64, i: u64) {
+    let c = d.nodes[i]
+    if c.is_group { return }
+    let v = d.views[i]
+    let other = if at == 0 { 3 } else { at - 3 }
+    // 0 is the x axis and 1 the y axis; the end sits on a side that faces along `axis`.
+    for turn in 0..2 {
+        let axis = 1 - turn
+        let (extent, drawn, breadth): (f64, f64, f64) = if axis == 1 { (c.h, v.h, v.w) } else { (c.w, v.w, v.h) }
+        let (center, cross): (f64, f64) = if axis == 1 { (c.y + PAD, c.x + PAD) } else { (c.x + PAD, c.y + PAD) }
+        let delta = route[at + axis] - center
+        if (delta.abs() - extent / 2.0).abs() >= 0.5 { continue }
+        route[at + axis] -= geo.js.sign(delta) * (extent - drawn) / 2.0
+        if v.shape is .Fork | .Join && breadth > drawn {
+            let low = cross - breadth / 2.0 + 6.0
+            let high = cross + breadth / 2.0 - 6.0
+            let along = route[other + 1 - axis]
+            route[at + 1 - axis] = if along < low { low } else if along > high { high } else { along }
+        }
+        return
+    }
+}
+
+/// The `k`th loop on a state, off a side the flow does not use: the right, or below when the flow is horizontal. `text` is the height of the
+/// labels before this one, which stack beyond the outermost loop in the order of their transitions.
+fn StateDrawing.loop_edge(mut d: StateDrawing, i: u64, k: f64, text: f64, trim: f64) -> EdgePath {
+    let src = d.edges[i].src
+    let a = d.nodes[src]
+    let v = d.views[src]
+    let side = d.upright(src)
+    let w = if a.is_group { a.w } else { v.w }
+    let h = if a.is_group { a.h } else { v.h }
+    let out = (if side { w } else { h }) / 2.0
+    let spread = geo.js.max(geo.js.min((if side { h } else { w }) / 2.0 - 4.0, 8.0 + k * 6.0), 2.0)
+    let reach = LOOP + k * 8.0
+    let len = geo.js.hypot(reach, spread)
+    let t = trim / (if len == 0.0 { 1.0 } else { len })
+    // Offsets are given for a loop on the right and turned a quarter for one below.
+    let places: Vec<(f64, f64)> = []
+    let offsets: [(f64, f64); 7] = [(0.0, -spread), (reach, -2.0 * spread), (reach, 2.0 * spread), (reach * t, spread + spread * t), (0.0, spread), (-reach, -spread), (0.0, 0.0)]
+    for (dx, dy) in offsets {
+        places.push((a.x + PAD + (if side { out + dx } else { -dy }), a.y + PAD + (if side { dy } else { out + dx })))
+    }
+    let at: Vec<str> = []
+    for (x, y) in places { at.push("${num(x)},${num(y)}") }
+    let edx = places[5].0 - places[6].0
+    let edy = places[5].1 - places[6].1
+    let far = geo.js.hypot(edx, edy)
+    if far == 0.0 { far = 1.0 }
+    let furthest = LOOP + (d.loop_count[src] - 1.0) * 8.0
+    let below = text + d.labels[i].height / 2.0
+    d.edges[i].label_x = if side { a.x + out + furthest + 4.0 + d.edges[i].label_w / 2.0 } else { a.x }
+    d.edges[i].label_y = if side { a.y - d.loop_height[src] / 2.0 + below } else { a.y + out + furthest * 0.75 + 4.0 + below }
+    EdgePath { d: "M${at[0]}C${at[1]} ${at[2]} ${at[3]}", sx: 0.0, sy: 0.0, sdx: 0.0, sdy: 0.0, ex: places[4].0, ey: places[4].1, edx: edx / far, edy: edy / far }
+}
+
+fn StateDrawing.routed_edge(d: StateDrawing, i: u64, reach: SideReach, curve: str, trim: f64) -> EdgePath {
+    let src = d.edges[i].src
+    let dst = d.edges[i].dst
+    let route = d.edges[i].route.clone()
+    let last = route.len() - 3
+    let leaves = reach.of(src, end_side(route, 0, d.nodes[src]))
+    let arrives = reach.of(dst, end_side(route, last, d.nodes[dst]))
+    for k in 0..route.len() / 3 {
+        route[3 * k] += PAD
+        route[3 * k + 1] += PAD
+    }
+    d.attach(mut route, 0, src)
+    d.attach(mut route, last, dst)
+    if d.anchors.lookup(i) is .Some(composite) {
+        if route.len() >= 6 {
+            let g = d.nodes[composite]
+            let inward = d.views[src].shape is .Hidden
+            let at = if inward { 0 } else { last }
+            let dir = g.dir ?? Dir.TB
+            let near = (dir == Dir.TB || dir == Dir.LR) == inward
+            let point: Vec<f64> = if !dir.is_sideways() {
+                [route[at], g.y + PAD + (if near { d.views[composite].title_h - g.h / 2.0 } else { g.h / 2.0 }), 0.0]
+            } else {
+                [g.x + PAD + (if near { -g.w / 2.0 } else { g.w / 2.0 }), route[at + 1], 1.0]
+            }
+            if inward {
+                point.append_move(route)
+                route = move point
+            } else {
+                route.append_move(point)
+            }
+        }
+    }
+    route_path(route, curve, 0.0, trim, leaves, arrives)
+}
+
+fn render_state(db: StateDb, config: Conf, look: Look) -> Drawing needs { Widths } {
+    let conf = config.get("state")
+    // State diagrams follow the flowchart curve.
+    let curve = config.get("flowchart").get("curve").text() ?? ""
+    let d = StateDrawing { look: look.clone(), small: geo.js.round(look.size * 0.875), wrap: number_option(conf, "wrappingWidth", 200.0), root: direction(db.direction(0)), graph: db.graph.clone() }
+    d.add_views()
+    d.count_edges()
+    for i in 0..d.count { d.measure(i) }
+    d.add_edges()
+    d.wrap_noted()
+    d.number_nodes()
+    let layout = compound_layout(mut d.nodes, mut d.edges, d.root, LayeredOptions {
+        node_sep: number_option(conf, "nodeSpacing", 40.0), edge_sep: EDGE_SEP, rank_sep: number_option(conf, "rankSpacing", 44.0), port_sep: 20.0
+        tracks: curve is "step" | "stepBefore" | "stepAfter", straight: curve == "linear", head_room: marker_trim("arrow_point")
+    })
+    let width = std.f64.ceil(layout.width + 2.0 * PAD)
+    let height = std.f64.ceil(layout.height + 2.0 * PAD)
+    let out = d.nodes_svg(db, width, height)
+
+    let reach = SideReach { reach: Map.new() }
+    for i in 0..d.edges.len() {
+        let e = d.edges[i]
+        if e.src == e.dst || e.route.len() < 6 || d.graph.edges[d.drawn[i]].note { continue }
+        reach.add(e.dst, end_side(e.route, e.route.len() - 3, d.nodes[e.dst]), "arrow_point")
+    }
+    let casings = ""
+    let edges = ""
+    let labels = ""
+    let loops: Vec<f64> = std.Vec.filled(d.count, 0.0)
+    let loop_text: Vec<f64> = std.Vec.filled(d.count, 0.0)
+    for i in 0..d.edges.len() {
+        let edge = d.graph.edges[d.drawn[i]].clone()
+        let src = d.edges[i].src
+        let end = if edge.note { "none" } else { "arrow_point" }
+        let path = if src == d.edges[i].dst {
+            loops[src] += 1.0
+            loop_text[src] += d.labels[i].height
+            d.loop_edge(i, loops[src] - 1.0, loop_text[src] - d.labels[i].height, marker_trim(end))
+        } else {
+            d.routed_edge(i, reach, curve, marker_trim(end))
+        }
+        let over = over_fills(path.d, [path.ex, path.ey], out.fills)
+        if over == .Some("") { casings.push(edge_casing(path, "none", end)) }
+        let ink = over ?? ""
+        let kind = if edge.note { "pele-note-edge\" stroke=\"${if ink.is_empty() { "var(--_b)" } else { ink[..] }}\" stroke-dasharray=\"3 4" } else if ink.is_empty() { "pele-transition" } else { "pele-transition\" stroke=\"$ink" }
+        edges.push("<g class=\"pele-edge $kind\" data-id=\"${esc_text(edge.id)}\"><path d=\"${path.d}\"/>${marker(end, path.ex, path.ey, path.edx, path.edy, if ink.is_empty() { "var(--_l)" } else { ink[..] })}</g>")
+        if d.labels[i].width > 0.0 { labels.push(edge_label_svg(edge.id, d.labels[i], d.edges[i].label_x + PAD, d.edges[i].label_y + PAD, "")) }
+    }
+
+    let content = ""
+    if !out.clusters.is_empty() { content.push("<g class=\"pele-clusters\">${out.clusters}</g>") }
+    if !out.dividers.is_empty() { content.push("<g class=\"pele-dividers\" stroke-dasharray=\"4 4\"$RULE>${out.dividers}</g>") }
+    content.push(casings_svg(casings))
+    if !edges.is_empty() { content.push("<g class=\"pele-edges\" fill=\"none\" stroke=\"var(--_l)\" stroke-linecap=\"round\">$edges</g>") }
+    if !labels.is_empty() { content.push("<g class=\"pele-edge-labels\" font-size=\"${number_text(d.small)}\">$labels</g>") }
+    content.push("<g class=\"pele-nodes\">${out.nodes}${out.notes}</g>")
+    let titled = with_title(db.title, look, look.size, PAD, width, height, move content)
+    svg_document("state", titled.width, titled.height, look, db.acc, titled.content)
+}

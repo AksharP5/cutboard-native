@@ -1,0 +1,97 @@
+/// What is kept of a picture: an SVG as it is, once it is safe, and anything else as a PNG that isn't larger than
+/// needed. Logos lose their transparent margins, so that they line up with what is around them.
+namespace assets
+
+pub struct Asset {
+    pub bytes: Vec<u8>
+    pub mime: str
+    pub width: f64
+    pub height: f64
+    pub has_alpha: bool
+    /// A small PNG.
+    pub preview: Vec<u8>
+}
+
+priv const PREVIEW_SIDE: f64 = 160.0
+
+pub fn normalize(file: [u8], kind: Kind, color: Option<str>, mut fonts: typeface.Fonts) -> Asset needs { std.tasks.Tasks } fails { Refusal } {
+    if file.is_empty() || file.len() > LARGEST_ASSET { fail refusal("INVALID_IMAGE", "Asset must contain between 1 byte and 20 MiB.") }
+    if is_svg(file) { return normalize_svg(file, color, mut fonts)? }
+    let header = image.probe(file, image.Caps.default()) ?? fail refusal("INVALID_IMAGE", "Expected a valid PNG, JPEG, WebP, GIF, or SVG image.")
+    check_size(header.w.to_f64(), header.h.to_f64())?
+    let upright = render.read_upright(file) catch { _ => fail undecodable() }
+    let (w, h) = kept_size(upright.w.to_f64(), upright.h.to_f64())
+    let picture = image.resize(upright, w.to_u32(), h.to_u32()) catch { _ => fail undecodable() }
+    let (ink, has_alpha) = visible_part(picture.w, picture.h, picture.pixels)?
+    if kind is .Logo && has_alpha { picture = cut(picture, ink) }
+    let bytes = image.png_encode(picture) catch { _ => fail undecodable() }
+    if bytes.len() > LARGEST_ASSET { fail refusal("INVALID_IMAGE", "Normalized asset exceeds 20 MiB. Choose a smaller image.") }
+    let (across, down) = preview_size(picture.w.to_f64(), picture.h.to_f64(), 1.0)
+    let small = image.resize(picture, across, down) catch { _ => fail undecodable() }
+    Asset { bytes, mime: "image/png", width: picture.w.to_f64(), height: picture.h.to_f64(), has_alpha, preview: preview_of(move small)? }
+}
+
+priv fn undecodable() -> Refusal { refusal("INVALID_IMAGE", "Asset could not be decoded.") }
+
+/// An SVG says so near its start.
+pub fn is_svg(file: [u8]) -> bool {
+    let start = std.text.from_utf8_lossy(file[..std.num.min<u64>(file.len(), 4096)]).lower()
+    let bytes: [u8] = start
+    let from: u64 = 0
+    loop {
+        let at = start.find_from("<svg", from) ?? return false
+        let next = at + 4
+        if next == bytes.len() || !(bytes[next] >= 'a' && bytes[next] <= 'z' || bytes[next] >= '0' && bytes[next] <= '9' || bytes[next] == '_') { return true }
+        from = next
+    }
+}
+
+priv fn normalize_svg(file: [u8], color: Option<str>, mut fonts: typeface.Fonts) -> Asset needs { std.tasks.Tasks } fails { Refusal } {
+    let SafeSvg { text, width, height } = safe_svg(file, color)?
+    let bytes = std.bytes.of_str(text)
+    let picture = render.decode_image(bytes, "image/svg+xml", mut fonts) catch { _ => fail undecodable() }
+    // Sharp at any size, so a small one gets a preview as large as the others.
+    let (w, h) = preview_size(width, height, PREVIEW_SIDE)
+    let pixels = picture.pixels(w, h, fonts)
+    let small = image.Image { w, h, pixels: pixels.to_straight() }
+    let (_, has_alpha) = visible_part(w, h, small.pixels)?
+    Asset { bytes, mime: "image/svg+xml", width, height, has_alpha, preview: preview_of(move small)? }
+}
+
+priv fn preview_size(width: f64, height: f64, most: f64) -> (u32, u32) {
+    let scale = geo.js.min(most, PREVIEW_SIDE / geo.js.max(width, height))
+    (geo.js.max(1.0, geo.js.round(width * scale)).to_u32(), geo.js.max(1.0, geo.js.round(height * scale)).to_u32())
+}
+
+priv fn preview_of(move small: image.Image) -> Vec<u8> fails { Refusal } { image.png_encode(small) catch { _ => fail undecodable() } }
+
+/// Where there is anything to see, and whether any pixel lets the background through.
+priv fn visible_part(w: u32, h: u32, pixels: [u8]) -> (raster.IntRect, bool) fails { Refusal } {
+    let (left, top, right, bottom) = (w, h, 0u32, 0u32)
+    let has_alpha = false
+    let at: u64 = 3
+    for y in 0..h {
+        for x in 0..w {
+            let alpha = pixels[at]
+            at += 4
+            if alpha < 255 { has_alpha = true }
+            if alpha == 0 { continue }
+            if x < left { left = x }
+            if y < top { top = y }
+            if x >= right { right = x + 1 }
+            if y >= bottom { bottom = y + 1 }
+        }
+    }
+    if left >= right || top >= bottom { fail refusal("INVALID_IMAGE", "Asset contains no visible pixels.") }
+    (raster.IntRect { x: left.to_i32(), y: top.to_i32(), w: (right - left).to_i32(), h: (bottom - top).to_i32() }, has_alpha)
+}
+
+priv fn cut(source: image.Image, part: raster.IntRect) -> image.Image {
+    let (x, y, w, h) = (part.x.to_u64(), part.y.to_u64(), part.w.to_u64(), part.h.to_u64())
+    let out: Vec<u8> = Vec.with_capacity_u8(w * h * 4)
+    for row in y..y + h {
+        let from = (row * source.w.to_u64() + x) * 4
+        out.append_move(source.pixels[from..from + w * 4].to_vec())
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move out }
+}

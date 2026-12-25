@@ -1,0 +1,106 @@
+/// Port of `math/src/{curveToBezier,pointsOnCurve}.ts` (points-on-curve 0.2.0).
+namespace geo
+
+/// Control points of the cubic chain through `points`: a start, then three points per piece.
+pub fn curve_to_bezier(points: [Point], tightness: f64 = 0.0) -> Vec<Point> requires points.len() >= 3 {
+    let len = points.len()
+    let out: Vec<Point> = Vec.with_capacity(3 * len)
+    out.push(points[0])
+    if len == 3 {
+        out.push(points[1])
+        out.push(points[2])
+        out.push(points[2])
+        return out
+    }
+    let s = 1.0 - tightness
+    for i in 0..len - 1 {
+        let before = points[if i == 0 { 0u64 } else { i - 1 }]
+        let from = points[i]
+        let to = points[i + 1]
+        let after = points[if i + 2 < len { i + 2 } else { len - 1 }]
+        out.push(pt(from.x + (s * to.x - s * before.x) / 6.0, from.y + (s * to.y - s * before.y) / 6.0))
+        out.push(pt(to.x + (s * from.x - s * after.x) / 6.0, to.y + (s * from.y - s * after.y) / 6.0))
+        out.push(to)
+    }
+    out
+}
+
+/// Points along a chain of cubics (`1 + 3n` control points) such that chords stay within `tolerance`, optionally
+/// simplified with Ramer-Douglas-Peucker.
+pub fn points_on_bezier_curves(points: [Point], tolerance: f64 = 0.15, distance: Option<f64> = .None) -> Vec<Point> {
+    let out: Vec<Point> = []
+    if points.is_empty() { return out }
+    for i in 0..(points.len() - 1) / 3 {
+        let at = i * 3
+        split_curve(curve(points[at], points[at + 1], points[at + 2], points[at + 3]), tolerance, mut out)
+    }
+    let epsilon = distance ?? 0.0
+    if epsilon > 0.0 { simplify(out, epsilon) } else { out }
+}
+
+priv fn split_curve(c: Curve, tolerance: f64, mut out: Vec<Point>) {
+    let flat = flatness(c)
+    // Non-finite curves never flatten; upstream overflows its stack on them.
+    if flat < tolerance || !std.f64.is_finite(flat) {
+        if out.is_empty() || distance_between(out[out.len() - 1], c.a) > 1.0 { out.push(c.a) }
+        out.push(c.d)
+        return
+    }
+    let q1 = halfway(c.a, c.b)
+    let q2 = halfway(c.b, c.c)
+    let q3 = halfway(c.c, c.d)
+    let r1 = halfway(q1, q2)
+    let r2 = halfway(q2, q3)
+    let mid = halfway(r1, r2)
+    split_curve(curve(c.a, q1, r1, mid), tolerance, mut out)
+    split_curve(curve(mid, r2, q3, c.d), tolerance, mut out)
+}
+
+priv fn halfway(a: Point, b: Point) -> Point { pt(a.x + (b.x - a.x) * 0.5, a.y + (b.y - a.y) * 0.5) }
+priv fn distance_between(a: Point, b: Point) -> f64 { point_distance_sq(a, b).sqrt() }
+
+priv fn flatness(c: Curve) -> f64 {
+    let ux = 3.0 * c.b.x - 2.0 * c.a.x - c.d.x
+    let uy = 3.0 * c.b.y - 2.0 * c.a.y - c.d.y
+    let vx = 3.0 * c.c.x - 2.0 * c.d.x - c.a.x
+    let vy = 3.0 * c.c.y - 2.0 * c.d.y - c.a.y
+    std.f64.max(ux * ux, vx * vx) + std.f64.max(uy * uy, vy * vy)
+}
+
+@derive(Copy)
+struct Span { start: u64, end: u64 }
+
+/// Ramer-Douglas-Peucker.
+pub fn simplify(points: [Point], distance: f64) -> Vec<Point> {
+    let out: Vec<Point> = []
+    if points.is_empty() { return out }
+    let pending: Vec<Span> = [Span { start: 0, end: points.len() }]
+    while pending.try_pop() is .Some(span) {
+        let first = points[span.start]
+        let last = points[span.end - 1]
+        let far: f64 = 0.0
+        let far_at: u64 = 1
+        for i in span.start + 1..span.end - 1 {
+            let d = distance_to_segment_sq(points[i], first, last)
+            if d > far {
+                far = d
+                far_at = i
+            }
+        }
+        if far.sqrt() > distance {
+            pending.push(Span { start: far_at, end: span.end })
+            pending.push(Span { start: span.start, end: far_at + 1 })
+        } else {
+            if out.is_empty() { out.push(first) }
+            out.push(last)
+        }
+    }
+    out
+}
+
+priv fn distance_to_segment_sq(p: Point, v: Point, w: Point) -> f64 {
+    let l2 = point_distance_sq(v, w)
+    if l2 == 0.0 { return point_distance_sq(p, v) }
+    let t = ((p.x - v.x) * (w.x - v.x) + (p.y - v.y) * (w.y - v.y)) / l2
+    point_distance_sq(p, line_segment_point_at(line_segment(v, w), geo.js.max(0.0, geo.js.min(1.0, t))))
+}

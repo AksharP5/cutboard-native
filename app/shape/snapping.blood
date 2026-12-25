@@ -1,0 +1,273 @@
+/// Port of the half of `excalidraw/snapping.ts` that runs on each pointer move. `snap_cache.blood` prepares what it
+/// compares with.
+namespace shape
+
+priv const SNAP_DISTANCE: f64 = 8.0
+
+/// `getSnapDistance`
+pub fn get_snap_distance(zoom: f64) -> f64 { SNAP_DISTANCE / zoom }
+
+/// `isSnappingEnabled`: objects snap when the mode is on, or while Ctrl or Cmd is held when it is off and the grid is too.
+pub fn is_snapping_enabled(state: model.AppState, ctrl_or_cmd: bool) -> bool {
+    if state.active_tool.ty is .Lasso && !state.selected_elements_are_being_dragged { return false }
+    if state.objects_snap_mode_enabled { !ctrl_or_cmd } else { ctrl_or_cmd && !state.grid_mode_enabled }
+}
+
+/// `isActiveToolNonLinearSnappable`
+pub fn is_active_tool_non_linear_snappable(tool: model.ToolType) -> bool {
+    tool is .Rectangle | .Ellipse | .Diamond | .Frame | .MagicFrame | .Image | .Text
+}
+
+/// How far to move something for it to snap, and the lines that show why.
+@derive(Eq, Show)
+pub struct Snapped { pub offset: geo.Point = geo.Point.ZERO, pub lines: Vec<model.SnapLine> = [] }
+
+/// What is dragged, measured once when the drag starts, so that a move costs the same however much is selected.
+@derive(Copy)
+pub struct SnapSubject {
+    coords: Coords
+    angle: f64
+    middles: bool
+    alone: bool
+    bounds: geo.Bounds
+}
+
+/// The subject for dragging `selected`, as `scene` has it before the drag. None when nothing is selected.
+pub fn SnapSubject.of(scene: model.Scene, selected: [u64]) -> Option<SnapSubject> {
+    if selected.len() == 0 { return .None }
+    let first = scene.elements[selected[0]]
+    .Some(SnapSubject {
+        coords: get_element_absolute_coords(first, scene)
+        angle: first.angle
+        middles: first.ty is .Diamond | .Ellipse
+        alone: selected.len() == 1
+        bounds: get_common_bounds(scene, selected)
+    })
+}
+
+priv fn SnapSubject.points(s: SnapSubject, offset: geo.Point) -> [geo.Point; 5] {
+    if s.alone { corners_of(s.coords, s.angle, offset, s.middles) } else { box_corners(s.bounds.translate(offset.x, offset.y)) }
+}
+
+@derive(Copy) enum SnapAxis { X, Y }
+
+@inline priv fn along(p: geo.Point, axis: SnapAxis) -> f64 { if axis is .X { p.x } else { p.y } }
+
+/// `before` is upstream's `side_left` and `side_top`: the selection continues the gap ahead of it.
+@derive(Copy) enum GapSnapKind { Center, Before, After }
+
+@derive(Copy) struct PointSnap { from: geo.Point, to: geo.Point, offset: f64 }
+@derive(Copy) struct GapSnap { kind: GapSnapKind, gap: Gap, offset: f64 }
+
+/// The closest snaps along one axis, all equally far away. Points come before gaps.
+priv struct NearestSnaps { distance: f64, points: Vec<PointSnap> = [], gaps: Vec<GapSnap> = [] }
+
+priv fn NearestSnaps.offset(n: NearestSnaps) -> f64 {
+    if n.points.len() > 0 { n.points[0].offset } else if n.gaps.len() > 0 { n.gaps[0].offset } else { 0.0 }
+}
+
+/// Takes the snap if none so far is closer.
+priv fn NearestSnaps.offer(mut n: NearestSnaps, kind: GapSnapKind, gap: Gap, offset: f64) -> bool {
+    let distance = offset.abs()
+    if !(distance <= n.distance) { return false }
+    if distance < n.distance {
+        n.points.clear()
+        n.gaps.clear()
+    }
+    n.distance = distance
+    n.gaps.push(GapSnap { kind, gap, offset })
+    true
+}
+
+/// `getPointSnaps` along one axis.
+priv fn nearest_points(cache: SnapCache, subject: [geo.Point], axis: SnapAxis, limit: f64) -> NearestSnaps {
+    let out = NearestSnaps { distance: limit }
+    let .Some(references) = cache.points else { return out }
+    let sorted = if axis is .X { references.by_x } else { references.by_y }
+    for p in subject {
+        let distance = sorted.nearest(along(p, axis))
+        if distance < out.distance { out.distance = distance }
+    }
+    let near: Vec<u32> = []
+    for from in subject {
+        near.clear()
+        sorted.push_within(along(from, axis), out.distance, mut near)
+        near.sort_unstable()
+        for at in near {
+            let to = references.points[at.to_u64()]
+            out.points.push(PointSnap { from, to, offset: along(to, axis) - along(from, axis) })
+        }
+    }
+    out
+}
+
+/// The gaps within reach of a selection reaching from `low` to `high`, in the order they were found in.
+priv fn gaps_within(axis: GapAxis, low: f64, high: f64, distance: f64) -> Vec<u32> {
+    // Offsets are rounded before they are compared.
+    let reach = distance + 0.00001 + (low.abs() + high.abs()) * 0.000000000001
+    let out: Vec<u32> = []
+    axis.by_middle.push_within((low + high) / 2.0, reach, mut out)
+    axis.before_start.push_within(high, reach, mut out)
+    axis.after_end.push_within(low, reach, mut out)
+    out.sort_unstable()
+    out.dedup()
+    out
+}
+
+/// `getGapSnaps` for a selection with these bounds, on top of the points that are close.
+priv fn add_gap_snaps(cache: SnapCache, b: geo.Bounds, mut nearest_x: NearestSnaps, mut nearest_y: NearestSnaps) {
+    let .Some(gaps) = cache.gaps else { return }
+    let x1 = round_snap(b.x1)
+    let y1 = round_snap(b.y1)
+    let x2 = round_snap(b.x2)
+    let y2 = round_snap(b.y2)
+    for at in gaps_within(gaps.horizontal, x1, x2, nearest_x.distance) {
+        let gap = gaps.horizontal.gaps[at.to_u64()]
+        if !geo.ranges_overlap(geo.range_inclusive(y1, y2), gap.overlap) { continue }
+        let center = round_snap(gap.start.x2 + gap.length / 2.0 - (x1 + x2) / 2.0)
+        if gap.length > x2 - x1 && nearest_x.offer(.Center, gap, center) { continue }
+        if nearest_x.offer(.After, gap, round_snap(gap.length - (x1 - gap.end.x2))) { continue }
+        nearest_x.offer(.Before, gap, round_snap(gap.start.x1 - x2 - gap.length))
+    }
+    for at in gaps_within(gaps.vertical, y1, y2, nearest_y.distance) {
+        let gap = gaps.vertical.gaps[at.to_u64()]
+        if !geo.ranges_overlap(geo.range_inclusive(x1, x2), gap.overlap) { continue }
+        let center = round_snap(gap.start.y2 + gap.length / 2.0 - (y1 + y2) / 2.0)
+        if gap.length > y2 - y1 && nearest_y.offer(.Center, gap, center) { continue }
+        if nearest_y.offer(.Before, gap, round_snap(gap.start.y1 - y2 - gap.length)) { continue }
+        nearest_y.offer(.After, gap, gap.length - round_snap(y1 - gap.end.y2))
+    }
+}
+
+/// `snapDraggedElements`. Rounds `drag_offset`, and the elements are to be dragged by the rounded one.
+pub fn snap_dragged_elements(cache: SnapCache, subject: SnapSubject, mut drag_offset: geo.Point, state: model.AppState, ctrl_or_cmd: bool) -> Snapped {
+    if !is_snapping_enabled(state, ctrl_or_cmd) { return Snapped {} }
+    drag_offset = round_snap_point(drag_offset)
+    let limit = get_snap_distance(state.zoom)
+    let points = subject.points(drag_offset)
+    let nearest_x = nearest_points(cache, points, .X, limit)
+    let nearest_y = nearest_points(cache, points, .Y, limit)
+    add_gap_snaps(cache, subject.bounds.translate(drag_offset.x, drag_offset.y), mut nearest_x, mut nearest_y)
+    let offset = geo.pt(nearest_x.offset(), nearest_y.offset())
+
+    // The lines are of where the selection ends up, which can touch more than what it snapped to.
+    let snapped_offset = round_snap_point(drag_offset.add(offset))
+    let snapped_points = subject.points(snapped_offset)
+    let snapped_bounds = subject.bounds.translate(snapped_offset.x, snapped_offset.y)
+    let on_x = nearest_points(cache, snapped_points, .X, 0.0)
+    let on_y = nearest_points(cache, snapped_points, .Y, 0.0)
+    add_gap_snaps(cache, snapped_bounds, mut on_x, mut on_y)
+
+    let lines: Vec<model.SnapLine> = []
+    push_point_snap_lines(on_x.points, .X, mut lines)
+    push_point_snap_lines(on_y.points, .Y, mut lines)
+    push_gap_snap_lines(on_x.gaps, on_y.gaps, snapped_bounds, mut lines)
+    Snapped { offset, lines }
+}
+
+/// How far `from` is from what its points can snap to, and the lines for `result`.
+priv fn snap_points(cache: SnapCache, from: [geo.Point], result: [geo.Point], zoom: f64) -> Snapped {
+    let limit = get_snap_distance(zoom)
+    let offset = geo.pt(nearest_points(cache, from, .X, limit).offset(), nearest_points(cache, from, .Y, limit).offset())
+    let lines: Vec<model.SnapLine> = []
+    push_point_snap_lines(nearest_points(cache, result, .X, 0.0).points, .X, mut lines)
+    push_point_snap_lines(nearest_points(cache, result, .Y, 0.0).points, .Y, mut lines)
+    Snapped { offset, lines }
+}
+
+/// `areRoughlyEqual`
+pub fn are_roughly_equal(a: f64, b: f64, precision: f64 = 0.01) -> bool { (a - b).abs() <= precision }
+
+/// `snapResizingElements`. `original_bounds` are the common bounds of the selection when the resize started; the
+/// lines are for how `scene` has it now.
+pub fn snap_resizing_elements(
+    cache: SnapCache,
+    scene: model.Scene,
+    selected: [u64],
+    original_bounds: geo.Bounds,
+    drag_offset: geo.Point,
+    handle: Option<TransformHandle>,
+    state: model.AppState,
+    ctrl_or_cmd: bool,
+) -> Snapped {
+    if !is_snapping_enabled(state, ctrl_or_cmd) || selected.len() == 0 { return Snapped {} }
+    if selected.len() == 1 && !are_roughly_equal(scene.elements[selected[0]].angle, 0.0) { return Snapped {} }
+
+    let from: Vec<geo.Point> = []
+    if handle is .Some(h) && !(h is .Rotation) {
+        let b = original_bounds
+        if h.has_east() { b.x2 += drag_offset.x } else if h.has_west() { b.x1 += drag_offset.x }
+        if h.has_north() { b.y1 += drag_offset.y } else if h.has_south() { b.y2 += drag_offset.y }
+        for y_first in [true, false] {
+            for x_first in [true, false] {
+                if (if y_first { h.has_south() } else { h.has_north() }) || (if x_first { h.has_east() } else { h.has_west() }) { continue }
+                from.push(geo.pt(if x_first { b.x1 } else { b.x2 }, if y_first { b.y1 } else { b.y2 }))
+            }
+        }
+    }
+    let now = get_common_bounds(scene, selected)
+    let x1 = round_snap(now.x1)
+    let y1 = round_snap(now.y1)
+    let x2 = round_snap(now.x2)
+    let y2 = round_snap(now.y2)
+    snap_points(cache, from, [geo.pt(x1, y1), geo.pt(x1, y2), geo.pt(x2, y1), geo.pt(x2, y2)], state.zoom)
+}
+
+/// `snapNewElement`: the element at `i` is being drawn from `origin`, and the pointer is `drag_offset` away from it.
+pub fn snap_new_element(
+    cache: SnapCache,
+    scene: model.Scene,
+    i: u64,
+    origin: geo.Point,
+    drag_offset: geo.Point,
+    state: model.AppState,
+    ctrl_or_cmd: bool,
+) -> Snapped {
+    if !is_snapping_enabled(state, ctrl_or_cmd) { return Snapped {} }
+    let corners = element_corners(scene.elements[i], scene, geo.Point.ZERO, true)
+    snap_points(cache, [origin.add(drag_offset)], corners[0..4], state.zoom)
+}
+
+/// `getSnapLinesAtPointer`: where the pointer would snap to start drawing. `offset` is `originOffset`.
+pub fn get_snap_lines_at_pointer(
+    scene: model.Scene,
+    v: Viewport,
+    pointer: geo.Point,
+    state: model.AppState,
+    ctrl_or_cmd: bool,
+    mut bounds: BoundsCache,
+) -> Snapped {
+    if !is_snapping_enabled(state, ctrl_or_cmd) { return Snapped {} }
+    let view_bounds = padded_scene_bounds(v, Offsets {})
+    let distance_x = get_snap_distance(state.zoom)
+    let distance_y = distance_x
+    let at_x: Vec<geo.Point> = []
+    let at_y: Vec<geo.Point> = []
+    for i in 0..scene.elements.len() {
+        let e = scene.elements[i]
+        if e.is_deleted || !is_in_view(view_bounds, bounds.bounds(scene, i)) { continue }
+        let c = get_element_absolute_coords(e, scene)
+        let radius = geo.js.hypot(c.x2 - c.x1, c.y2 - c.y1) / 2.0 + 0.00001
+        if (c.cx - pointer.x).abs() > radius + distance_x && (c.cy - pointer.y).abs() > radius + distance_y { continue }
+        for corner in corners_of(c, e.angle, geo.Point.ZERO, e.ty is .Diamond | .Ellipse) {
+            let off_x = (corner.x - pointer.x).abs()
+            if off_x <= distance_x {
+                if off_x < distance_x { at_x.clear() }
+                at_x.push(corner)
+                distance_x = off_x
+            }
+            let off_y = (corner.y - pointer.y).abs()
+            if off_y <= distance_y {
+                if off_y < distance_y { at_y.clear() }
+                at_y.push(corner)
+                distance_y = off_y
+            }
+        }
+    }
+    let out = Snapped {}
+    if at_x.len() > 0 { out.offset.x = at_x[0].x - pointer.x }
+    if at_y.len() > 0 { out.offset.y = at_y[0].y - pointer.y }
+    for p in at_x { out.lines.push(model.SnapLine { kind: .Pointer, direction: .Vertical, points: [p, geo.pt(p.x, pointer.y)] }) }
+    for p in at_y { out.lines.push(model.SnapLine { kind: .Pointer, direction: .Horizontal, points: [p, geo.pt(pointer.x, p.y)] }) }
+    out
+}

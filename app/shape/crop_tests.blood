@@ -1,0 +1,56 @@
+/// Cropping images and the labels of embeds against `oracle/transform-crop.ts`.
+namespace shape
+
+fn crop_numbers(c: CroppedImage) -> Vec<f64> {
+    let out = [c.x, c.y, c.width, c.height]
+    if c.crop is .Some(p) { out.append_copy([p.x, p.y, p.width, p.height, p.natural_width, p.natural_height]) }
+    out
+}
+
+fn Report.same_crop(mut r: Report, label: str, got: Option<CroppedImage>, want: std.json.Value) {
+    r.same("$label is cropped", got.is_some(), !want.is_null())
+    if got is .Some(c) { r.same_list(label, crop_numbers(c), want, 1e-7) }
+}
+
+test "cropping matches upstream" {
+    provide { std.sys.SystemFs } {
+        let fonts = open_test_fonts()?
+        defer fonts.close()
+        let fixture = read_fixture("transform-crop")?
+        let crops = at(fixture, "crops")?
+        let r = Report {}
+        for n in 0..crops.len() {
+            let c = nth(crops, n)?
+            let scene = model.Scene.new([element_from(at(c, "e")?)?])
+            let e = scene.elements[0]
+            let handle = handle_called(str_of(at(c, "handle")?))
+            let size = nums_of(at(c, "natural")?)
+            let natural = geo.Size { width: size[0], height: size[1] }
+            let flags = at(c, "flags")?
+            let options = ResizeOptions { should_resize_from_center: flag_of(nth(flags, 0)?), should_maintain_aspect_ratio: flag_of(nth(flags, 1)?) }
+            r.same_crop("crop $n", .Some(crop_element(e, scene, handle, natural, point_in(at(c, "pointer")?), options)), at(c, "cropped")?)
+            r.same_crop("uncrop $n", uncrop_element_sides(e, scene, handle, flag_of(at(c, "mirrored")?)), at(c, "uncropped")?)
+            r.same_crop("whole $n", get_uncropped_image_element(e, scene), at(c, "whole")?)
+            if e.crop.is_none() { continue }
+            if get_flip_adjusted_crop_position(e, true) is .Some(p) { r.same_list("inside $n", [p.x, p.y], at(c, "inside")?, 1e-7) }
+            if move_crop(e, point_in(at(c, "by")?), natural) is .Some(p) { r.same_list("move $n", [p.x, p.y], at(c, "moved")?, 1e-7) }
+        }
+        r.verify()
+        assert crops.len() == 400
+
+        let labels = at(fixture, "labels")?
+        for n in 0..labels.len() {
+            let c = nth(labels, n)?
+            let env = model.Env.for_tests(1)
+            let label = create_placeholder_embeddable_label(element_from(at(c, "e")?)?, mut fonts, mut env)
+            let want = element_from(at(c, "label")?)?
+            label.id = ""
+            label.version_nonce = want.version_nonce
+            label.seed = want.seed
+            let wanted = at(c, "label")?
+            r.same_element("label $n", label, want, .Some(wanted), WIDTH_SLACK)
+        }
+        r.verify()
+        assert labels.len() == 60
+    }
+}

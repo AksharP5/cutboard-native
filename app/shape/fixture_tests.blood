@@ -1,0 +1,223 @@
+/// Reads the elements and number lists that the `oracle/shape*.ts` suites write.
+namespace shape
+
+fn text_of(c: std.json.Cursor) -> str { c.as_str() ?? "" }
+
+fn strings_of(c: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = []
+    let list = c
+    while (list.next_elem() ?? .None) is .Some(x) { out.push(text_of(x)) }
+    out
+}
+
+/// Numbers, with NaN and the infinities as strings.
+fn number_of(c: std.json.Cursor) -> f64 {
+    if (c.as_f64() ?? std.f64.NAN) == (c.as_f64() ?? std.f64.NAN) { return c.as_f64() ?? std.f64.NAN }
+    match text_of(c) {
+        "Infinity" => std.f64.INFINITY
+        "-Infinity" => std.f64.NEG_INFINITY
+        _ => std.f64.NAN
+    }
+}
+
+fn numbers_of(c: std.json.Cursor) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let list = c
+    while (list.next_elem() ?? .None) is .Some(x) { out.push(number_of(x)) }
+    out
+}
+
+fn is_null(c: std.json.Cursor) -> bool { (c.kind() ?? .Null) is .Null }
+
+fn positions_of(c: std.json.Cursor) -> Vec<u64> { [x.to_u64() for x in numbers_of(c)] }
+
+fn point_of(c: std.json.Cursor) -> geo.Point {
+    let xy = numbers_of(c)
+    geo.pt(xy[0], xy[1])
+}
+
+fn type_of(name: str) -> model.ElementType {
+    match name {
+        "selection" => .Selection
+        "rectangle" => .Rectangle
+        "stickynote" => .StickyNote
+        "diamond" => .Diamond
+        "ellipse" => .Ellipse
+        "embeddable" => .Embeddable
+        "iframe" => .Iframe
+        "image" => .Image
+        "frame" => .Frame
+        "magicframe" => .MagicFrame
+        "text" => .Text
+        "line" => .Line
+        "arrow" => .Arrow
+        _ => .Freedraw
+    }
+}
+
+fn arrowhead_of(name: str) -> model.Arrowhead {
+    match name {
+        "arrow" => .Arrow
+        "bar" => .Bar
+        "circle" => .Circle
+        "circle_outline" => .CircleOutline
+        "triangle" => .Triangle
+        "triangle_outline" => .TriangleOutline
+        "diamond" => .Diamond
+        "diamond_outline" => .DiamondOutline
+        "cardinality_one" => .CardinalityOne
+        "cardinality_many" => .CardinalityMany
+        "cardinality_one_or_many" => .CardinalityOneOrMany
+        "cardinality_exactly_one" => .CardinalityExactlyOne
+        "cardinality_zero_or_one" => .CardinalityZeroOrOne
+        _ => .CardinalityZeroOrMany
+    }
+}
+
+fn binding_of(c: std.json.Cursor) -> Option<model.Binding> {
+    let id = if (try c.field("elementId")) is .Ok(v) { text_of(v) } else { return .None }
+    let mode: model.BindMode = match text_of(c.field("mode") ?? c) {
+        "inside" => .Inside
+        "skip" => .Skip
+        _ => .Orbit
+    }
+    .Some(model.Binding { element_id: id, fixed_point: point_of(c.field("fixedPoint") ?? c), mode })
+}
+
+fn element_of(c: std.json.Cursor) -> model.Element {
+    let e = model.Element { status: .Saved }
+    let fields = c
+    while (fields.next_field() ?? .None) is .Some(f) {
+        let v = f.value
+        match std.bytes.to_str(f.key_raw) ?? "" {
+            "id" => e.id = text_of(v)
+            "type" => e.ty = type_of(text_of(v))
+            "x" => e.x = number_of(v)
+            "y" => e.y = number_of(v)
+            "width" => e.width = number_of(v)
+            "height" => e.height = number_of(v)
+            "angle" => e.angle = number_of(v)
+            "backgroundColor" => e.background_color = text_of(v)
+            "strokeWidth" => e.stroke_width = number_of(v)
+            "strokeStyle" => e.stroke_style = if text_of(v) == "dashed" { .Dashed } else { .Dotted }
+            "roughness" => e.roughness = number_of(v)
+            "groupIds" => e.group_ids = strings_of(v)
+            "frameId" => e.frame_id = .Some(text_of(v))
+            "name" => e.name = .Some(text_of(v))
+            "index" => e.index = .Some(text_of(v))
+            "locked" => e.locked = true
+            "isDeleted" => e.is_deleted = true
+            "seed" => e.seed = number_of(v).to_u32()
+            "roundness" => e.roundness = .Some(model.Roundness {
+                ty: number_of(v.field("type") ?? v).to_u8()
+                value: if (try v.field("value")) is .Ok(x) { .Some(number_of(x)) } else { .None }
+            })
+            "arc" => e.arc = .Some(model.EllipseArc { start: number_of(v.field("start") ?? v), sweep: number_of(v.field("sweep") ?? v) })
+            "containerId" => e.container_id = .Some(text_of(v))
+            "labelPosition" => e.label_position = .Some(number_of(v))
+            "points" => {
+                let list = v
+                while (list.next_elem() ?? .None) is .Some(p) { e.points.push(point_of(p)) }
+            }
+            "pressures" => e.pressures = numbers_of(v)
+            "simulatePressure" => e.simulate_pressure = v.as_bool() ?? true
+            "strokeOptions" => {
+                e.stroke_variability = if text_of(v.field("variability") ?? v) == "constant" { .Constant } else { .Variable }
+                e.streamline = number_of(v.field("streamline") ?? v)
+            }
+            "elbowed" => e.elbowed = true
+            "polygon" => e.polygon = true
+            "startArrowhead" => e.start_arrowhead = .Some(arrowhead_of(text_of(v)))
+            "endArrowhead" => e.end_arrowhead = .Some(arrowhead_of(text_of(v)))
+            "startBinding" => e.start_binding = binding_of(v)
+            "endBinding" => e.end_binding = binding_of(v)
+            "boundElements" => {
+                let bound: Vec<model.BoundElement> = []
+                let list = v
+                while (list.next_elem() ?? .None) is .Some(b) {
+                    bound.push(model.BoundElement {
+                        id: text_of(b.field("id") ?? b)
+                        ty: if text_of(b.field("type") ?? b) == "text" { .Text } else { .Arrow }
+                    })
+                }
+                e.bound_elements = .Some(move bound)
+            }
+            _ => {}
+        }
+    }
+    e
+}
+
+fn scene_of(c: std.json.Cursor) -> model.Scene {
+    let elements: Vec<model.Element> = []
+    let list = c
+    while (list.next_elem() ?? .None) is .Some(e) { elements.push(element_of(e)) }
+    model.Scene.new(move elements)
+}
+
+struct Args { nums: Vec<f64>, at: u64 = 0 }
+
+fn Args.num(mut a: Args) -> f64 {
+    a.at += 1
+    a.nums[a.at - 1]
+}
+fn Args.point(mut a: Args) -> geo.Point {
+    let x = a.num()
+    geo.pt(x, a.num())
+}
+fn Args.bounds(mut a: Args) -> geo.Bounds {
+    let p = a.point()
+    let q = a.point()
+    geo.Bounds { x1: p.x, y1: p.y, x2: q.x, y2: q.y }
+}
+
+struct Got { nums: Vec<f64> = [] }
+
+fn Got.num(mut g: Got, x: f64) { g.nums.push(x) }
+fn Got.flag(mut g: Got, x: bool) { g.nums.push(if x { 1.0 } else { 0.0 }) }
+fn Got.point(mut g: Got, p: geo.Point) {
+    g.num(p.x)
+    g.num(p.y)
+}
+fn Got.points(mut g: Got, ps: [geo.Point]) {
+    for p in ps { g.point(p) }
+}
+fn Got.bounds(mut g: Got, b: geo.Bounds) {
+    g.point(geo.pt(b.x1, b.y1))
+    g.point(geo.pt(b.x2, b.y2))
+}
+fn Got.line(mut g: Got, l: geo.LineSegment) {
+    g.point(l.a)
+    g.point(l.b)
+}
+fn Got.outline(mut g: Got, o: Outline) {
+    for l in o.lines { g.line(l) }
+    for c in o.curves {
+        g.point(c.a)
+        g.point(c.b)
+        g.point(c.c)
+        g.point(c.d)
+    }
+}
+
+/// Relative 1e-9, the port rule. The infinities and NaN must match exactly.
+fn same_number(a: f64, b: f64) -> bool {
+    if a.is_nan() || b.is_nan() { return a.is_nan() && b.is_nan() }
+    a == b || (a - b).abs() <= 1e-9 * geo.js.max(1.0, geo.js.max(a.abs(), b.abs()))
+}
+
+/// Where the lists part, if they do.
+fn first_difference(got: [f64], want: [f64]) -> Option<u64> {
+    if got.len() != want.len() { return .Some(std.num.min<u64>(got.len(), want.len())) }
+    for i in 0..got.len() {
+        if !same_number(got[i], want[i]) { return .Some(i) }
+    }
+    .None
+}
+
+fn check_numbers(label: str, got: [f64], want: [f64]) needs { std.test.Asserts } {
+    std.test.assert_eq("$label length", got.len(), want.len())
+    for i in 0..got.len() {
+        if !same_number(got[i], want[i]) { std.test.assert_eq("$label.$i", "${got[i]}", "${want[i]}") }
+    }
+}

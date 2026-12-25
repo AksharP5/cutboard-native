@@ -1,0 +1,206 @@
+/// Font size, font family and alignment. Port of `changeFontSize`, `actionChangeFontFamily`, `actionChangeTextAlign` and
+/// `actionChangeVerticalAlign` in `actionProperties.tsx`.
+namespace editor
+
+/// A preview of more texts, or of longer ones, is too slow to follow the pointer.
+priv const PREVIEW_MAX_TEXTS: u64 = 200
+priv const PREVIEW_MAX_LENGTH: u64 = 5000
+
+/// Changes every text among the selection and its labels, and lays it out again.
+pub fn restyle_texts(mut e: Editor, update: model.ElementUpdate) {
+    for i in e.styled_elements(true) {
+        if !(e.scene.elements[i].ty is .Text) {
+            normalize_note(mut e, i)
+            continue
+        }
+        let old_height = e.scene.elements[i].height
+        e.update_element(i, update.clone())
+        redraw_restyled_text(mut e, i, old_height)
+    }
+}
+
+priv const FONT_SIZE_RELATIVE_INCREASE_STEP: f64 = 0.1
+
+@derive(Copy) pub enum FontSizeChange { To(f64), Larger, Smaller }
+
+priv fn FontSizeChange.of(change: FontSizeChange, size: f64) -> f64 {
+    match change {
+        .To(next) => next
+        .Larger => geo.js.round(size * (1.0 + FONT_SIZE_RELATIVE_INCREASE_STEP))
+        .Smaller => geo.js.round(1.0 / (1.0 + FONT_SIZE_RELATIVE_INCREASE_STEP) * size)
+    }
+}
+
+/// `changeFontSize`. New texts get the size too when all texts now have the same one.
+pub fn change_font_size(mut e: Editor, change: FontSizeChange) -> ActionResult {
+    let fallback: Option<f64> = if change is .To(size) { .Some(size) } else { .None }
+    let common = fallback
+    let selected = e.selection(model.SelectionOptions { include_bound_text_element: true })
+    let sizes: u64 = 0
+    let before: Vec<(u64, model.Element)> = []
+    for i in e.styled_elements(true) {
+        if !(e.scene.elements[i].ty is .Text) {
+            normalize_note(mut e, i)
+            continue
+        }
+        let old = e.scene.elements[i].clone()
+        let size = change.of(model.get_base_font_size(old, e.scene))
+        if sizes == 0 {
+            common = .Some(size)
+            sizes = 1
+        } else if !(common is .Some(c) && c == size) {
+            sizes += 1
+        }
+        let update = shape.get_base_font_size_update(old, size, e.scene)
+        e.update_element(i, move update)
+        redraw_restyled_text(mut e, i, old.height)
+        keep_text_in_place(mut e, i, old)
+        before.push((i, move old))
+    }
+    // Upstream lets the arrows follow the texts as they were.
+    for k in 0..before.len() {
+        let i = before[k].0
+        if !selected.any({ j => j == i }) { continue }
+        std.mem.swap(mut e.scene.elements[i], mut before[k].1)
+        follow_bound_arrows(mut e, i)
+        std.mem.swap(mut e.scene.elements[i], mut before[k].1)
+    }
+    if sizes > 1 { common = fallback }
+    if common is .Some(size) { e.state.current_item_font_size = size }
+    .Done(.Immediately)
+}
+
+/// `offsetElementAfterFontResize`: a free text grows from its middle, and from the side it is aligned to.
+priv fn keep_text_in_place(mut e: Editor, i: u64, old: model.Element) {
+    let text = e.scene.elements[i]
+    if text.is_bound_to_container() || !text.auto_resize { return }
+    let x = match old.text_align {
+        .Left => old.x
+        .Center => old.x + (old.width - text.width) / 2.0
+        .Right => old.x + (old.width - text.width)
+    }
+    let y = old.y + (old.height - text.height) / 2.0
+    let _ = e.scene.mutate(i, model.ElementUpdate { x: .Some(x), y: .Some(y) })
+}
+
+pub fn change_font_family(mut e: Editor, move change: FontFamilyChange) -> ActionResult {
+    let FontFamilyChange { family, hovered, reset_all, reset_containers, open_popup } = move change
+    if open_popup is .Some(popup) { e.state.open_popup = popup }
+    if reset_all { return take_back_preview(mut e) }
+    if family is .Some(picked) {
+        restyle_texts(mut e, font_update(picked))
+        e.state.current_item_font_family = picked.clone()
+        e.state.current_hovered_font_family = .None
+        e.properties.before_preview = []
+        return .Done(.Immediately)
+    }
+    let .Some(tried) = hovered else { return .Done(.Eventually) }
+    if e.state.current_hovered_font_family.is_none() { remember_before_preview(mut e) }
+    e.state.current_hovered_font_family = .Some(tried.clone())
+    if !is_too_much_to_preview(mut e) { preview_font(mut e, tried, reset_containers) }
+    .Done(.Eventually)
+}
+
+priv fn font_update(family: model.FontFamily) -> model.ElementUpdate {
+    model.ElementUpdate { font_family: .Some(family.clone()), line_height: .Some(model.get_font_metadata(family).line_height) }
+}
+
+priv fn is_too_much_to_preview(mut e: Editor) -> bool {
+    let texts = e.selection(model.SelectionOptions { include_bound_text_element: true })
+    texts.retain { i => e.scene.elements[i].ty is .Text }
+    if texts.len() > PREVIEW_MAX_TEXTS { return true }
+    let length: u64 = 0
+    for i in texts {
+        if length >= PREVIEW_MAX_LENGTH { break }
+        length += model.utf16_units(e.scene.elements[i].original_text).len()
+    }
+    length > PREVIEW_MAX_LENGTH
+}
+
+priv fn preview_font(mut e: Editor, family: model.FontFamily, resets_containers: bool) {
+    let update = font_update(family)
+    let changed: Vec<u64> = []
+    for i in e.styled_elements(true) {
+        if !(e.scene.elements[i].ty is .Text) || e.scene.elements[i].font_family == family {
+            normalize_note(mut e, i)
+            continue
+        }
+        e.update_element(i, update.clone())
+        changed.push(i)
+        // Back to the size it had before, so that it does not keep that of the largest font tried.
+        if resets_containers && e.find(e.scene.elements[i].container_id) is .Some(c) {
+            if before_preview(e, c) is .Some(at) {
+                if box_restored(e.scene.elements[c], e.properties.before_preview[at]) is .Some(old_box) {
+                    let _ = shape.mutate_element(mut e.scene, c, move old_box)
+                }
+            }
+        }
+    }
+    for i in changed { redraw_restyled_text(mut e, i, e.scene.elements[i].height) }
+}
+
+/// What the font picker keeps while it is open: the text being edited, or the selection.
+priv fn remember_before_preview(mut e: Editor) {
+    let kept = e.selection(model.SelectionOptions { include_bound_text_element: true })
+    if e.find(e.state.editing_text_element) is .Some(i) {
+        kept.clear()
+        kept.push(i)
+    }
+    e.properties.before_preview = [e.scene.elements[i].clone() for i in kept]
+}
+
+priv fn before_preview(e: Editor, i: u64) -> Option<u64> {
+    let id = e.scene.elements[i].id
+    e.properties.before_preview.find_index { x => x.id == id }
+}
+
+/// Puts back what a live preview changed, and nothing that was changed by others meanwhile.
+priv fn take_back_preview(mut e: Editor) -> ActionResult {
+    if e.state.current_hovered_font_family.is_none() { return .Done(.Never) }
+    e.state.current_hovered_font_family = .None
+    let before = std.mem.take(mut e.properties.before_preview)
+    for old in before {
+        let .Some(i) = e.find(.Some(old.id.clone())) else { continue }
+        if !(old.ty is .Text) {
+            if !before.any({ x => x.ty is .Text && is_id(x.container_id, old.id) }) { continue }
+            if box_restored(e.scene.elements[i], old) is .Some(update) { e.update_element(i, move update) }
+            continue
+        }
+        if e.scene.elements[i].original_text != old.original_text {
+            // The layout is another text's by now.
+            if font_restored(e.scene.elements[i], old) is .Some(update) {
+                e.update_element(i, move update)
+                redraw_restyled_text(mut e, i, e.scene.elements[i].height)
+            }
+            continue
+        }
+        if text_restored(e.scene.elements[i], old) is .Some(update) { e.update_element(i, move update) }
+    }
+    .Done(.Never)
+}
+
+/// `getFontPreviewRevert` for a container. `.None` when nothing differs.
+priv fn box_restored(x: model.Element, old: model.Element) -> Option<model.ElementUpdate> {
+    if x.x == old.x && x.y == old.y && x.width == old.width && x.height == old.height && x.base_height == old.base_height { return .None }
+    let update = model.ElementUpdate { x: .Some(old.x), y: .Some(old.y), width: .Some(old.width), height: .Some(old.height) }
+    if old.ty is .StickyNote { update.base_height = .Some(old.base_height) }
+    .Some(move update)
+}
+
+priv fn font_restored(x: model.Element, old: model.Element) -> Option<model.ElementUpdate> {
+    if x.font_family == old.font_family && x.line_height == old.line_height { return .None }
+    .Some(model.ElementUpdate { font_family: .Some(old.font_family.clone()), line_height: .Some(old.line_height) })
+}
+
+priv fn text_restored(x: model.Element, old: model.Element) -> Option<model.ElementUpdate> {
+    let is_laid_out_alike = x.text == old.text && x.font_size == old.font_size && x.base_font_size == old.base_font_size
+    let boxed = box_restored(x, old)
+    if boxed.is_none() && is_laid_out_alike && font_restored(x, old).is_none() { return .None }
+    let update = std.mem.take(mut boxed) ?? model.ElementUpdate {}
+    update.font_family = .Some(old.font_family.clone())
+    update.line_height = .Some(old.line_height)
+    update.text = .Some(old.text.clone())
+    update.font_size = .Some(old.font_size)
+    update.base_font_size = .Some(old.base_font_size)
+    .Some(move update)
+}

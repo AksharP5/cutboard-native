@@ -1,0 +1,224 @@
+/// The element record. Blood copies enum payloads out of a `match`, so an element is one flat struct with a type
+/// tag, which also keeps ports line-for-line close to upstream. A field that belongs to other types keeps its
+/// default and is never serialized; `keys.blood` owns which keys each type writes.
+namespace model
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ElementType {
+    Selection
+    Rectangle
+    StickyNote
+    Diamond
+    Ellipse
+    Embeddable
+    Iframe
+    Image
+    Frame
+    MagicFrame
+    Text
+    Line
+    Arrow
+    Freedraw
+}
+
+@derive(Copy, Eq, Show) pub enum FillStyle { Hachure, CrossHatch, Solid, Zigzag }
+@derive(Copy, Eq, Show) pub enum StrokeStyle { Solid, Dashed, Dotted }
+@derive(Copy, Eq, Show) pub enum TextAlign { Left, Center, Right }
+@derive(Copy, Eq, Show) pub enum VerticalAlign { Top, Middle, Bottom }
+@derive(Copy, Eq, Show) pub enum BindMode { Inside, Orbit, Skip }
+@derive(Copy, Eq, Show) pub enum ImageStatus { Pending, Saved, Error }
+@derive(Copy, Eq, Show) pub enum StrokeVariability { Variable, Constant }
+
+/// `ROUNDNESS`: legacy = 1, proportional radius = 2, adaptive radius = 3.
+@derive(Copy, Eq, Show)
+pub struct Roundness { pub ty: u8, pub value: Option<f64> = .None }
+
+@derive(Copy, Eq, Show)
+pub enum Arrowhead {
+    Arrow
+    Bar
+    Circle
+    CircleOutline
+    Triangle
+    TriangleOutline
+    Diamond
+    DiamondOutline
+    CardinalityOne
+    CardinalityMany
+    CardinalityOneOrMany
+    CardinalityExactlyOne
+    CardinalityZeroOrOne
+    CardinalityZeroOrMany
+}
+
+/// Built-in families are numeric ids (`FONT_FAMILY`); provider fonts are `"provider:Family"`.
+@derive(Eq, Hash, Show)
+pub enum FontFamily { BuiltIn(u32), Custom(str) }
+
+@derive(Copy, Eq, Show) pub enum BoundType { Arrow, Text }
+
+@derive(Show)
+pub struct BoundElement {
+    pub id: str
+    pub ty: BoundType
+    /// Whether the document writes `type` before `id`. Not part of equality.
+    pub type_first: bool = false
+}
+
+impl Eq for BoundElement {
+    fn eq(a: Self, b: Self) -> bool { a.ty == b.ty && a.id == b.id }
+}
+
+/// The drawn wedge of an ellipse, in the ellipse's parametric angles.
+@derive(Copy, Eq, Show) pub struct EllipseArc { pub start: f64, pub sweep: f64 }
+
+@derive(Copy, Eq, Show)
+pub struct ImageCrop {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+    pub natural_width: f64
+    pub natural_height: f64
+}
+
+/// Property order of a binding in the document; upstream writes all three.
+@derive(Copy, Eq, Show)
+pub enum BindingOrder { ElementModePoint, ElementPointMode, ModeElementPoint }
+
+@derive(Show)
+pub struct Binding {
+    pub element_id: str
+    pub fixed_point: geo.Point
+    pub mode: BindMode
+    /// Not part of equality.
+    pub order: BindingOrder = .ElementModePoint
+}
+
+impl Eq for Binding {
+    fn eq(a: Self, b: Self) -> bool {
+        a.mode == b.mode && a.fixed_point == b.fixed_point && a.element_id == b.element_id
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct FixedSegment { pub start: geo.Point, pub end: geo.Point, pub index: u64 }
+
+/// A property this version does not know, kept so that saving never drops it.
+@derive(Eq)
+pub struct Extra { pub key: str, pub value: std.json.Value }
+
+/// A known property whose JSON the typed field cannot reproduce (an unknown enum value, a nested unknown property,
+/// a number out of range). `value` is written back for as long as the typed field still encodes to `typed`.
+@derive(Eq)
+pub struct RawField { pub key: u8, pub value: std.json.Value, pub typed: str }
+
+pub struct Element {
+    pub id: str = ""
+    pub ty: ElementType = .Rectangle
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub angle: f64 = 0.0
+    pub stroke_color: str = "#1e1e1e"
+    pub background_color: str = "transparent"
+    pub fill_style: FillStyle = .Solid
+    pub stroke_width: f64 = 2.0
+    pub stroke_style: StrokeStyle = .Solid
+    pub roughness: f64 = 1.0
+    pub opacity: f64 = 100.0
+    pub group_ids: Vec<str> = []
+    pub frame_id: Option<str> = .None
+    pub index: Option<str> = .None
+    pub roundness: Option<Roundness> = .None
+    pub seed: u32 = 1
+    pub version: u64 = 1
+    pub version_nonce: u32 = 0
+    pub is_deleted: bool = false
+    pub bound_elements: Option<Vec<BoundElement>> = .None
+    pub updated: f64 = 1.0
+    pub created: Option<f64> = .None
+    pub link: Option<str> = .None
+    pub locked: bool = false
+    pub custom_data: Option<std.json.Value> = .None
+
+    // stickynote
+    pub base_height: f64 = 0.0
+
+    // ellipse
+    pub arc: Option<EllipseArc> = .None
+
+    // image
+    pub file_id: Option<str> = .None
+    pub status: ImageStatus = .Pending
+    pub scale: geo.Point = geo.Point { x: 1.0, y: 1.0 }
+    pub crop: Option<ImageCrop> = .None
+
+    // frame, magicframe
+    pub name: Option<str> = .None
+
+    // text
+    pub text: str = ""
+    pub original_text: str = ""
+    pub font_size: f64 = 20.0
+    pub font_family: FontFamily = .BuiltIn(5)
+    pub base_font_size: Option<f64> = .None
+    pub text_align: TextAlign = .Left
+    pub vertical_align: VerticalAlign = .Top
+    pub container_id: Option<str> = .None
+    pub auto_resize: bool = true
+    pub line_height: f64 = 1.25
+    pub label_position: Option<f64> = .None
+
+    // line, arrow, freedraw
+    pub points: Vec<geo.Point> = []
+
+    // line, arrow
+    pub start_binding: Option<Binding> = .None
+    pub end_binding: Option<Binding> = .None
+    pub start_arrowhead: Option<Arrowhead> = .None
+    pub end_arrowhead: Option<Arrowhead> = .None
+
+    // line
+    pub polygon: bool = false
+
+    // arrow
+    pub elbowed: bool = false
+    pub fixed_segments: Option<Vec<FixedSegment>> = .None
+    pub start_is_special: Option<bool> = .None
+    pub end_is_special: Option<bool> = .None
+
+    // freedraw
+    pub pressures: Vec<f64> = []
+    pub simulate_pressure: bool = true
+    pub stroke_variability: StrokeVariability = .Variable
+    pub streamline: f64 = 0.5
+
+    pub extra: Vec<Extra> = []
+
+    /// The document's property order (`KEY_*`); empty means the order a new element is created in.
+    pub keys: Vec<u8> = []
+    pub raw_fields: Vec<RawField> = []
+}
+
+pub fn Element.bounds_unrotated(e: Element) -> geo.Bounds {
+    geo.Bounds { x1: e.x, y1: e.y, x2: e.x + e.width, y2: e.y + e.height }
+}
+
+/// `isLinearElement`.
+pub fn Element.is_linear(e: Element) -> bool { e.ty is .Line | .Arrow }
+/// `isElbowArrow`.
+pub fn Element.is_elbow_arrow(e: Element) -> bool { e.ty is .Arrow && e.elbowed }
+/// `isFrameLikeElement`.
+pub fn Element.is_frame_like(e: Element) -> bool { e.ty is .Frame | .MagicFrame }
+/// `isIframeLikeElement`.
+pub fn Element.is_iframe_like(e: Element) -> bool { e.ty is .Embeddable | .Iframe }
+/// `isBindableElement(element, true)`: includes locked elements; bound text is not bindable.
+pub fn Element.is_bindable(e: Element) -> bool {
+    match e.ty {
+        .Rectangle | .StickyNote | .Diamond | .Ellipse | .Image | .Embeddable | .Iframe | .Frame | .MagicFrame => true
+        .Text => e.container_id.is_none()
+        _ => false
+    }
+}

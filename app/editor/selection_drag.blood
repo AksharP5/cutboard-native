@@ -1,0 +1,225 @@
+/// Dragging the selection, dropping it into frames, and selecting with a box. Port of the parts of
+/// `components/App.selectionTool.ts` that `selection_tool.blood` does not have.
+namespace editor
+
+/// How far a quick press travels, in screen pixels, before it drags.
+priv const QUICK_DRAG_THRESHOLD: f64 = 2.0
+/// The same for a press held longer than `DRAG_HOLD_DURATION` milliseconds.
+priv const HELD_DRAG_THRESHOLD: f64 = 1.0
+priv const DRAG_HOLD_DURATION: f64 = 100.0
+
+/// `handleSelectionDragOnPointerMove`: drags what is selected, or the image within its crop. `true` when nothing else
+/// should look at the move.
+priv fn drag_selection(mut e: Editor, mut p: Press, event: Pointer, pointer: geo.Point) -> bool {
+    let is_on_selection = p.hit.common_bounding_box || p.hit.all.any({ id => e.is_selected(id) })
+    let selects_points = if e.state.selected_linear_element is .Some(line) {
+        line.is_editing && event.mods.shift && is_id(p.hit.element, line.element_id)
+    } else {
+        false
+    }
+    if !is_on_selection || selects_points || p.drag.is_blocked { return false }
+    let selected = e.selection()
+    if selected.len() > 0 && selected.all({ i => e.scene.elements[i].locked }) { return true }
+
+    // A click that wobbles stays a click. A held press drags sooner, for precise placement, and Alt leaves the most
+    // room, to cycle the selection before duplicating starts.
+    if !p.drag.has_occurred {
+        let threshold = if event.mods.alt { model.DRAGGING_THRESHOLD } else if e.now - p.at > DRAG_HOLD_DURATION { HELD_DRAG_THRESHOLD } else { QUICK_DRAG_THRESHOLD }
+        if geo.js.hypot(event.x - p.down.x, event.y - p.down.y) < threshold { return true }
+    }
+    let frame: Option<u64> = if selected.any({ i => e.scene.elements[i].is_frame_like() }) { .None } else { frame_for_selection(mut e, selected, pointer) }
+    e.highlight_frame(frame)
+    p.drag.has_occurred = true
+
+    let is_lasso = e.state.active_tool.ty is .Lasso && !e.state.active_tool.from_selection
+    if is_lasso && e.trails.lasso.has_current() && !(!(e.ui.form_factor is .Desktop) && p.hit.element.is_some()) { return true }
+    if is_lasso && selected.len() > 0 { e.trails.lasso.end_path() }
+
+    let is_embed_active = if e.state.active_embeddable is .Some(active) { active.state is .Active } else { false }
+    if selected.is_empty() || p.with_command || e.state.editing_text_element.is_some() || is_embed_active { return false }
+    let by = geo.pt(pointer.x - p.drag.origin.x, pointer.y - p.drag.origin.y)
+    if event.mods.shift {
+        // One way only: the one it went furthest.
+        if by.x.abs() < by.y.abs() { by.x = 0.0 } else if by.x.abs() > by.y.abs() { by.y = 0.0 }
+    }
+    if e.state.cropping_element_id.is_some() { if move_crop(mut e, mut p, by) { return true } }
+
+    cache_snap_gaps(mut e, selected, event.mods, false)
+    cache_snap_points(mut e, selected, event.mods, false)
+    if p.dragging.is_none() { begin_drag(mut e, mut p, selected) }
+    let snapped = if p.snap is .Some(subject) {
+        shape.snap_dragged_elements(e.snap, subject, mut by, e.state, event.mods.command())
+    } else {
+        shape.Snapped {}
+    }
+    let snap_offset = snapped.offset
+    e.state.snap_lines = move snapped.lines
+    if e.state.editing_frame.is_none() {
+        let grid: Option<f64> = if event.mods.command() { .None } else { e.grid_size() }
+        if std.mem.take(mut p.dragging) is .Some(dragging) {
+            shape.drag_selected_elements(mut e.scene, mut dragging, by, snap_offset, grid, mut e.fonts)
+            p.dragging = .Some(move dragging)
+        }
+    }
+    e.state.selected_elements_are_being_dragged = true
+    e.state.selection_element = .None
+    if event.mods.alt && !p.hit.has_been_duplicated { duplicate_dragged_selection(mut e, mut p, event) }
+    true
+}
+
+priv fn begin_drag(mut e: Editor, mut p: Press, selected: [u64]) {
+    p.dragging = .Some(shape.ElementsDrag.begin(e.scene, selected))
+    p.snap = shape.SnapSubject.of(e.scene, selected)
+    p.drag.starts.clear()
+    for i in e.selection(model.SelectionOptions { include_bound_text_element: true, include_elements_in_frames: true }) {
+        let x = e.scene.elements[i]
+        p.drag.starts.insert(x.id.clone(), geo.pt(x.x, x.y))
+    }
+}
+
+/// The frame the selection would drop into at the point.
+priv fn frame_for_selection(mut e: Editor, selected: [u64], at: geo.Point) -> Option<u64> {
+    let current: Option<str> = if shape.get_common_frame_id(e.scene, selected) is .Some(id) { .Some(id.to_owned()) } else { .None }
+    let ids = std.mem.take(mut e.state.selected_element_ids)
+    let hits_box_of = ids.clone()
+    e.state.selected_element_ids = move ids
+    e.get_top_layer_frame_at(at, .Some(hits_box_of), current)
+}
+
+/// While an image is cropped, dragging it moves the image under the crop. It follows every move by itself, so that it
+/// comes back at once after being dragged past its edge.
+priv fn move_crop(mut e: Editor, mut p: Press, by: geo.Point) -> bool {
+    if p.hit.element != e.state.cropping_element_id { return false }
+    let .Some(i) = e.find(e.state.cropping_element_id) else { return false }
+    let x = e.scene.elements[i]
+    let .Some(crop) = x.crop else { return false }
+    let .Some(natural) = e.image_size(i) else { return false }
+    let uncropped = shape.get_uncropped_width_and_height(x)
+    let step = geo.pt(
+        (by.x - p.drag.last_offset.x) * (natural.width / uncropped.width),
+        (by.y - p.drag.last_offset.y) * (natural.height / uncropped.height),
+    )
+    p.drag.last_offset = by
+    let c = shape.get_element_absolute_coords(x, e.scene)
+    let center = geo.pt(c.cx, c.cy)
+    let top_left = geo.point_rotate_rads(geo.pt(c.x1, c.y1), center, x.angle)
+    let top_right = geo.point_rotate_rads(geo.pt(c.x2, c.y1), center, x.angle)
+    let bottom_left = geo.point_rotate_rads(geo.pt(c.x1, c.y2), center, x.angle)
+    let top_edge = geo.vector_normalize(geo.vector_subtract(top_right, top_left))
+    let left_edge = geo.vector_normalize(geo.vector_subtract(bottom_left, top_left))
+    let next = crop
+    next.x = geo.clamp(crop.x - geo.vector_dot(step, top_edge) * geo.js.sign(x.scale.x), 0.0, natural.width - crop.width)
+    next.y = geo.clamp(crop.y - geo.vector_dot(step, left_edge) * geo.js.sign(x.scale.y), 0.0, natural.height - crop.height)
+    let _ = e.scene.mutate(i, model.ElementUpdate { crop: .Some(.Some(next)) })
+    true
+}
+
+/// `handleSelectionDragOnPointerUp`: what was dragged joins the frame it is dropped in, or leaves its own, and the
+/// group being edited with it.
+priv fn drop_selection(mut e: Editor, event: Pointer) {
+    let at = e.state.to_scene(event.x, event.y)
+    let selected = e.selection()
+    let frame = frame_for_selection(mut e, selected, at)
+    let selected_ids = [e.scene.elements[i].id.clone() for i in selected]
+    if frame is .Some(f) {
+        let frame_id = e.scene.elements[f].id.clone()
+        if !e.is_selected(frame_id) {
+            let joins = [i for i in selected if shape.is_element_in_frame(e.scene.elements[i], e.scene, e.state)]
+            if e.state.editing_group_id.is_some() {
+                let moved = [i for i in joins if !is_id(e.scene.elements[i].frame_id, frame_id)]
+                leave_edited_group(mut e, moved)
+            }
+            shape.add_elements_to_frame(mut e.scene, joins, frame_id)
+        }
+    } else if e.state.editing_group_id.is_some() {
+        let left = [i for i in selected if e.scene.elements[i].frame_id.is_some() && !shape.is_element_in_frame(e.scene.elements[i], e.scene, e.state)]
+        leave_edited_group(mut e, left)
+    }
+    shape.update_frame_membership_of_selected_elements(mut e.scene, e.state)
+    let dropped = [i for id in selected_ids if e.scene.position(id) is .Some(i)]
+    shape.remove_arrows_without_end_in_frame(mut e.scene, dropped)
+    e.scene.trigger_update()
+}
+
+/// `updateGroupIdsAfterEditingGroup`: takes the elements out of the edited group and everything around it, and breaks
+/// up groups that have one element left.
+priv fn leave_edited_group(mut e: Editor, elements: [u64]) {
+    if elements.is_empty() { return }
+    let group = e.state.editing_group_id.clone() ?? ""
+    for i in elements {
+        let ids = e.scene.elements[i].group_ids.clone()
+        // Upstream slices to -1 for an element that is not in the group, which drops its outermost one.
+        let end = ids.find_index({ id => id == group }) ?? (if ids.is_empty() { 0 } else { ids.len() - 1 })
+        ids.truncate(end)
+        let _ = e.scene.mutate(i, model.ElementUpdate { group_ids: .Some(move ids) })
+    }
+    let members: Map<str, u64> = Map.new()
+    for x in e.scene.elements {
+        for id in x.group_ids {
+            let count = (members.lookup(id) ?? 0) + 1
+            members.insert(id.clone(), count)
+        }
+    }
+    for i in 0..e.scene.elements.len() {
+        let ids = e.scene.elements[i].group_ids
+        if ids.is_empty() { continue }
+        if (members.lookup(ids[ids.len() - 1]) ?? 0) >= 2 { continue }
+        for id in ids {
+            let count = (members.lookup(id) ?? 1) - 1
+            members.insert(id.clone(), count)
+        }
+        let _ = e.scene.mutate(i, model.ElementUpdate { group_ids: .Some([]) })
+    }
+    e.state.editing_group_id = .None
+}
+
+/// `handleBoxSelectionOnPointerMove`: selects what the box takes in, or the points of the line being edited.
+priv fn box_select(mut e: Editor, mut p: Press, event: Pointer) {
+    if !(e.state.active_tool.ty is .Selection) { return }
+    p.box_selected = true
+    if e.state.selected_linear_element is .Some(line) {
+        if line.is_editing {
+            box_select_points(mut e, event)
+            return
+        }
+    }
+    let keeps_selection = true
+    if !event.mods.shift && model.is_some_element_selected(e.scene, e.state.selected_element_ids) {
+        if p.with_command && p.hit.element is .Some(id) {
+            let ids: Set<str> = Set.new()
+            ids.insert(id.clone())
+            let Selection { ids: selected, groups, editing_group } = select_groups_for_selected_elements(e.scene, move ids, e.state.editing_group_id.clone())
+            e.state.selected_element_ids = move selected
+            e.state.selected_group_ids = move groups
+            e.state.editing_group_id = move editing_group
+        } else {
+            keeps_selection = false
+        }
+    }
+    let inside: Vec<u64> = []
+    if e.state.selection_element is .Some(b) {
+        let area = geo.Bounds { x1: b.x, y1: b.y, x2: b.x + b.width, y2: b.y + b.height }
+        let near = e.elements_near_with_groups(area)
+        near.retain { i => !e.scene.elements[i].is_deleted }
+        let options = shape.OverlapOptions { mode: e.state.box_selection_mode, by_visible_part: true }
+        inside = shape.elements_overlapping_bbox(e.scene, near, area, options, mut e.bounds)
+    }
+    let ids = if keeps_selection { e.state.selected_element_ids.clone() } else { Set.new() }
+    for i in inside { ids.insert(e.scene.elements[i].id.clone()) }
+    if p.hit.element is .Some(id) { if inside.is_empty() { ids.insert(id.clone()) } else { ids.remove(id) } }
+    if !keeps_selection { e.state.editing_group_id = .None }
+    let Selection { ids: selected, groups, editing_group } = select_groups_for_selected_elements(e.scene, move ids, e.state.editing_group_id.clone())
+    e.state.selected_element_ids = move selected
+    e.state.selected_group_ids = move groups
+    e.state.editing_group_id = move editing_group
+
+    let line: Option<model.LinearElementEditor> = .None
+    let popup: model.HyperlinkPopup = .Hidden
+    if inside.len() == 1 {
+        let x = e.scene.elements[inside[0]]
+        if x.is_linear() { line = .Some(model.LinearElementEditor.new(x)) }
+        if (x.link ?? "") != "" || x.ty is .Embeddable { popup = .Info }
+    }
+    e.state.selected_linear_element = move line
+    e.state.show_hyperlink_popup = popup
+}

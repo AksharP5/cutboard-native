@@ -1,0 +1,66 @@
+namespace typeface
+
+priv fn script_named(name: str) -> u32 {
+    let wanted = tag(std.text.ascii_lower_str(name))
+    if name == "Nkoo" { return SCRIPT_NKOO }
+    if name == "Laoo" { return SCRIPT_LAOO }
+    for i in 0..SCRIPT_TAGS.len() { if SCRIPT_TAGS[i] == wanted { return i.to_u32() } }
+    SCRIPT_ZZZZ
+}
+
+/// Shapes the cases of `oracle/typeface-shaping.py` and describes those HarfBuzz shapes differently.
+priv fn compare_shaping(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed, NotFound } {
+    let doc = std.json.Doc.parse(std.sys.Fs.read_text(path)?)?
+    let root = doc.root()
+    let report = Report {}
+    let seen: u64 = 0
+    for i in 0..root.len() {
+        let group = item(root, i)?
+        let file = text_of(field(group, "font")?)
+        let d = std.sys.Fs.read(file)?
+        let index = if group.get("index") is .Some(n) { number_of(n).to_u32() } else { 0 }
+        let f = Face { file: 0, index }
+        f.open(d)
+        let script = script_named(text_of(field(group, "script")?))
+        let is_rtl = field(group, "rtl")?.as_bool() ?? false
+        let plan = build_plan(d, f, 0, script, is_rtl)
+        let cases = field(group, "cases")?
+        let b = Buffer {}
+        let spare: Vec<Glyph> = []
+        for j in 0..cases.len() {
+            let text = text_of(item(item(cases, j)?, 0)?)
+            let glyphs = item(item(cases, j)?, 1)?
+            b.reset(script, is_rtl)
+            read_chars(mut b.glyphs, text, 0, text.len())
+            shape_run(d, mut f, plan, mut b, mut spare)
+            // HarfBuzz puts a space of no width where there is nothing to draw.
+            for g in mut b.glyphs { if is_invisible(g) { g.id = f.glyph(d, 0x20) } }
+            seen += 1
+            let want: Vec<str> = []
+            for k in 0..glyphs.len() {
+                let g = item(glyphs, k)?
+                want.push(std.text.join(["${number_of(item(g, n)?)}" for n in 0..5], "/"))
+            }
+            let got = ["${g.id.to_f64()}/${g.cluster.to_f64()}/${g.width().to_f64()}/${g.x.to_f64()}/${g.y.to_f64()}" for g in b.glyphs]
+            if "${got}" != "${want}" {
+                let codes = [std.text.fmt_hex_u64_upper(c.to_u64(), 4) for c in text.chars()]
+                note(mut report, "${script} ${index} ${codes}\n   ${got}\n   ${want}")
+            }
+        }
+    }
+    "${report.wrong} of ${seen}${report.sample}"
+}
+
+test "scripts are shaped as HarfBuzz shapes them" {
+    provide { std.sys.SystemFs } {
+        let wrong = compare_shaping("app/typeface/fixtures/shaping.json")?
+        assert wrong.starts_with("0 of ")
+    }
+}
+
+test "Apple's tables shape as HarfBuzz has them" {
+    provide { std.sys.SystemFs } {
+        let wrong = compare_shaping("app/typeface/fixtures/morx.json")?
+        assert wrong.starts_with("0 of ")
+    }
+}

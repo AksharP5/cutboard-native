@@ -1,0 +1,83 @@
+/// What a page can have open that a browser would show in a window of its own, and the answers to it. Only on Linux: elsewhere the system's web view shows these itself or refuses them.
+namespace web
+
+@derive(Eq, Show, bind.Pack)
+pub enum Want {
+    /// The choices of a `<select>`. One that can't be chosen is empty.
+    Menu { items: Vec<str> }
+    /// `types` are the MIME types it takes, or none for all.
+    Files { many: bool, types: Vec<str> }
+    /// `#rrggbb`
+    Color { color: str }
+    /// A download that needs a place.
+    Save { name: str, address: str }
+}
+
+@derive(Eq, Show, bind.Pack)
+pub enum Choice {
+    Item(u32)
+    Files(Vec<str>)
+    /// Where to save to. What is there gets replaced.
+    Path(str)
+    /// `#rrggbb`
+    Color(str)
+    Nothing
+}
+
+fn Want.takes(w: Want, c: Choice) -> bool {
+    match (w, c) {
+        (_, .Nothing) => true
+        (.Menu { items }, .Item(at)) => at.to_u64() < items.len() && items[at.to_u64()] != ""
+        (.Files { many, .. }, .Files(paths)) => paths.len() == 1 || many && !paths.is_empty()
+        (.Save { .. }, .Path(_)) => true
+        (.Color { .. }, .Color(_)) => true
+        _ => false
+    }
+}
+
+fn Want.expects(w: Want) -> str {
+    match w {
+        .Menu { .. } => "The page has a menu open: give the index of one of its options, or nothing to close it."
+        .Files { many, .. } => if many { "The page asks for files: give their paths, or nothing to refuse." } else { "The page asks for one file: give its path in paths, or nothing to refuse." }
+        .Color { .. } => "The page asks for a colour: give one such as #1e1e1e, or nothing to refuse."
+        .Save { .. } => "The page has a file to save: give the path for it, or nothing to refuse it."
+    }
+}
+
+fn json_list(move items: Vec<std.json.Value>) -> std.json.Value {
+    let Vec { items: raw } = move items
+    .List { items: move raw }
+}
+
+fn Want.json(w: Want) -> std.json.Value {
+    let out = std.json.object()
+    match w {
+        .Menu { items } => {
+            out.push("kind", .Str("menu"))
+            let options: Vec<std.json.Value> = []
+            for k in 0..items.len() {
+                if items[k] == "" { continue }
+                let item = std.json.object()
+                item.push("index", std.json.Value.from_i64(k.to_i64()))
+                item.push("label", .Str(items[k].clone()))
+                options.push((move item).finish())
+            }
+            out.push("options", json_list(move options))
+        }
+        .Files { many, types } => {
+            out.push("kind", .Str("files"))
+            out.push("many", .Bool(many))
+            out.push("types", json_list([std.json.Value.Str(t.clone()) for t in types]))
+        }
+        .Color { color } => {
+            out.push("kind", .Str("color"))
+            out.push("color", .Str(color.clone()))
+        }
+        .Save { name, address } => {
+            out.push("kind", .Str("save"))
+            out.push("name", .Str(name.clone()))
+            out.push("address", .Str(address.clone()))
+        }
+    }
+    (move out).finish()
+}

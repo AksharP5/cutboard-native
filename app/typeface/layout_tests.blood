@@ -1,0 +1,127 @@
+namespace typeface
+
+/// Byte offset of each UTF-16 unit of the text and of its end; the second half of a pair has its character's.
+priv fn unit_offsets(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let c = char_from(text, at)
+        out.push(at)
+        if c >= 0x10000 { out.push(at) }
+        at += char_len(c)
+    }
+    out.push(at)
+    out
+}
+
+/// Compares every character's place, hit tests and selections. Fonts the lines miss are looked for first.
+priv fn compare_places(name: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, std.Malformed, NotFound } {
+    let doc = std.json.Doc.parse(fixture(name)?)?
+    let fonts = test_fonts()?
+    defer fonts.close()
+    let finder = FontFinder.new(["app/typeface/fixtures/fonts/NotoSansArabic-Regular.ttf"], .None)
+    let report = Report {}
+    let root = doc.root()
+    for i in 0..root.len() {
+        let c = item(root, i)?
+        let text = text_of(field(c, "text")?)
+        let offsets = unit_offsets(text)
+        let font = Font { family: num(c, "family").to_u32(), size: num(c, "size") }
+        let is_rtl = field(c, "rtl")?.as_bool() ?? false
+        let line = layout_line(mut fonts, text.replace("\t", " "), font, is_rtl)
+        if name == "mixed" && fonts.load_missing(mut finder) { line = layout_line(mut fonts, text, font, is_rtl) }
+        if text.contains("\t") { continue }
+        let rects = field(c, "rects")?
+        for g in line.graphemes {
+            let left = std.f64.INFINITY
+            let right = -std.f64.INFINITY
+            for j in 0..rects.len() {
+                if offsets[j] < g.start || offsets[j] >= g.end { continue }
+                left = std.num.min(left, number_of(item(item(rects, j)?, 0)?))
+                right = std.num.max(right, number_of(item(item(rects, j)?, 1)?))
+            }
+            if (left - g.left).abs() > 0.05 || (right - g.right).abs() > 0.05 {
+                note(mut report, "family ${font.family} ${font.size}px rtl ${is_rtl} '${text}' at ${g.start}: ${g.left}..${g.right}, not ${left}..${right}")
+                break
+            }
+        }
+        let hits = field(c, "hits")?
+        for j in 0..hits.len() {
+            let x = number_of(item(item(hits, j)?, 0)?)
+            let at = offsets[number_of(item(item(hits, j)?, 1)?).to_u64()]
+            // Where directions meet Chromium's canvas prefers the run before, whose edge is at the same place.
+            let mine = line.caret_near(line.offset_at(x), x)
+            let is_same = line.offset_at(x) == at || line.graphemes.any({ g => g.is_rtl }) && (mine - line.caret_near(at, x)).abs() < 0.001
+            if !is_same { note(mut report, "${font.family} rtl ${is_rtl} '${text}' hit at ${x}: ${line.offset_at(x)}, not ${at}, ${line.caret_x(at)}") }
+        }
+        let selected = field(c, "selected")?
+        let from = offsets[number_of(item(selected, 0)?).to_u64()]
+        let to = offsets[number_of(item(selected, 1)?).to_u64()]
+        let parts = field(c, "parts")?
+        let got = line.selection(from, to)
+        // Chromium lists adjoining parts one by one, and empty ones.
+        let want: Vec<(f64, f64)> = []
+        for j in 0..parts.len() {
+            let part = item(parts, j)?
+            let edges = (number_of(item(part, 0)?), number_of(item(part, 1)?))
+            if edges.0 == edges.1 { continue }
+            if want.is_empty() || (want[want.len() - 1].1 - edges.0).abs() > 0.05 { want.push(edges) } else { want[want.len() - 1].1 = edges.1 }
+        }
+        let is_same = want.len() == got.len()
+        for j in 0..std.num.min(want.len(), got.len()) {
+            if (want[j].0 - got[j].0).abs() > 0.05 || (want[j].1 - got[j].1).abs() > 0.05 { is_same = false }
+        }
+        if !is_same { note(mut report, "${font.family} rtl ${is_rtl} '${text}' ${from}..${to}: ${got}, not ${want}") }
+    }
+    "${report.wrong} of ${root.len()}${report.sample}"
+}
+
+test "characters stand where Chromium puts them" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } { assert compare_places("carets")? == "0 of 281" }
+}
+
+test "characters of lines with both directions stand where Chromium puts them" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } { assert compare_places("mixed")? == "0 of 164" }
+}
+
+test "words are moved over and selected as in Chromium" {
+    provide { std.sys.SystemFs } {
+        let doc = std.json.Doc.parse(fixture("carets")?)?
+        let report = Report {}
+        let root = doc.root()
+        for i in 0..root.len() {
+            let c = item(root, i)?
+            let text = text_of(field(c, "text")?)
+            let offsets = unit_offsets(text)
+            let right = field(c, "right")?
+            let left = field(c, "left")?
+            let words = field(c, "words")?
+            let has_pairs = false
+            for j in 1..offsets.len() { if offsets[j] == offsets[j - 1] { has_pairs = true } }
+            for j in 0..offsets.len() {
+                let at = offsets[j]
+                if (j > 0 && offsets[j - 1] == at) || at > 0 && next_grapheme(text, previous_grapheme(text, at)) != at { continue }
+                let to = offsets[number_of(item(right, j)?).to_u64()]
+                if next_word(text, at, false) != to {
+                    note(mut report, "'${text}' right from ${at}: ${next_word(text, at, false)}, not ${to}")
+                    break
+                }
+                let back = offsets[number_of(item(left, j)?).to_u64()]
+                if previous_word(text, at) != back {
+                    note(mut report, "'${text}' left from ${at}: ${previous_word(text, at)}, not ${back}")
+                    break
+                }
+                // Chromium counts wrong for characters that take two UTF-16 units.
+                if j >= words.len() || has_pairs { continue }
+                let from = offsets[number_of(item(item(words, j)?, 0)?).to_u64()]
+                let end = offsets[number_of(item(item(words, j)?, 1)?).to_u64()]
+                let word = word_at(text, at)
+                if word.0 != from || word.1 != end {
+                    note(mut report, "'${text}' word at ${at}: ${word.0}..${word.1}, not ${from}..${end}")
+                    break
+                }
+            }
+        }
+        assert "${report.wrong} of ${root.len()}${report.sample}" == "0 of ${root.len()}"
+    }
+}

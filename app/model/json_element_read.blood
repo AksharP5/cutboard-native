@@ -1,0 +1,535 @@
+/// Reads elements straight from JSON text into `Element`, without an intermediate tree. Nothing is repaired here
+/// (`restore.blood` does that): what a typed field cannot hold goes to `raw_fields`, unknown properties to `extra`.
+namespace model
+
+/// Buffers reused between elements.
+pub struct ElementReader {
+    /// The previous element's property order, used to guess the next key.
+    priv previous: Vec<u8> = []
+}
+
+pub fn ElementReader.new() -> ElementReader { ElementReader {} }
+
+priv fn utf8(bytes: [u8]) -> str { std.bytes.to_str(bytes) ?? "" }
+
+/// A property name as `Pull.next_field_key` gives it, escapes and all, decoded.
+priv fn key_text(raw: [u8]) -> str {
+    if std.bytes.find_byte(raw, 0, raw.len(), '\\') == raw.len() { return utf8(raw) }
+    let quoted = std.bytes.Bytes.new()
+    quoted.push_byte('"')
+    quoted.push_bytes(raw)
+    quoted.push_byte('"')
+    let at: u64 = 0
+    std.json.get_str(quoted.view_of(), mut at) ?? utf8(raw)
+}
+
+/// Consumes `null` as `.None`.
+@inline
+priv fn read_opt_str(mut p: std.json.Pull) -> Option<str> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return .None
+    }
+    .Some(p.read_str()?)
+}
+
+@inline
+priv fn read_opt_number(mut p: std.json.Pull) -> Option<f64> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return .None
+    }
+    .Some(p.read_f64()?)
+}
+
+@inline
+priv fn read_opt_bool(mut p: std.json.Pull) -> Option<bool> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return .None
+    }
+    .Some(p.read_bool()?)
+}
+
+/// The value is valid JSON but not something the typed field can hold.
+@derive(Copy) priv struct Odd {}
+
+/// Exactly `[number, number]`.
+@inline
+priv fn read_point(mut p: std.json.Pull) -> geo.Point fails { std.json.Bad, Odd } {
+    p.enter_array()?
+    if p.next_elem_kind()? is .None { fail Odd {} }
+    let x = p.read_f64()?
+    if p.next_elem_kind()? is .None { fail Odd {} }
+    let y = p.read_f64()?
+    if p.next_elem_kind()? is .Some(_) { fail Odd {} }
+    geo.Point { x: x, y: y }
+}
+
+priv fn expect_key(mut p: std.json.Pull, name: str) fails { std.json.Bad, Odd } {
+    let want: [u8] = name
+    if p.next_field_key()? is .Some(key) {
+        if std.bytes.eq(key, want) { return }
+    }
+    fail Odd {}
+}
+
+priv fn expect_end(mut p: std.json.Pull) fails { std.json.Bad, Odd } {
+    if p.next_field_key()? is .Some(_) { fail Odd {} }
+}
+
+priv fn read_mode(mut p: std.json.Pull) -> BindMode fails { std.json.Bad, Odd } {
+    match BindMode.parse(p.read_str()?) {
+        .Some(mode) => mode
+        .None => fail Odd {}
+    }
+}
+
+/// Only the three shapes upstream writes; older schemas stay raw for `restore` to migrate.
+priv fn read_binding(mut p: std.json.Pull) -> Option<Binding> fails { std.json.Bad, Odd } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return .None
+    }
+    p.enter_object()?
+    let id: Option<str> = .None
+    let point: Option<geo.Point> = .None
+    let mode: Option<BindMode> = .None
+    let order: BindingOrder = .ElementModePoint
+    while p.next_field_key()? is .Some(key) {
+        let name = utf8(key)
+        if name == "elementId" && id.is_none() {
+            id = .Some(p.read_str()?)
+        } else if name == "fixedPoint" && point.is_none() && id.is_some() {
+            if mode.is_none() { order = .ElementPointMode }
+            point = .Some(read_point(mut p)?)
+        } else if name == "mode" && mode.is_none() {
+            if id.is_none() { order = .ModeElementPoint }
+            mode = .Some(read_mode(mut p)?)
+        } else {
+            fail Odd {}
+        }
+    }
+    let .Some(element_id) = id else { fail Odd {} }
+    let .Some(fixed_point) = point else { fail Odd {} }
+    let .Some(bind_mode) = mode else { fail Odd {} }
+    .Some(Binding { element_id: move element_id, fixed_point, mode: bind_mode, order })
+}
+
+priv fn read_bound_elements(mut p: std.json.Pull) -> Option<Vec<BoundElement>> fails { std.json.Bad, Odd } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return .None
+    }
+    p.enter_array()?
+    let items: Vec<BoundElement> = []
+    while p.next_elem_kind()? is .Some(_) {
+        p.enter_object()?
+        let id: Option<str> = .None
+        let ty: Option<BoundType> = .None
+        let type_first = false
+        while p.next_field_key()? is .Some(key) {
+            let name = utf8(key)
+            if name == "id" && id.is_none() {
+                id = .Some(p.read_str()?)
+            } else if name == "type" && ty.is_none() {
+                type_first = id.is_none()
+                ty = BoundType.parse(p.read_str()?)
+                if ty.is_none() { fail Odd {} }
+            } else {
+                fail Odd {}
+            }
+        }
+        let .Some(bound_id) = id else { fail Odd {} }
+        let .Some(bound_type) = ty else { fail Odd {} }
+        items.push(BoundElement { id: move bound_id, ty: bound_type, type_first })
+    }
+    .Some(move items)
+}
+
+priv fn read_fixed_segments(mut p: std.json.Pull) -> Option<Vec<FixedSegment>> fails { std.json.Bad, Odd } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return .None
+    }
+    p.enter_array()?
+    let items: Vec<FixedSegment> = []
+    while p.next_elem_kind()? is .Some(_) {
+        p.enter_object()?
+        expect_key(mut p, "index")?
+        let index = p.read_u64()?
+        expect_key(mut p, "start")?
+        let start = read_point(mut p)?
+        expect_key(mut p, "end")?
+        let end = read_point(mut p)?
+        expect_end(mut p)?
+        items.push(FixedSegment { start, end, index })
+    }
+    .Some(move items)
+}
+
+priv fn read_crop(mut p: std.json.Pull) -> Option<ImageCrop> fails { std.json.Bad, Odd } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return .None
+    }
+    p.enter_object()?
+    expect_key(mut p, "x")?
+    let x = p.read_f64()?
+    expect_key(mut p, "y")?
+    let y = p.read_f64()?
+    expect_key(mut p, "width")?
+    let width = p.read_f64()?
+    expect_key(mut p, "height")?
+    let height = p.read_f64()?
+    expect_key(mut p, "naturalWidth")?
+    let natural_width = p.read_f64()?
+    expect_key(mut p, "naturalHeight")?
+    let natural_height = p.read_f64()?
+    expect_end(mut p)?
+    .Some(ImageCrop { x, y, width, height, natural_width, natural_height })
+}
+
+priv fn read_roundness(mut p: std.json.Pull) -> Option<Roundness> fails { std.json.Bad, Odd } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return .None
+    }
+    p.enter_object()?
+    expect_key(mut p, "type")?
+    let ty = p.read_u64()?
+    if ty < 1 || ty > 3 { fail Odd {} }
+    let r = Roundness { ty: ty.to_u8() }
+    if p.next_field_key()? is .Some(key) {
+        if utf8(key) != "value" { fail Odd {} }
+        r.value = .Some(p.read_f64()?)
+        expect_end(mut p)?
+    }
+    .Some(r)
+}
+
+priv fn read_arc(mut p: std.json.Pull) -> Option<EllipseArc> fails { std.json.Bad, Odd } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return .None
+    }
+    p.enter_object()?
+    expect_key(mut p, "start")?
+    let start = p.read_f64()?
+    expect_key(mut p, "sweep")?
+    let sweep = p.read_f64()?
+    expect_end(mut p)?
+    .Some(EllipseArc { start, sweep })
+}
+
+priv fn read_arrowhead(mut p: std.json.Pull) -> Option<Arrowhead> fails { std.json.Bad, Odd } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return .None
+    }
+    let head = Arrowhead.parse(p.read_str()?)
+    if head.is_none() { fail Odd {} }
+    head
+}
+
+priv fn read_u32(mut p: std.json.Pull) -> u32 fails { std.json.Bad, Odd } {
+    let n = p.read_u64()?
+    if n > 4294967295 { fail Odd {} }
+    n.to_u32()
+}
+
+@inline
+priv fn known<T>(move v: Option<T>) -> T fails { Odd } {
+    match v {
+        .Some(x) => x
+        .None => fail Odd {}
+    }
+}
+
+/// Reads the value of `key` into its field, points and pressures aside. A failure leaves the field at its default.
+priv fn read_field(mut e: Element, key: u8, mut p: std.json.Pull) fails { std.json.Bad, Odd } {
+    match key {
+        KEY_ID => { e.id = p.read_str()? }
+        KEY_TYPE => { e.ty = known(ElementType.parse(p.read_str()?))? }
+        KEY_X => { e.x = p.read_f64()? }
+        KEY_Y => { e.y = p.read_f64()? }
+        KEY_WIDTH => { e.width = p.read_f64()? }
+        KEY_HEIGHT => { e.height = p.read_f64()? }
+        KEY_ANGLE => { e.angle = p.read_f64()? }
+        KEY_STROKE_COLOR => { e.stroke_color = p.read_str()? }
+        KEY_BACKGROUND_COLOR => { e.background_color = p.read_str()? }
+        KEY_FILL_STYLE => { e.fill_style = known(FillStyle.parse(p.read_str()?))? }
+        KEY_STROKE_WIDTH => { e.stroke_width = p.read_f64()? }
+        KEY_STROKE_STYLE => { e.stroke_style = known(StrokeStyle.parse(p.read_str()?))? }
+        KEY_ROUGHNESS => { e.roughness = p.read_f64()? }
+        KEY_OPACITY => { e.opacity = p.read_f64()? }
+        KEY_GROUP_IDS => {
+            p.enter_array()?
+            let ids: Vec<str> = []
+            while p.next_elem_kind()? is .Some(_) { ids.push(p.read_str()?) }
+            e.group_ids = move ids
+        }
+        KEY_FRAME_ID => { e.frame_id = read_opt_str(mut p)? }
+        KEY_INDEX => { e.index = read_opt_str(mut p)? }
+        KEY_ROUNDNESS => { e.roundness = read_roundness(mut p)? }
+        KEY_SEED => { e.seed = read_u32(mut p)? }
+        KEY_VERSION => { e.version = p.read_u64()? }
+        KEY_VERSION_NONCE => { e.version_nonce = read_u32(mut p)? }
+        KEY_IS_DELETED => { e.is_deleted = p.read_bool()? }
+        KEY_BOUND_ELEMENTS => { e.bound_elements = read_bound_elements(mut p)? }
+        KEY_UPDATED => { e.updated = p.read_f64()? }
+        KEY_CREATED => { e.created = read_opt_number(mut p)? }
+        KEY_LINK => { e.link = read_opt_str(mut p)? }
+        KEY_LOCKED => { e.locked = p.read_bool()? }
+        KEY_CUSTOM_DATA => { e.custom_data = .Some(p.decode<std.json.Value>()?) }
+        KEY_BASE_HEIGHT => { e.base_height = p.read_f64()? }
+        KEY_ARC => { e.arc = read_arc(mut p)? }
+        KEY_STATUS => { e.status = known(ImageStatus.parse(p.read_str()?))? }
+        KEY_FILE_ID => { e.file_id = read_opt_str(mut p)? }
+        KEY_SCALE => { e.scale = read_point(mut p)? }
+        KEY_CROP => { e.crop = read_crop(mut p)? }
+        KEY_NAME => { e.name = read_opt_str(mut p)? }
+        KEY_TEXT => { e.text = p.read_str()? }
+        KEY_FONT_SIZE => { e.font_size = p.read_f64()? }
+        KEY_BASE_FONT_SIZE => { e.base_font_size = read_opt_number(mut p)? }
+        KEY_FONT_FAMILY => {
+            if p.peek_kind()? is .Str {
+                e.font_family = .Custom(p.read_str()?)
+            } else {
+                e.font_family = .BuiltIn(read_u32(mut p)?)
+            }
+        }
+        KEY_TEXT_ALIGN => { e.text_align = known(TextAlign.parse(p.read_str()?))? }
+        KEY_VERTICAL_ALIGN => { e.vertical_align = known(VerticalAlign.parse(p.read_str()?))? }
+        KEY_CONTAINER_ID => { e.container_id = read_opt_str(mut p)? }
+        KEY_ORIGINAL_TEXT => { e.original_text = p.read_str()? }
+        KEY_AUTO_RESIZE => { e.auto_resize = p.read_bool()? }
+        KEY_LINE_HEIGHT => { e.line_height = p.read_f64()? }
+        KEY_LABEL_POSITION => { e.label_position = read_opt_number(mut p)? }
+        KEY_START_BINDING => { e.start_binding = read_binding(mut p)? }
+        KEY_END_BINDING => { e.end_binding = read_binding(mut p)? }
+        KEY_START_ARROWHEAD => { e.start_arrowhead = read_arrowhead(mut p)? }
+        KEY_END_ARROWHEAD => { e.end_arrowhead = read_arrowhead(mut p)? }
+        KEY_POLYGON => { e.polygon = p.read_bool()? }
+        KEY_ELBOWED => { e.elbowed = p.read_bool()? }
+        KEY_FIXED_SEGMENTS => { e.fixed_segments = read_fixed_segments(mut p)? }
+        KEY_START_IS_SPECIAL => { e.start_is_special = read_opt_bool(mut p)? }
+        KEY_END_IS_SPECIAL => { e.end_is_special = read_opt_bool(mut p)? }
+        KEY_SIMULATE_PRESSURE => { e.simulate_pressure = p.read_bool()? }
+        KEY_STROKE_OPTIONS => {
+            p.enter_object()?
+            expect_key(mut p, "variability")?
+            let variability = known(StrokeVariability.parse(p.read_str()?))?
+            expect_key(mut p, "streamline")?
+            let streamline = p.read_f64()?
+            expect_end(mut p)?
+            e.stroke_variability = variability
+            e.streamline = streamline
+        }
+        _ => { p.skip_value()? }
+    }
+}
+
+/// Reads one property, keeping the document's own JSON when the typed field cannot hold it.
+priv fn read_known(mut e: Element, key: u8, src: [u8], mut p: std.json.Pull) fails { std.json.Bad } {
+    let start = p.offset()
+    let fits = match key {
+        KEY_POINTS => read_points(mut e.points, mut p)?
+        KEY_PRESSURES => read_pressures(mut e.pressures, mut p)?
+        KEY_GROUP_IDS | KEY_ROUNDNESS | KEY_BOUND_ELEMENTS | KEY_ARC | KEY_SCALE | KEY_CROP | KEY_START_BINDING |
+        KEY_END_BINDING | KEY_FIXED_SEGMENTS | KEY_STROKE_OPTIONS => {
+            let nested = fits_nested(mut e, key, p)
+            p.skip_value()?
+            nested
+        }
+        _ => try {
+            read_field(mut e, key, mut p)?
+            true
+        } catch { std.json.Bad { .. } | Odd { .. } => false }
+    }
+    if fits { return }
+    if p.offset() == start { p.skip_value()? }
+    let value = std.json.Value.parse_bytes(src[start..p.offset()])?
+    set_raw(mut e, key, move value)
+}
+
+/// Reads on a copy of the parser, since a failure inside a container leaves it part way through.
+priv fn fits_nested(mut e: Element, key: u8, p: std.json.Pull) -> bool {
+    let probe = p
+    try {
+        read_field(mut e, key, mut probe)?
+        true
+    } catch { std.json.Bad { .. } | Odd { .. } => false }
+}
+
+/// Reads every point, or answers false (leaving `out` empty) after passing a value that is not a point list.
+priv fn read_points(mut out: Vec<geo.Point>, mut p: std.json.Pull) -> bool fails { std.json.Bad } {
+    out.clear()
+    if !(p.peek_kind()? is .Array) {
+        p.skip_value()?
+        return false
+    }
+    let fits = true
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(kind) {
+        if !(kind is .Array) {
+            fits = false
+            p.skip_value()?
+            continue
+        }
+        p.enter_array()?
+        let point = geo.Point { x: 0.0, y: 0.0 }
+        let count: u64 = 0
+        while p.next_elem_kind()? is .Some(inner) {
+            count += 1
+            if !(inner is .Number) || count > 2 {
+                fits = false
+                p.skip_value()?
+                continue
+            }
+            let x = try { p.read_f64()? } catch { std.json.Bad { .. } => std.f64.NAN }
+            if std.f64.is_nan(x) {
+                fits = false
+                p.skip_value()?
+            }
+            if count == 1 { point.x = x } else { point.y = x }
+        }
+        if count != 2 { fits = false }
+        out.push(point)
+    }
+    if !fits { out.clear() }
+    fits
+}
+
+priv fn read_pressures(mut out: Vec<f64>, mut p: std.json.Pull) -> bool fails { std.json.Bad } {
+    out.clear()
+    if !(p.peek_kind()? is .Array) {
+        p.skip_value()?
+        return false
+    }
+    let fits = true
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) {
+        let x = try { p.read_f64()? } catch { std.json.Bad { .. } => std.f64.NAN }
+        if std.f64.is_nan(x) {
+            fits = false
+            p.skip_value()?
+        }
+        out.push(x)
+    }
+    if !fits { out.clear() }
+    fits
+}
+
+/// The element's type when it is not the first type-dependent thing in the object. `at` stands after a key.
+priv fn look_ahead_type(at: std.json.Pull) -> ElementType fails { std.json.Bad } {
+    let p = at
+    let found: ElementType = .Selection
+    p.skip_value()?
+    while p.next_field_key()? is .Some(name) {
+        if utf8(name) == "type" && p.peek_kind()? is .Str {
+            found = ElementType.parse(p.read_str()?) ?? .Selection
+        } else {
+            p.skip_value()?
+        }
+    }
+    found
+}
+
+/// Reads the object at the parser's value position; `src` is the text `p` parses. An unknown `type` reads as `.Selection` with the original
+/// name in `raw_fields`, and all of its type-specific properties in `extra`.
+pub fn ElementReader.read(mut r: ElementReader, src: [u8], mut p: std.json.Pull) -> Element fails { std.json.Bad } {
+    let e = Element { ty: .Selection, simulate_pressure: false }
+    let guesses = std.mem.take(mut r.previous)
+    let keys: Vec<u8> = Vec.with_capacity(guesses.len())
+    let seen: u64 = 0
+    let typed = false
+    p.enter_object()?
+    while p.next_field_key()? is .Some(name) {
+        let guess = if keys.len() < guesses.len() { guesses[keys.len()] } else { KEY_EXTRA }
+        let found = find_key(name, guess)
+        let key = found ?? KEY_EXTRA
+        let unknown = if key == KEY_EXTRA { key_text(name) } else { "" }
+        if key == KEY_TYPE { typed = true }
+        if key > KEY_CUSTOM_DATA && key != KEY_EXTRA && !typed {
+            e.ty = look_ahead_type(p)?
+            typed = true
+        }
+        if key == KEY_EXTRA || !key_belongs(key, e.ty) {
+            let owned = if key == KEY_EXTRA { move unknown } else { KEY_NAMES[key.to_u64()].clone() }
+            read_extra(mut e, mut keys, move owned, mut p)?
+            continue
+        }
+        let bit: u64 = 1 << key.to_u64()
+        if seen & bit == 0 {
+            keys.push(key)
+        } else {
+            e.raw_fields.retain { raw => raw.key != key }
+        }
+        seen = seen | bit
+        read_known(mut e, key, src, mut p)?
+    }
+    e.keys = keys.clone()
+    r.previous = move keys
+    if e.extra.len() > 0 { hoist_index_keys(mut e) }
+    e
+}
+
+priv fn read_extra(mut e: Element, mut keys: Vec<u8>, move name: str, mut p: std.json.Pull) fails { std.json.Bad } {
+    let value = p.decode<std.json.Value>()?
+    for i in 0..e.extra.len() {
+        if e.extra[i].key == name {
+            e.extra[i].value = move value
+            return
+        }
+    }
+    keys.push(KEY_EXTRA)
+    e.extra.push(Extra { key: move name, value: move value })
+}
+
+/// JavaScript lists array-index property names before all others, in numeric order.
+priv fn hoist_index_keys(mut e: Element) {
+    let names: Vec<str> = [x.key.clone() for x in e.extra]
+    let count: u64 = 0
+    for name in names {
+        if array_index(name).is_some() { count += 1 }
+    }
+    if count == 0 { return }
+    let order = js_key_positions(names.view_of())
+    let keys: Vec<u8> = []
+    for _ in 0..count { keys.push(KEY_EXTRA) }
+    let nth: u64 = 0
+    for key in e.keys {
+        if key == KEY_EXTRA {
+            nth += 1
+            if array_index(names[nth - 1]).is_some() { continue }
+        }
+        keys.push(key)
+    }
+    let extra: Vec<Extra> = []
+    for at in order { extra.push(e.extra[at].clone()) }
+    e.keys = move keys
+    e.extra = move extra
+}
+
+/// One element from its own JSON text.
+pub fn read_element(text: str) -> Element fails { std.json.Bad } {
+    let p = std.json.Pull.new(text)
+    let r = ElementReader.new()
+    r.read(text, mut p)?
+}
+
+test "unknown and malformed properties survive a round trip in place" {
+    let text = "{\n  \"points\": [\n    [\n      0,\n      null\n    ]\n  ],\n  \"7\": 1,\n  \"type\": \"line\",\n  \"zeta\": {\n    \"b\": 1,\n    \"a\": []\n  },\n  \"seed\": -4,\n  \"id\": \"q\"\n}"
+    let e = read_element(text)?
+    assert e.ty is .Line && e.id == "q" && e.points.is_empty() && e.seed == 1
+    let out = std.bytes.Bytes.new()
+    let w = ElementWriter.new()
+    w.push(mut out, e, 0)
+    let wrote = out.to_str()?
+    assert wrote.starts_with("{\n  \"7\": 1,\n  \"points\": [") && wrote.len() == text.len()
+    e.seed = 9
+    out.clear()
+    w.push(mut out, e, 0)
+    assert out.to_str()?.contains("\"seed\": 9")
+}

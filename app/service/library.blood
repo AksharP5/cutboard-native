@@ -1,0 +1,221 @@
+/// The library of reusable items. It is one file, which every process reads afresh and changes under a lock.
+namespace service
+
+priv enum LibraryChange {
+    /// New items come first. Those that are there already are left out.
+    Add(Vec<model.LibraryItem>)
+    Remove(Vec<str>)
+    /// The whole library as the window has it.
+    Replace(Vec<model.LibraryItem>)
+}
+
+/// What a change came to: the ids that were added or removed, and the library's new version.
+priv struct LibraryOutcome { ids: Vec<str>, revision: str }
+
+/// The items on disk and the version of the file.
+priv fn load_library(places: Places) -> (Vec<model.LibraryItem>, str) needs { std.sys.Fs } fails { Failure } {
+    let path = places.library()
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return ([], content_hash(""))
+        std.sys.IoError { .. } | std.Malformed { .. } => fail failure("UNREADABLE", "Could not read the library at $path.")
+    }
+    let library = model.read_library(text, .Unpublished) catch { _ => fail failure("INVALID_FILE", "The library at $path is damaged. Move it away to start a new one.") }
+    (library.items.clone(), content_hash(text))
+}
+
+priv fn change_library(places: Places, mut env: model.Env, move change: LibraryChange) -> LibraryOutcome needs { std.sys.Fs } fails { Failure } {
+    make_private_folder(places.data) catch { why => fail failure("WRITE_FAILED", "Could not write the library: $why") }
+    let .Some(claim) = take_lock(places.runtime, "library", true)? else { fail failure("BUSY", "The library is in use.") }
+    let done = try change_locked(places, mut env, move change)
+    claim.release()
+    done?
+}
+
+priv fn change_locked(places: Places, mut env: model.Env, move change: LibraryChange) -> LibraryOutcome needs { std.sys.Fs } fails { Failure } {
+    let (items, revision) = load_library(places)?
+    let ids: Vec<str> = []
+    match move change {
+        .Add(given) => {
+            let added: Vec<model.LibraryItem> = []
+            for item in move given {
+                if items.any({ x => is_same_item(x, item) }) || added.any({ x => is_same_item(x, item) }) { continue }
+                if item.id == "" || items.any({ x => x.id == item.id }) || added.any({ x => x.id == item.id }) { item.id = env.random_id() }
+                ids.push(item.id.clone())
+                added.push(move item)
+            }
+            added.append_move(move items)
+            items = move added
+        }
+        .Remove(given) => {
+            for id in given { if !items.any({ x => x.id == id }) { fail failure("NOT_FOUND", "Unknown library item: $id") } }
+            items.retain({ x => !given.contains(x.id) })
+            ids = move given
+        }
+        .Replace(given) => {
+            ids = [x.id.clone() for x in given]
+            items = move given
+        }
+    }
+    let text = model.serialize_library_as_json(items, model.EXPORT_SOURCE)
+    if content_hash(text) == revision { return LibraryOutcome { ids: move ids, revision } }
+    std.sys.Fs.write(places.library(), std.bytes.of_str(text)) catch { why => fail failure("WRITE_FAILED", "Could not write the library: $why") }
+    LibraryOutcome { ids: move ids, revision: content_hash(text) }
+}
+
+/// Whether two items show the same, whatever versions their elements have.
+priv fn is_same_item(a: model.LibraryItem, b: model.LibraryItem) -> bool {
+    a.elements.len() == b.elements.len() && drawn_item(a) == drawn_item(b)
+}
+
+priv fn drawn_item(item: model.LibraryItem) -> u64 {
+    let plain = item.clone()
+    for i in 0..plain.elements.len() { plain.elements[i].index = .None }
+    content_of(model.serialize_library_as_json([model.LibraryItem { id: "", elements: std.mem.take(mut plain.elements), extra: plain.extra.clone() }], ""))
+}
+
+/// Stores the library as a window has it.
+pub fn store_library(places: Places, move items: Vec<model.LibraryItem>) needs { std.sys.Fs } fails { Failure } {
+    let env = model.Env.new(0, 0.0)
+    let _ = change_library(places, mut env, .Replace(move items))?
+}
+
+/// Something that is different once anybody changed the library.
+pub fn library_stamp(places: Places) -> str needs { std.sys.Fs } {
+    if stamp_of(places.library()) is .Some((len, modified)) { "$len $modified" } else { "none" }
+}
+
+/// The library for a window that opens.
+pub fn stored_library(places: Places) -> Vec<model.LibraryItem> needs { std.sys.Fs } fails { Failure } { load_library(places)?.0 }
+
+/// `library_get`
+priv fn read_library_items(places: Places, mut e: editor.Editor, mut w: std.json.Writer) needs { std.sys.Fs } fails { Failure } {
+    let (items, revision) = load_library(places)?
+    let whole = std.json.Value.parse(model.serialize_library_as_json(items, "")) catch { _ => fail failure("INTERNAL", "The library can't be written.") }
+    w.key("items")
+    w.begin_array()
+    if whole.get_view("libraryItems") is .Some(list) {
+        for i in 0..list.len() { if list.at_view(i) is .Some(item) { w.raw(item.encode()) catch { _ => w.null() } } }
+    }
+    w.end_array()
+    w.field_str("libraryRevision", revision)
+}
+
+/// The items that `library_insert` and `library_remove` are about: one `id` or several `ids`.
+priv fn item_ids(p: std.json.Value) -> Vec<str> fails { Failure } {
+    let one = text_if(p, "id")
+    let several = texts_if(p, "ids")
+    if one.is_some() == several.is_some() { fail invalid("Provide exactly one of id and ids.") }
+    if one is .Some(id) { [id] } else { several ?? [] }
+}
+
+/// The files of an item, which are kept with it.
+priv fn files_of(item: model.LibraryItem) -> model.Files {
+    let files = model.Files.new()
+    for x in item.extra {
+        if x.key != "files" { continue }
+        if x.value is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let p = std.json.Pull.new(values[i].encode())
+                let read: Option<Option<model.BinaryFileData>> = try model.read_file(keys[i], mut p)
+                if move read is .Some(.Some(file)) { files.insert(move file) }
+            }
+        }
+    }
+    files
+}
+
+/// `library_insert`: the items around a point, in a grid.
+priv fn insert_library_items(places: Places, mut e: editor.Editor, ids: [str], at: geo.Point) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    let items = load_library(places)?.0
+    let chosen: Vec<model.LibraryItem> = []
+    let files = model.Files.new()
+    for id in ids {
+        let i = items.find_index({ x => x.id == id }) ?? fail failure("NOT_FOUND", "Unknown library item: $id")
+        let item = items[i].clone()
+        let given = files_of(item)
+        // Files of different items may have the same id, so each gets the id of its content.
+        for k in 0..item.elements.len() {
+            let old = item.elements[k].file_id.clone() ?? continue
+            let .Some(file) = given.get(old) else { continue }
+            let own = file.to_owned()
+            own.id = std.enc.hex_str(std.crypto.sha1(own.bytes))
+            item.elements[k].file_id = .Some(own.id.clone())
+            if !files.has(own.id) { files.insert(move own) }
+        }
+        chosen.push(move item)
+    }
+    let restored = shape.restore_library_items(move chosen, mut e.scene.env, mut e.fonts)
+    let copies: Vec<model.LibraryItem> = []
+    for item in move restored {
+        let source = model.Scene.new(std.mem.take(mut item.elements))
+        std.mem.swap(mut source.env, mut e.scene.env)
+        let made = shape.duplicate_elements(mut source, .Everything { preserve_frame_children_order: true }, true).copies
+        std.mem.swap(mut source.env, mut e.scene.env)
+        item.elements = std.mem.take(mut made.elements)
+        copies.push(move item)
+    }
+    insert_around(mut e, data.distribute_library_items_on_square_grid(copies), move files, at, false)
+}
+
+/// Carries out the commands that change the library.
+priv fn run_library(mut s: Session, mut e: editor.Editor, method: str, p: std.json.Value, now: f64, mut w: std.json.Writer) needs { std.sys.Fs } fails { Failure } {
+    let revision = match method {
+        "library_add" => {
+            let chosen = targets(e, p, true)?
+            if chosen.is_empty() { fail failure("EMPTY_SELECTION", "Select elements to add to the library.") }
+            let item = library_item(mut e, chosen, text_if(p, "name") ?? "Untitled", now)
+            let made = change_library(s.places, mut e.scene.env, .Add([move item]))?
+            put_path(mut w, "id", if made.ids.is_empty() { .None } else { .Some(made.ids[0].clone()) })
+            w.field_u64("added", made.ids.len())
+            made.revision
+        }
+        "library_remove" => {
+            let ids = item_ids(p)?
+            let made = change_library(s.places, mut e.scene.env, .Remove(move ids))?
+            w.field_u64("removed", made.ids.len())
+            made.revision
+        }
+        "library_import" => {
+            let path = whole_path(text_of_field(p, "path")) catch { why => fail failure("UNREADABLE", "$why") }
+            let read = try model.read_library(std.text.from_utf8_lossy(read_whole(path)?), .Unpublished)
+            let .Ok(library) = read else { fail failure("INVALID_FILE", "${base_name(path)} is not an Excalidraw library.") }
+            let items = shape.restore_library_items(library.items.clone(), mut e.scene.env, mut e.fonts)
+            let made = change_library(s.places, mut e.scene.env, .Add(move items))?
+            w.field_u64("count", library.items.len())
+            w.field_u64("added", made.ids.len())
+            made.revision
+        }
+        _ => {
+            let path = whole_path(text_of_field(p, "path")) catch { why => fail failure("UNREADABLE", "$why") }
+            if is_same_file(path, s.places.library()) { fail invalid("Choose a path other than that of the library itself.") }
+            let (items, revision) = load_library(s.places)?
+            std.sys.Fs.write(path, std.bytes.of_str(model.serialize_library_as_json(items, model.EXPORT_SOURCE))) catch {
+                why => fail failure("WRITE_FAILED", "Could not write $why")
+            }
+            w.field_str("path", path)
+            w.field_u64("count", items.len())
+            revision
+        }
+    }
+    w.field_str("libraryRevision", revision)
+    if method != "library_export" { e.library = shape.restore_library_items(load_library(s.places)?.0.clone(), mut e.scene.env, mut e.fonts) }
+}
+
+priv fn library_item(mut e: editor.Editor, chosen: [u64], name: str, now: f64) -> model.LibraryItem {
+    let files = std.json.object()
+    let written: Set<str> = Set.new()
+    for i in chosen {
+        let id = e.scene.elements[i].file_id.clone() ?? continue
+        if written.contains(id) { continue }
+        if e.files.get(id) is .Some(file) {
+            let out = std.bytes.Bytes.new()
+            model.push_file(mut out, file, 0)
+            files.push(id, std.json.Value.parse(out.into_str() ?? "null") ?? std.json.Value.Null)
+        }
+        written.insert(move id)
+    }
+    let extra: Vec<model.Extra> = if written.is_empty() { [] } else { [model.Extra { key: "files", value: (move files).finish() }] }
+    model.LibraryItem {
+        id: e.scene.env.random_id(), created: now, name: .Some(name.clone()), elements: [e.scene.elements[i].clone() for i in chosen], extra: move extra
+    }
+}

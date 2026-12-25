@@ -1,0 +1,82 @@
+/// The list of commands: what each is called, what it takes, and what kind of thing it does.
+namespace service
+
+@derive(Copy)
+pub enum Effect {
+    /// Only looks.
+    Reads
+    /// Changes the drawing, as one undo step.
+    Edits
+    /// Drives the editor, the file or the library.
+    Steers
+    /// Uses the web pages that a window shows. Without one it is refused.
+    Hosted
+}
+
+pub struct Command {
+    pub name: str
+    pub effect: Effect
+    pub about: str
+    pub fields: Vec<Field>
+}
+
+/// Everything Cutboard can be asked to do.
+pub struct Commands {
+    pub list: Vec<Command>
+    places: Map<str, u64>
+}
+
+/// A command. Each also takes `expectedRevision`.
+pub fn command(name: str, effect: Effect, about: str, move fields: Vec<Field>) -> Command {
+    fields.push(may("expectedRevision", count()))
+    Command { name: name.clone(), effect: effect.clone(), about: about.clone(), fields: move fields }
+}
+
+pub fn variant(by: str, move shapes: Vec<Vec<Field>>) -> Kind { .Variant { by: by.clone(), shapes: move shapes } }
+
+pub fn Commands.new() -> Commands {
+    let list = read_commands()
+    for c in move edit_commands() { list.push(move c) }
+    for c in move steer_commands() { list.push(move c) }
+    let places: Map<str, u64> = Map.new()
+    for i in 0..list.len() { places.insert(list[i].name.clone(), i) }
+    Commands { list: move list, places: move places }
+}
+
+pub fn Commands.find(c: Commands, name: str) -> Option<u64> { c.places.lookup(name) }
+
+fn Commands.is_about_pages(c: Commands, name: str) -> bool { if c.find(name) is .Some(at) { c.list[at].effect is .Hosted } else { false } }
+
+/// The parameters of a call, checked and with what was left out filled in.
+pub fn Command.accept(c: Command, params: std.json.Value) -> std.json.Value fails { Failure } {
+    if !params.is_null() && !params.is_object() { fail failure("INVALID_PARAMS", "The parameters of ${c.name} must be an object.") }
+    let given = Fields.of(params)
+    for f in c.fields {
+        if !f.fallback.is_null() && !given.has(f.name) { given.set(f.name, f.fallback.clone()) }
+    }
+    let out = (move given).finish()
+    check_fields(c.fields, false, out) catch {
+        Misfit { path, what } => fail Failure { code: "INVALID_PARAMS", message: "${c.name}: $path $what." }
+    }
+    out
+}
+
+/// `{"commands":[{"name","description","inputSchema"}]}`, the form MCP lists tools in.
+pub fn Commands.manifest(c: Commands, mut w: std.json.Writer, key: str) {
+    w.key(key)
+    w.begin_array()
+    for command in c.list { command.write(mut w) }
+    w.end_array()
+}
+
+/// `{"name","description","inputSchema"}`
+fn Command.write(c: Command, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("name", c.name)
+    w.field_str("description", c.about)
+    w.key("inputSchema")
+    w.begin_object()
+    write_shape(mut w, c.fields, false)
+    w.end_object()
+    w.end_object()
+}

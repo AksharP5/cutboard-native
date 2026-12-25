@@ -1,0 +1,127 @@
+/// Pictures and copies of the drawing for clients: `export_file`, `sample_color`, `chart_preview`.
+namespace service
+
+/// `export_file`. Without a path the result holds the data itself.
+priv fn write_export(mut s: Session, mut e: editor.Editor, format: str, path: Option<str>, ids: Option<Vec<str>>, now: f64, mut w: std.json.Writer)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Failure }
+{
+    let target: Option<str> = .None
+    if path is .Some(given) {
+        let full = whole_path(given) catch { why => fail failure("UNREADABLE", "$why") }
+        if s.file.path is .Some(own) && is_same_file(own, full) { fail failure("FILE_CONFLICT", "Use save to update the open drawing, or choose another export path.") }
+        let is_picture = extension_of(full) == format && format != "excalidraw"
+        // A picture is exported again and again. A drawing is somebody's work.
+        if !is_picture && ((try std.sys.Fs.exists(full)).ok() ?? true) {
+            fail failure("FILE_CONFLICT", "File already exists: $full. Choose another export path, or use save with force to replace a closed drawing.")
+        }
+        target = .Some(move full)
+    }
+    let chosen = if ids.is_some() { targets_of(e, ids, true)? } else { live_positions(e) }
+    let mime = match format {
+        "png" => "image/png"
+        "svg" => "image/svg+xml"
+        _ => "application/vnd.excalidraw+json"
+    }
+    let bytes = draw_export(mut s, mut e, format, chosen, now)?
+    w.field_str("format", format)
+    w.field_str("mimeType", mime)
+    if target is .Some(full) {
+        std.sys.Fs.write(full, bytes) catch { why => fail failure("WRITE_FAILED", "Could not write $why") }
+        w.field_str("path", full)
+        return
+    }
+    if format == "png" {
+        w.field_str("encoding", "base64")
+        w.field_str("data", std.enc.base64_str(bytes, .Standard))
+    } else {
+        w.field_str("encoding", "utf8")
+        w.field_str("data", std.text.from_utf8_lossy(bytes))
+    }
+}
+
+priv fn draw_export(mut s: Session, mut e: editor.Editor, format: str, chosen: [u64], now: f64) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let elements = [e.scene.elements[i].clone() for i in chosen]
+    if format == "excalidraw" { return std.bytes.of_str(model.serialize_as_json(elements, e.state.clean_for_export(), e.files, model.EXPORT_SOURCE)) }
+    let options = render.ExportOptions.from_state(e.state)
+    options.clock = shape.LocalTime { now }
+    // Agents look at the drawing as the window shows it, whatever was chosen for files.
+    options.is_dark = e.state.theme is .Dark || e.state.export_with_dark_mode
+    if chosen.len() == 1 && elements[0].is_frame_like() {
+        let inside = shape.get_elements_overlapping_frame(e.scene, live_positions(e), elements[0])
+        options.frame = .Some(elements[0].clone())
+        elements = [e.scene.elements[i].clone() for i in inside]
+    }
+    if format == "svg" {
+        let font_file = s.font_file()?
+        let text = render.export_svg(elements, e.state, e.files, options, render.SvgOptions {}, mut e.scene.env, mut e.fonts, font_file)
+        return std.bytes.of_str(text)
+    }
+    s.read_pictures(mut e, chosen)
+    render.export_png(elements, e.state, e.files, options, mut e.scene.env, mut e.fonts, mut s.pictures) catch {
+        render.BadExport.TooBig => fail failure("TOO_LARGE", "The drawing is too large for a PNG at this scale. Export some elements by id, a smaller scale (run_action changeExportScale), or an SVG.")
+        render.BadExport.Unencodable => fail failure("INTERNAL", "The PNG could not be written.")
+    }
+}
+
+/// The font file that SVGs take their letters from.
+priv fn Session.font_file(s: Session) -> Vec<u8> needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.read(s.font_path) catch { why => fail failure("UNREADABLE", "Could not read the fonts: $why") }
+}
+
+/// Decodes the pictures that these elements show and that weren't needed before.
+priv fn Session.read_pictures(mut s: Session, mut e: editor.Editor, positions: [u64]) needs { std.sys.Fs, std.tasks.Tasks } {
+    for i in positions {
+        let id = e.scene.elements[i].file_id.clone() ?? continue
+        if s.pictures.has(id) { continue }
+        let .Some(file) = e.files.get(id) else { continue }
+        if file.mime_type == data.MIME_SVG && e.fonts.look_for(std.text.from_utf8_lossy(file.bytes)) { s.load_fonts(mut e) }
+        let read = try render.decode_image(file.bytes, file.mime_type, mut e.fonts)
+        if move read is .Ok(picture) { s.pictures.insert(id, move picture) }
+    }
+}
+
+/// `sample_color`: the colour of the drawing at a point, without selection or grid.
+priv fn read_color(mut s: Session, mut e: editor.Editor, p: std.json.Value, mut w: std.json.Writer) needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let x = number_of(p, "x").floor()
+    let y = number_of(p, "y").floor()
+    let cell = geo.Bounds { x1: x, y1: y, x2: x + 1.0, y2: y + 1.0 }
+    let near = [i for i in live_positions(e) if touches(shape.get_element_bounds(e.scene.elements[i], e.scene), cell)]
+    s.read_pictures(mut e, near)
+    let options = render.ExportOptions {
+        is_dark: e.state.theme is .Dark, padding: 0.0
+        size: .Region(render.ExportRegion { x: .Some(x), y: .Some(y), width: .Some(1.0), height: .Some(1.0), fits: .Some(false) })
+    }
+    let elements = [e.scene.elements[i].clone() for i in near]
+    let plan = render.plan_export(elements, e.state, options, mut e.scene.env, mut e.fonts)
+    let picture = render.ExportPicture.new(plan, options, mut e.fonts, mut s.pictures)
+    let pixel = picture.pixels(e.fonts, s.pictures).to_straight()
+    if pixel.len() < 4 { fail failure("INTERNAL", "The colour could not be read.") }
+    let shown = "#"
+    let parts: u64 = if pixel[3] == 255 { 3 } else { 4 }
+    for k in 0..parts { shown.push(std.enc.hex_str(pixel[k..k + 1])) }
+    w.field_str("color", if e.state.theme is .Dark { model.remove_dark_mode_filter(shown) } else { shown })
+    w.field_str("displayColor", shown)
+    w.key("rgba")
+    w.begin_array()
+    for k in 0..4 { w.u64(pixel[k].to_u64()) }
+    w.end_array()
+}
+
+/// Whether the boxes come within a few units of each other: strokes reach out of the box of their element.
+priv fn touches(a: geo.Bounds, b: geo.Bounds) -> bool {
+    let slack = 100.0
+    a.x1 - slack <= b.x2 && a.x2 + slack >= b.x1 && a.y1 - slack <= b.y2 && a.y2 + slack >= b.y1
+}
+
+/// `chart_preview`
+priv fn read_chart(s: Session, mut e: editor.Editor, p: std.json.Value, now: f64, mut w: std.json.Writer) needs { std.sys.Fs } fails { Failure } {
+    let chart = s.chart(mut e, p)?
+    let options = render.ExportOptions { is_dark: e.state.theme is .Dark, background: .None, clock: shape.LocalTime { now } }
+    let font_file = s.font_file()?
+    let nothing = model.Files.new()
+    w.field_str("dialogId", chart.table)
+    w.field_str("type", text_of_field(p, "type"))
+    put_field(mut w, "colorSeed", chart.seed)
+    w.field_str("theme", theme_name(e.state.theme))
+    w.field_str("svg", render.export_svg(chart.elements, e.state, nothing, options, render.SvgOptions {}, mut e.scene.env, mut e.fonts, font_file))
+}

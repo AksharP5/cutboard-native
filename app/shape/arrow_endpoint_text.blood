@@ -1,0 +1,78 @@
+/// Text placed as a label at the tip of an arrow, so that the arrow stays where it is. Port of
+/// `element/src/arrowEndpointText.ts`.
+namespace shape
+
+/// `ArrowEndpoint`: an end of the arrow at this position in the scene.
+@derive(Copy, Eq, Show)
+pub struct ArrowEndpoint { pub arrow: u64, pub end: model.ArrowEnd }
+
+/// `getUnboundArrowEndpointAtPoint`: the topmost arrow end under the pointer that isn't bound to anything, for the
+/// text tool to offer a label at.
+pub fn get_unbound_arrow_endpoint_at_point(p: geo.Point, scene: model.Scene, zoom: f64) -> Option<ArrowEndpoint> {
+    let i = scene.elements.len()
+    while i > 0 {
+        i -= 1
+        let e = scene.elements[i]
+        let n = e.points.len()
+        if e.is_deleted || !(e.ty is .Arrow) || e.locked || n < 2 { continue }
+        let ends: [model.ArrowEnd; 2] = [.End, .Start]
+        for end in ends {
+            if binding_at(e, end).is_some() { continue }
+            // Without a direction there is no side to put the text on.
+            let (tip, before) = if end is .Start { (e.points[0], e.points[1]) } else { (e.points[n - 1], e.points[n - 2]) }
+            if geo.points_equal(tip, before) { continue }
+            // Where a point of a turned arrow is takes its whole outline. This is asked of every arrow on every move.
+            if e.angle == 0.0 && (e.x + tip.x - p.x).abs() * zoom > POINT_HANDLE_SIZE + 2.0 { continue }
+            if geo.point_distance(p, get_point_global_coordinates(e, tip)) * zoom < POINT_HANDLE_SIZE + 1.0 { return .Some(ArrowEndpoint { arrow: i, end }) }
+        }
+    }
+    .None
+}
+
+/// How to make a text that reads as a label of an arrow's end.
+@derive(Copy, Eq, Show)
+pub struct EndpointTextBinding {
+    /// The middle of the side of the text the arrow is bound to.
+    pub fixed_point: geo.Point
+    pub text_align: model.TextAlign
+    pub vertical_align: model.VerticalAlign
+    /// Where that point goes in the scene.
+    pub anchor: geo.Point
+}
+
+/// `getTextBindingForArrowEndpoint`: a text on the side the arrow points to. `target_stroke_width` is the text's,
+/// which sets the gap. None if the arrow has no direction there.
+pub fn get_text_binding_for_arrow_endpoint(arrow: model.Element, end: model.ArrowEnd, target_stroke_width: f64) -> Option<EndpointTextBinding> {
+    let tip = arrow_tip(arrow, end)
+    if geo.points_equal(tip.point, tip.adjacent) { return .None }
+    let direction = tip.point.sub(tip.adjacent)
+    let horizontal = direction.x.abs() >= direction.y.abs()
+    let back = geo.vector_normalize(tip.adjacent.sub(tip.point))
+    // As far back along the arrow as it takes to be a gap off the text's side.
+    let gap = if arrow.is_elbow_arrow() { 0.0 } else { get_binding_gap(target_stroke_width) }
+    let anchor = tip.point.add(back.scale(-gap / (if horizontal { back.x } else { back.y }).abs()))
+    let (side, text_align, vertical_align): (geo.Point, model.TextAlign, model.VerticalAlign) = if horizontal {
+        if direction.x >= 0.0 { (geo.pt(0.0, 0.5), .Left, .Middle) } else { (geo.pt(1.0, 0.5), .Right, .Middle) }
+    } else {
+        if direction.y >= 0.0 { (geo.pt(0.5, 0.0), .Center, .Top) } else { (geo.pt(0.5, 1.0), .Center, .Bottom) }
+    }
+    .Some(EndpointTextBinding { fixed_point: model.normalize_fixed_point(.Some(side)), text_align, vertical_align, anchor })
+}
+
+/// `isEndpointBoundText`: whether an arrow's end is bound to the text.
+pub fn is_endpoint_bound_text(text: model.Element, scene: model.Scene) -> bool {
+    let .Some(items) = text.bound_elements else { return false }
+    for b in items {
+        if !(b.ty is .Arrow) { continue }
+        let .Some(e) = scene.get(b.id) else { continue }
+        if e.ty is .Arrow && (binds_to(e, .Start, text.id) || binds_to(e, .End, text.id)) { return true }
+    }
+    false
+}
+
+/// `getEndpointBoundTextDragAnchor`: what stays put as the text is made wider: a ratio of its width and where that
+/// is in the scene.
+pub fn get_endpoint_bound_text_drag_anchor(text: model.Element) -> (f64, f64) {
+    let ratio = model.get_text_anchor_ratios(text.text_align, text.vertical_align).x
+    (ratio, text.x + text.width * ratio)
+}

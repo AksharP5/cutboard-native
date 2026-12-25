@@ -1,0 +1,42 @@
+namespace assets
+
+/// Finds what is wanted and gets a preview of each. A name that could mean several things finds nothing, and a warning
+/// says so. Cancelling the task stops it at once.
+pub fn search(catalog_path: str, codex: Codex, wanted: Wanted, mut fonts: typeface.Fonts) -> Found
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client } fails { Refusal }
+{
+    let found = find(catalog_path, codex, wanted)?
+    if std.tasks.scope_cancelled() { fail cancelled() }
+    if found.candidates.is_empty() && found.warnings.is_empty() { found.warnings.push("No unambiguous identity match. Add context or enable agent research.") }
+    let addresses = [c.asset_url.clone() for c in found.candidates]
+    let i: u64 = 0
+    for file in move std.tasks.par_map(addresses, { address => try fetch_public(address) }) {
+        if std.tasks.scope_cancelled() { fail cancelled() }
+        let made = try { normalize((move file)?.bytes, wanted.kind, found.candidates[i].svg_color, mut fonts)? }
+        match move made {
+            .Ok(asset) => { found.candidates[i].preview = .Some(asset.preview) }
+            .Err(why) => found.warnings.push("Preview unavailable for ${found.candidates[i].title}: ${why.message}")
+        }
+        i += 1
+    }
+    if std.tasks.scope_cancelled() { fail cancelled() }
+    found
+}
+
+priv fn find(catalog_path: str, codex: Codex, wanted: Wanted) -> Found needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client } fails { Refusal } {
+    if wanted.research { return Found { candidates: research(codex, wanted)? } }
+    if wanted.kind is .Image { return Found { warnings: ["Enable research to find existing images with the authenticated Codex agent, or import a verified URL or local file."] } }
+    let catalog = Catalog.read(catalog_path)?
+    let known = catalog.search(wanted.query, wanted.context)
+    if !known.is_empty() { return Found { candidates: known } }
+    let names = [word.clone() for word in words(wanted.query) if !is_style(word)]
+    let context = words(wanted.context)
+    let means_other = names.any({ word => namesakes(word).any({ other => context.contains(other) }) })
+    if !means_other && catalog.knows(names) { return Found { warnings: ["The name has multiple or incomplete identity matches. Add the product/category context or enable agent research."] } }
+    let asked = try search_svgl(wanted)
+    match move asked {
+        .Ok(candidates) => Found { candidates }
+        // This is how the index says that it knows nothing by that name.
+        .Err(why) => if why.code == "NOT_FOUND" { Found {} } else { Found { warnings: ["Logo index unavailable: ${why.message}"] } }
+    }
+}

@@ -1,0 +1,370 @@
+/// Drives the gallery as a person would: controls are found by role and name, and everything goes through events.
+namespace widget
+
+priv fn test_fonts() -> typeface.Fonts needs { std.sys.Fs } fails { std.sys.IoError } { typeface.Fonts.open("assets/fonts/bundled.ttc")? }
+
+/// Describes again if an event or the time asked for it, as an application's loop does.
+fn Gallery.settle(mut g: Gallery, mut ui: Ui, mut fonts: typeface.Fonts) {
+    if ui.nodes.is_empty() || ui.is_stale() { ui.frame(PAGE, g.clock, mut fonts) { ui => gallery(mut g, mut ui) } }
+}
+
+fn Gallery.send(mut g: Gallery, mut ui: Ui, mut fonts: typeface.Fonts, event: Event) -> Route {
+    g.settle(mut ui, mut fonts)
+    g.clock += 10.0
+    let route = ui.event(event, g.clock)
+    g.settle(mut ui, mut fonts)
+    route
+}
+
+/// Lets time pass, waking only when the toolkit asks to be woken; while something moves, for every frame.
+fn Gallery.wait(mut g: Gallery, mut ui: Ui, mut fonts: typeface.Fonts, ms: f64) {
+    let end = g.clock + ms
+    loop {
+        let at = std.num.min(std.num.max(ui.next_wake() ?? end, g.clock + 8.0), end)
+        g.clock = at
+        let _ = ui.advance(g.clock)
+        g.settle(mut ui, mut fonts)
+        if at >= end { return }
+    }
+}
+
+fn Gallery.point(mut g: Gallery, mut ui: Ui, mut fonts: typeface.Fonts, phase: Phase, p: geo.Point, clicks: u32 = 1, button: Button = .Left) -> Route {
+    g.send(mut ui, mut fonts, .Pointer(Pointer { phase, x: p.x, y: p.y, clicks, button }))
+}
+
+/// The middle of a control. Fails the test when there is none.
+fn middle(ui: Ui, role: Role, name: str) -> geo.Point fails { NotFound } {
+    let a = ui.find(role, name) ?? fail NotFound {}
+    geo.pt((a.bounds.x1 + a.bounds.x2) / 2.0, (a.bounds.y1 + a.bounds.y2) / 2.0)
+}
+
+fn Gallery.click(mut g: Gallery, mut ui: Ui, mut fonts: typeface.Fonts, role: Role, name: str) fails { NotFound } {
+    g.settle(mut ui, mut fonts)
+    let p = middle(ui, role, name)?
+    let _ = g.point(mut ui, mut fonts, .Move, p)
+    let _ = g.point(mut ui, mut fonts, .Down, p)
+    let _ = g.point(mut ui, mut fonts, .Up, p)
+}
+
+fn Gallery.key(mut g: Gallery, mut ui: Ui, mut fonts: typeface.Fonts, key: str, mods: Mods = Mods {}) -> Route {
+    let route = g.send(mut ui, mut fonts, .Key(Key { key: key.clone(), mods }))
+    let _ = g.send(mut ui, mut fonts, .Key(Key { key: key.clone(), mods, is_down: false }))
+    route
+}
+
+fn focused(ui: Ui) -> str {
+    for a in ui.access() { if a.is_focused { return a.name.clone() } }
+    ""
+}
+
+fn has(ui: Ui, role: Role, name: str) -> bool { ui.find(role, name) is .Some(_) }
+
+test "a click is one press and release on the same control" { provide { std.sys.SystemFs } {
+    let fonts = test_fonts()?
+    defer fonts.close()
+    let ui = Ui.new()
+    let g = Gallery {}
+    g.settle(mut ui, mut fonts)
+    let p = middle(ui, .Button, "Undo")?
+    assert g.point(mut ui, mut fonts, .Down, p) == .Ui
+    assert g.log.is_empty()
+    assert g.point(mut ui, mut fonts, .Up, p) == .Ui
+    assert g.log == ["undo"]
+    // Let go elsewhere, and on a disabled button.
+    let _ = g.point(mut ui, mut fonts, .Down, p)
+    let _ = g.point(mut ui, mut fonts, .Up, geo.pt(700.0, 850.0))
+    g.click(mut ui, mut fonts, .Button, "Redo")?
+    assert g.log == ["undo"]
+    // Nothing is there: the canvas gets the press, the moves and the release.
+    assert g.point(mut ui, mut fonts, .Down, geo.pt(700.0, 850.0)) == .Canvas
+    assert g.point(mut ui, mut fonts, .Move, p) == .Canvas
+    assert g.point(mut ui, mut fonts, .Up, p) == .Canvas
+    assert g.log == ["undo"]
+} }
+
+test "a menu by keyboard, and the focus goes back" { provide { std.sys.SystemFs } {
+    let fonts = test_fonts()?
+    defer fonts.close()
+    let ui = Ui.new()
+    let g = Gallery {}
+    assert g.key(mut ui, mut fonts, "Enter") == .Canvas
+    g.click(mut ui, mut fonts, .Button, "Main menu")?
+    assert has(ui, .Menu, "Main menu")
+    let _ = g.key(mut ui, mut fonts, "ArrowDown")
+    assert focused(ui) == "Open"
+    // Past the disabled item and around the end.
+    let _ = g.key(mut ui, mut fonts, "ArrowUp")
+    assert focused(ui) == "GitHub"
+    let _ = g.key(mut ui, mut fonts, "ArrowUp")
+    assert focused(ui) == "Preferences"
+    let _ = g.key(mut ui, mut fonts, "ArrowUp")
+    assert focused(ui) == "Command palette"
+    let _ = g.key(mut ui, mut fonts, "p")
+    assert focused(ui) == "Preferences"
+    let _ = g.key(mut ui, mut fonts, "ArrowRight")
+    assert has(ui, .MenuItemCheckbox, "Zen mode")
+    assert focused(ui) == "Snap to objects"
+    let _ = g.key(mut ui, mut fonts, "ArrowLeft")
+    assert !has(ui, .MenuItemCheckbox, "Zen mode")
+    assert focused(ui) == "Preferences"
+    let _ = g.key(mut ui, mut fonts, "ArrowRight")
+    let _ = g.key(mut ui, mut fonts, "End")
+    let _ = g.key(mut ui, mut fonts, "Enter")
+    assert g.log == ["zen"]
+    assert !has(ui, .Menu, "Main menu")
+    assert !g.is_menu_open
+    assert focused(ui) == "Main menu"
+} }
+
+test "a submenu by pointer" { provide { std.sys.SystemFs } {
+    let fonts = test_fonts()?
+    defer fonts.close()
+    let ui = Ui.new()
+    let g = Gallery {}
+    g.click(mut ui, mut fonts, .Button, "Main menu")?
+    let from = middle(ui, .MenuItem, "Preferences")?
+    let _ = g.point(mut ui, mut fonts, .Move, from)
+    assert !has(ui, .Menu, "Preferences")
+    g.wait(mut ui, mut fonts, 120.0)
+    let menu = ui.find(.Menu, "Preferences") ?? fail NotFound {}
+    // Across the item below, on the way to the submenu, it stays open.
+    let _ = g.point(mut ui, mut fonts, .Move, geo.pt(menu.bounds.x1 - 30.0, from.y))
+    let _ = g.point(mut ui, mut fonts, .Move, geo.pt(menu.bounds.x1 - 12.0, from.y + 20.0))
+    g.wait(mut ui, mut fonts, 50.0)
+    assert has(ui, .Menu, "Preferences")
+    let was = g.is_on
+    g.click(mut ui, mut fonts, .MenuItemCheckbox, "Snap to objects")?
+    assert g.is_on != was
+    assert has(ui, .Menu, "Preferences")
+    // Resting on another item closes it.
+    let _ = g.point(mut ui, mut fonts, .Move, middle(ui, .MenuItem, "Open")?)
+    g.wait(mut ui, mut fonts, 500.0)
+    assert !has(ui, .Menu, "Preferences")
+    assert has(ui, .Menu, "Main menu")
+    let _ = g.key(mut ui, mut fonts, "Escape")
+    assert !has(ui, .Menu, "Main menu")
+} }
+
+test "a press outside closes a menu and still reaches the canvas" { provide { std.sys.SystemFs } {
+    let fonts = test_fonts()?
+    defer fonts.close()
+    let ui = Ui.new()
+    let g = Gallery { context: .Some(geo.pt(500.0, 740.0)) }
+    g.settle(mut ui, mut fonts)
+    assert has(ui, .Menu, "Canvas menu")
+    assert g.point(mut ui, mut fonts, .Down, geo.pt(900.0, 860.0)) == .Canvas
+    assert g.context == .None
+    assert !has(ui, .Menu, "Canvas menu")
+    let _ = g.point(mut ui, mut fonts, .Up, geo.pt(900.0, 860.0))
+    // On the control that opened it, the press only closes it.
+    g.click(mut ui, mut fonts, .Button, "Main menu")?
+    assert g.is_menu_open
+    g.click(mut ui, mut fonts, .Button, "Main menu")?
+    assert !g.is_menu_open
+} }
+
+test "a dialog holds the focus and hides the rest" { provide { std.sys.SystemFs } {
+    let fonts = test_fonts()?
+    defer fonts.close()
+    let ui = Ui.new()
+    let g = Gallery {}
+    g.settle(mut ui, mut fonts)
+    let undo = middle(ui, .Button, "Undo")?
+    let zoom = ui.find(.Button, "Zoom") ?? fail NotFound {}
+    ui.set_focus(zoom.id, true)
+    let _ = g.key(mut ui, mut fonts, "Enter")
+    g.wait(mut ui, mut fonts, 500.0)
+    assert has(ui, .Dialog, "Clear canvas")
+    for _ in 0..5 {
+        let _ = g.key(mut ui, mut fonts, "Tab")
+        assert focused(ui) == "Cancel" || focused(ui) == "Confirm"
+    }
+    assert g.key(mut ui, mut fonts, "z", Mods { ctrl: true }) == .Ui
+    // The press lands on the veil: it closes the dialog and nothing below hears of it.
+    assert g.point(mut ui, mut fonts, .Down, undo) == .Ui
+    assert g.point(mut ui, mut fonts, .Up, undo) == .Ui
+    assert g.log.is_empty()
+    assert !has(ui, .Dialog, "Clear canvas")
+    assert focused(ui) == "Zoom"
+    let _ = g.key(mut ui, mut fonts, "Enter")
+    g.click(mut ui, mut fonts, .Button, "Confirm")?
+    assert g.log == ["cleared"]
+    assert !g.is_dialog_open
+    let _ = g.key(mut ui, mut fonts, "Enter")
+    assert g.is_dialog_open
+    let _ = g.key(mut ui, mut fonts, "Escape")
+    assert !g.is_dialog_open
+} }
+
+test "a dialog shows the focus ring only when a key opened it" { provide { std.sys.SystemFs } {
+    let fonts = test_fonts()?
+    defer fonts.close()
+    let ui = Ui.new()
+    let g = Gallery {}
+    g.settle(mut ui, mut fonts)
+    g.click(mut ui, mut fonts, .Button, "Zoom")?
+    assert focused(ui) == "Confirm"
+    assert !ui.is_focus_visible
+    let _ = g.key(mut ui, mut fonts, "Escape")
+    assert !g.is_dialog_open
+    let zoom = ui.find(.Button, "Zoom") ?? fail NotFound {}
+    ui.set_focus(zoom.id, true)
+    let _ = g.key(mut ui, mut fonts, "Enter")
+    assert focused(ui) == "Confirm"
+    assert ui.is_focus_visible
+} }
+
+test "Tab reaches a group once and the arrows choose in it" { provide { std.sys.SystemFs } {
+    let fonts = test_fonts()?
+    defer fonts.close()
+    let ui = Ui.new()
+    let g = Gallery {}
+    g.settle(mut ui, mut fonts)
+    let thin = ui.find(.Radio, "Medium") ?? fail NotFound {}
+    ui.set_focus(thin.id, true)
+    let _ = g.key(mut ui, mut fonts, "ArrowRight")
+    assert g.width == 2
+    assert focused(ui) == "Bold"
+    let _ = g.key(mut ui, mut fonts, "ArrowRight")
+    assert g.width == 0
+    let _ = g.key(mut ui, mut fonts, "Tab")
+    assert focused(ui) == "Opacity"
+    let _ = g.key(mut ui, mut fonts, "ArrowRight")
+    assert g.opacity == 80.0
+    let _ = g.key(mut ui, mut fonts, "Tab", Mods { shift: true })
+    assert focused(ui) == "Thin"
+} }
+
+test "sliders, switches and numbers" { provide { std.sys.SystemFs } {
+    let fonts = test_fonts()?
+    defer fonts.close()
+    let ui = Ui.new()
+    let g = Gallery {}
+    g.settle(mut ui, mut fonts)
+    let track = (ui.find(.Slider, "Opacity") ?? fail NotFound {}).bounds
+    let y = track.y1 + 14.0
+    assert g.point(mut ui, mut fonts, .Down, geo.pt(track.x1 + 8.0, y)) == .Ui
+    assert g.opacity == 0.0
+    // Held, it follows the pointer anywhere.
+    let _ = g.point(mut ui, mut fonts, .Move, geo.pt((track.x1 + track.x2) / 2.0, y + 200.0))
+    assert g.opacity == 50.0
+    let _ = g.point(mut ui, mut fonts, .Move, geo.pt(track.x2 + 90.0, y))
+    let _ = g.point(mut ui, mut fonts, .Up, geo.pt(track.x2 + 90.0, y))
+    assert g.opacity == 100.0
+
+    g.click(mut ui, mut fonts, .Switch, "Dark mode")?
+    assert !g.is_on
+    g.click(mut ui, mut fonts, .Checkbox, "Embed the scene")?
+    assert g.is_unticked
+
+    let label = middle(ui, .Group, "X")?
+    let _ = g.point(mut ui, mut fonts, .Down, label)
+    let _ = g.point(mut ui, mut fonts, .Move, geo.pt(label.x + 7.0, label.y))
+    let _ = g.point(mut ui, mut fonts, .Move, geo.pt(label.x + 12.0, label.y))
+    let _ = g.point(mut ui, mut fonts, .Up, geo.pt(label.x + 12.0, label.y))
+    assert g.x == 424.25
+    // Typed, it counts once confirmed or left.
+    g.click(mut ui, mut fonts, .TextField, "X")?
+    let _ = g.send(mut ui, mut fonts, .Text("17.456"))
+    assert g.x == 424.25
+    let _ = g.key(mut ui, mut fonts, "Enter")
+    assert g.x == 17.46
+    assert !ui.has_focus()
+    g.click(mut ui, mut fonts, .TextField, "X")?
+    let _ = g.send(mut ui, mut fonts, .Text("-3"))
+    assert g.point(mut ui, mut fonts, .Down, geo.pt(700.0, 860.0)) == .Canvas
+    assert g.x == -3.0
+    g.click(mut ui, mut fonts, .TextField, "X")?
+    let _ = g.send(mut ui, mut fonts, .Text("nonsense"))
+    let _ = g.key(mut ui, mut fonts, "Enter")
+    assert g.x == -3.0
+    assert (ui.find(.TextField, "X") ?? fail NotFound {}).value == "-3"
+} }
+
+test "picks are dragged into another order" { provide { std.sys.SystemFs } {
+    let fonts = test_fonts()?
+    defer fonts.close()
+    let ui = Ui.new()
+    let g = Gallery {}
+    g.settle(mut ui, mut fonts)
+    let from = middle(ui, .Radio, "#1")?
+    let to = middle(ui, .Radio, "#3")?
+    let _ = g.point(mut ui, mut fonts, .Down, from)
+    g.wait(mut ui, mut fonts, 120.0)
+    let _ = g.point(mut ui, mut fonts, .Move, geo.pt(from.x + 20.0, from.y))
+    let _ = g.point(mut ui, mut fonts, .Move, to)
+    assert g.key(mut ui, mut fonts, "Escape") == .Ui
+    let _ = g.point(mut ui, mut fonts, .Up, to)
+    g.wait(mut ui, mut fonts, 500.0)
+    assert g.order == [0, 1, 2, 3, 4]
+    let _ = g.point(mut ui, mut fonts, .Down, from)
+    g.wait(mut ui, mut fonts, 120.0)
+    let _ = g.point(mut ui, mut fonts, .Move, geo.pt(from.x + 20.0, from.y))
+    let _ = g.point(mut ui, mut fonts, .Move, to)
+    let _ = g.point(mut ui, mut fonts, .Up, to)
+    g.wait(mut ui, mut fonts, 500.0)
+    assert g.order == [0, 2, 3, 1, 4]
+} }
+
+test "tooltips wait, toasts go away" { provide { std.sys.SystemFs } {
+    let fonts = test_fonts()?
+    defer fonts.close()
+    let ui = Ui.new()
+    let g = Gallery { toast: "Copied" }
+    g.settle(mut ui, mut fonts)
+    let _ = g.point(mut ui, mut fonts, .Move, middle(ui, .Button, "Diamond")?)
+    g.wait(mut ui, mut fonts, 200.0)
+    assert !has(ui, .Tooltip, "Diamond — 3")
+    g.wait(mut ui, mut fonts, 200.0)
+    assert has(ui, .Tooltip, "Diamond — 3")
+    // The next one comes at once.
+    let _ = g.point(mut ui, mut fonts, .Move, middle(ui, .Button, "Ellipse")?)
+    assert has(ui, .Tooltip, "Ellipse — 4")
+    let toast = middle(ui, .Status, "Copied")?
+    g.wait(mut ui, mut fonts, 3000.0)
+    let _ = g.point(mut ui, mut fonts, .Move, toast)
+    g.wait(mut ui, mut fonts, 9000.0)
+    assert has(ui, .Status, "Copied")
+    let _ = g.point(mut ui, mut fonts, .Move, geo.pt(700.0, 700.0))
+    g.wait(mut ui, mut fonts, 5100.0)
+    assert !has(ui, .Status, "Copied")
+} }
+
+test "a list scrolls and describes only what shows" { provide { std.sys.SystemFs } {
+    let fonts = test_fonts()?
+    defer fonts.close()
+    let ui = Ui.new()
+    let g = Gallery {}
+    g.settle(mut ui, mut fonts)
+    let p = middle(ui, .ListItem, "Font 2")?
+    assert !has(ui, .ListItem, "Font 40")
+    assert g.send(mut ui, mut fonts, .Wheel(Wheel { x: p.x, y: p.y, dy: 320.0, is_precise: true })) == .Ui
+    assert has(ui, .ListItem, "Font 12")
+    assert !has(ui, .ListItem, "Font 2")
+    g.click(mut ui, mut fonts, .ListItem, "Font 12")?
+    assert g.font == 12
+    assert g.send(mut ui, mut fonts, .Wheel(Wheel { x: 700.0, y: 860.0, dy: 30.0 })) == .Canvas
+} }
+
+/// What Chromium does with `:focus-visible`: each step was tried there.
+test "the focus ring follows the keyboard" { provide { std.sys.SystemFs } {
+    let fonts = test_fonts()?
+    defer fonts.close()
+    let ui = Ui.new()
+    let g = Gallery {}
+    g.settle(mut ui, mut fonts)
+    g.click(mut ui, mut fonts, .Button, "Zoom")?
+    assert focused(ui) == "Confirm"
+    // A key with a modifier is a shortcut and leaves it as it is, any other shows it.
+    let _ = g.key(mut ui, mut fonts, "x", Mods { ctrl: true })
+    assert !ui.is_focus_visible
+    let _ = g.key(mut ui, mut fonts, "Shift")
+    assert ui.is_focus_visible
+    // It stays on a control that is pressed while it has it, and does not move with a press to another.
+    let _ = g.point(mut ui, mut fonts, .Down, middle(ui, .Button, "Confirm")?)
+    assert ui.is_focus_visible
+    let _ = g.point(mut ui, mut fonts, .Up, geo.pt(5.0, 5.0))
+    let _ = g.point(mut ui, mut fonts, .Down, middle(ui, .Button, "Cancel")?)
+    assert focused(ui) == "Cancel"
+    assert !ui.is_focus_visible
+} }

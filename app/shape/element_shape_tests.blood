@@ -1,0 +1,157 @@
+/// `generate_element_shape` against `oracle/shape-generate.ts`.
+namespace shape
+
+/// The oracle's `digest`.
+fn path_digest(segs: [geo.Seg]) -> (str, f64) {
+    let ops = ""
+    let sum: f64 = 0.0
+    let i: u64 = 0
+    for seg in segs {
+        let points: Vec<geo.Point> = match seg {
+            .Move(p) => {
+                ops.push("m")
+                [p]
+            }
+            .Line(p) => {
+                ops.push("l")
+                [p]
+            }
+            .Cubic { c1, c2, p } => {
+                ops.push("b")
+                [c1, c2, p]
+            }
+            _ => []
+        }
+        for p in points {
+            sum += p.x * (1.0 + (i % 97).to_f64() / 97.0)
+            sum += p.y * (1.0 + ((i + 1) % 97).to_f64() / 97.0)
+            i += 2
+        }
+    }
+    (ops, sum)
+}
+
+fn set_type_name(ty: sketch.OpSetType) -> str {
+    match ty {
+        .Path => "path"
+        .FillPath => "fillPath"
+        .FillSketch => "fillSketch"
+    }
+}
+
+fn fill_style_name(style: sketch.FillStyle) -> str {
+    match style {
+        .Solid => "solid"
+        .CrossHatch => "cross-hatch"
+        .Zigzag => "zigzag"
+        _ => "hachure"
+    }
+}
+
+fn shape_name(s: sketch.Shape) -> str {
+    match s {
+        .Line => "line"
+        .Rectangle => "rectangle"
+        .Ellipse => "ellipse"
+        .Circle => "circle"
+        .LinearPath => "linearPath"
+        .EllipseArc => "ellipseArc"
+        .Curve => "curve"
+        .Polygon => "polygon"
+        .Path => "path"
+    }
+}
+
+fn style_of(config: std.json.Cursor) -> ShapeStyle {
+    ShapeStyle {
+        is_exporting: bool_field(config, "isExporting") ?? false
+        is_dark: text_of(config.field("theme") ?? config) == "dark"
+        background: text_of(config.field("canvasBackgroundColor") ?? config)
+        is_embed_valid: bool_field(config, "valid") ?? false
+    }
+}
+
+fn check_drawable(label: str, d: sketch.Drawable, want: std.json.Cursor) needs { std.test.Asserts } fails { std.json.Bad } {
+    std.test.assert_eq("$label shape", shape_name(d.shape), want.field("shape")?.as_str()?)
+    let o = d.options
+    let options = want.field("options")?
+    std.test.assert_eq("$label stroke", o.stroke, options.index(0)?.as_str()?)
+    std.test.assert_eq("$label fill", o.fill, options.index(2)?.as_str()?)
+    if o.fill != "" { std.test.assert_eq("$label fill style", fill_style_name(o.fill_style), options.index(3)?.as_str()?) }
+    check_numbers("$label widths", [o.stroke_width, o.fill_weight], [options.index(1)?.as_f64()?, options.index(4)?.as_f64()?])
+    check_numbers("$label dash", o.stroke_line_dash, numbers_of(options.index(5)?))
+    let sets = want.field("sets")?
+    let n: u64 = 0
+    while sets.next_elem()? is .Some(s) {
+        let set = d.sets.get_view(n) ?? return std.test.assert_eq("$label sets", "$n", "more")
+        let (ops, sum) = path_digest(set.path.segs)
+        std.test.assert_eq("$label.$n type", set_type_name(set.ty), s.index(0)?.as_str()?)
+        std.test.assert_eq("$label.$n ops", ops, s.index(1)?.as_str()?)
+        check_numbers("$label.$n points", [sum], [s.index(2)?.as_f64()?])
+        n += 1
+    }
+    std.test.assert_eq("$label set count", d.sets.len(), n)
+}
+
+test "every element type is drawn with upstream's shapes" {
+    provide { std.sys.SystemFs } {
+        let source: str = std.sys.Fs.read_text("app/shape/fixtures/shapes.json")?
+        let cases = std.json.Cursor.new(source)
+        let checked: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let e = model.read_element(std.bytes.to_str(c.field("element")?.raw()?) ?? "")?
+            let style = style_of(c.field("config")?)
+            let shape = generate_element_shape(e, style)
+            let label = "$checked ${e.ty}"
+            let parts = c.field("shape")?
+            let n: u64 = 0
+            let has_ink = false
+            while parts.next_elem()? is .Some(part) {
+                if optional_field(part, "ink") is .Some(ink) {
+                    has_ink = true
+                    let text = sketch.freedraw_svg_path(shape.ink)
+                    check_numbers("$label ink", [text.len().to_f64(), std.hash.fnv1a32(text).to_f64()], numbers_of(ink))
+                    continue
+                }
+                let d = shape.drawables.get_view(n) ?? { return std.test.assert_eq("$label drawables", "$n", "more") }
+                check_drawable("$label[$n]", d, part)?
+                n += 1
+            }
+            std.test.assert_eq("$label drawable count", shape.drawables.len(), n)
+            assert has_ink || shape.ink.is_empty()
+            checked += 1
+        }
+        assert checked > 400
+    }
+}
+
+test "cached shapes survive moves and follow every change that shows" {
+    let e = model.Element { id: "a", ty: .Arrow, width: 90.0, height: 40.0, points: [geo.pt(0.0, 0.0), geo.pt(90.0, 40.0)], end_arrowhead: .Some(.Triangle) }
+    let style = ShapeStyle {}
+    let cache = ShapeCache.new()
+    let i = cache.update(e, style)
+    let first = generate_element_shape(e, style)
+    assert cache.get(i) == first
+    e.x = 500.0
+    e.angle = 1.0
+    e.opacity = 30.0
+    e.version += 1
+    assert shape_key(e, style) == shape_key(model.Element { x: 0.0, ..e.clone() }, style)
+    assert cache.update(e, style) == i && cache.get(i) == first
+    e.points[1].x = 95.0
+    e.version += 1
+    let _ = cache.update(e, style)
+    assert cache.get(i) != first && cache.get(i) == generate_element_shape(e, style)
+    let _ = cache.update(e, ShapeStyle { is_dark: true })
+    assert cache.get(i) != generate_element_shape(e, style)
+}
+
+test "closing a line merges a last point near the first and adds one otherwise" {
+    let line = model.Element { ty: .Line, points: [geo.pt(0.0, 0.0), geo.pt(80.0, 0.0), geo.pt(80.0, 60.0), geo.pt(12.0, 9.0)] }
+    assert toggle_line_polygon_state(line, true) == .Some([geo.pt(0.0, 0.0), geo.pt(80.0, 0.0), geo.pt(80.0, 60.0), geo.pt(0.0, 0.0)])
+    line.points[3] = geo.pt(0.0, 60.0)
+    assert toggle_line_polygon_state(line, true) == .Some([geo.pt(0.0, 0.0), geo.pt(80.0, 0.0), geo.pt(80.0, 60.0), geo.pt(0.0, 60.0), geo.pt(0.0, 0.0)])
+    assert toggle_line_polygon_state(line, false) == .Some(line.points)
+    let two = model.Element { ty: .Line, points: [geo.pt(0.0, 0.0), geo.pt(80.0, 0.0)] }
+    assert toggle_line_polygon_state(two, true) == .None
+}

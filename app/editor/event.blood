@@ -1,0 +1,158 @@
+/// What goes into the editor: `Editor.handle` takes one `Event` at a time, with the time it happened. The names and
+/// units are those of `platform.Event`, which is in turn spelled as the browser spells its events, so the mapping is
+/// field by field. Positions are logical pixels from the window's top left (`clientX`, `clientY`).
+namespace editor
+
+pub enum Event {
+    Pointer(Pointer)
+    /// The mouse left the window.
+    PointerLeave
+    /// `dblclick`. A press of the platform that says it is the second one sends this after its `Up` by itself.
+    DoubleClick(Pointer)
+    /// `contextmenu`: a right click, a long press, or the menu key.
+    ContextMenu(Pointer)
+    Wheel(Wheel)
+    Pinch(Pinch)
+    Key(Key)
+    /// Text typed or committed by an input method while text is edited.
+    Text { text: str }
+    Compose(Composition)
+    DragOver { x: f64, y: f64 }
+    DragLeave
+    Drop(Drop)
+    /// A tool button of `chrome` was pressed that can be dragged onto the canvas; see `ToolDrag`.
+    DragTool { tool: model.ToolType, pointer: Pointer }
+    /// The window gained or lost the keyboard.
+    Focus { gained: bool }
+    /// The canvas moved or changed size in the window.
+    Resize { left: f64, top: f64, width: f64, height: f64 }
+    /// A drawing or library named on the command line, or opened from another program with this app.
+    OpenFile(File)
+    /// The export dialog saves or copies a picture.
+    ExportImage(ImageExport)
+    /// What is done in the popup of a link, or in the dialog to choose what to link to.
+    Link(LinkEdit)
+    Library(LibraryEdit)
+    /// Puts elements made elsewhere on the canvas: a chart, a diagram.
+    Insert { elements: Vec<model.Element>, files: model.Files, options: InsertOptions }
+    /// The button in the message on screen was pressed.
+    ToastButton
+    /// The answer to a request.
+    Reply(Reply)
+    /// From the search panel.
+    Search(SearchInput)
+    /// From the stats panel.
+    Stats(StatsInput)
+    /// From the field for the name of a frame.
+    FrameName(FrameNameInput)
+}
+
+@derive(Copy, Eq, Show) pub enum Phase { Down, Move, Up, Cancel }
+
+/// `PointerEvent.button`.
+@derive(Copy, Eq, Show) pub enum Button { Left, Middle, Right, Back, Forward, Eraser }
+
+/// Modifier keys held during an event.
+@derive(Copy, Eq, Show)
+pub struct Mods {
+    pub shift: bool = false
+    pub ctrl: bool = false
+    pub alt: bool = false
+    /// Cmd on macOS, the Windows or Super key elsewhere.
+    pub meta: bool = false
+}
+
+/// The key that runs shortcuts: Cmd on macOS, Ctrl elsewhere (`KEYS.CTRL_OR_CMD`).
+pub fn Mods.command(m: Mods) -> bool { if IS_DARWIN { m.meta } else { m.ctrl } }
+
+pub const IS_LINUX: bool = std.os.target() is .Linux
+pub const IS_DARWIN: bool = std.os.target() is .MacOs
+
+/// One motion folded into a `Move`, as `getCoalescedEvents` lists them.
+@derive(Copy, Eq, Show)
+pub struct Sample { pub x: f64 = 0.0, pub y: f64 = 0.0, pub pressure: f64 = 0.0 }
+
+/// Where on the window a press landed. Everything but the canvas is drawn by `chrome`, which handles its own presses
+/// and only lets the editor know what it needs to.
+@derive(Copy, Eq, Show) pub enum Target { Canvas, Field, Dialog, Chrome }
+
+@derive(Eq, Show)
+pub struct Pointer {
+    pub phase: Phase = .Move
+    pub device: model.PointerType = .Mouse
+    /// A finger keeps its id until it lifts.
+    pub id: u64 = 1
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    /// The button that changed, for `Down` and `Up`.
+    pub button: Button = .Left
+    /// Buttons now held, as `PointerEvent.buttons`.
+    pub buttons: u32 = 0
+    /// 1 for a single press, 2 for a double press and so on.
+    pub clicks: u32 = 0
+    /// 0 to 1, and 0.5 while a device without a pressure sensor touches.
+    pub pressure: f64 = 0.0
+    pub mods: Mods = Mods {}
+    pub target: Target = .Canvas
+    /// Every motion since the last `Move`, the last being this one. Empty when there was only one.
+    pub samples: Vec<Sample> = []
+    /// When it happened, on the clock of `Editor.handle`. A busy program handles it later.
+    pub at: Option<f64> = .None
+}
+
+/// In the units and signs of `WheelEvent`: positive scrolls right and down.
+@derive(Copy, Eq, Show)
+pub struct Wheel {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub dx: f64 = 0.0
+    pub dy: f64 = 0.0
+    /// Buttons now held, as `MouseEvent.buttons`.
+    pub buttons: u32 = 0
+    pub mods: Mods = Mods {}
+}
+
+/// A touchpad pinch. `scale` multiplies the zoom since the previous event.
+@derive(Copy, Eq, Show)
+pub struct Pinch { pub phase: Phase = .Move, pub x: f64 = 0.0, pub y: f64 = 0.0, pub scale: f64 = 1.0 }
+
+@derive(Eq, Show)
+pub struct Key {
+    pub down: bool = true
+    pub repeat: bool = false
+    /// The physical key, `KeyboardEvent.code`.
+    pub code: str = ""
+    /// The logical key, `KeyboardEvent.key`.
+    pub key: str = ""
+    pub mods: Mods = Mods {}
+    /// The key belongs to an input method that is composing.
+    pub composing: bool = false
+    /// What has the keyboard. Keys typed into a field of `chrome` still reach the editor, as they bubble upstream.
+    pub target: Target = .Canvas
+}
+
+/// Uncommitted text of an input method. Empty text ends the composition. Positions are in characters.
+@derive(Eq, Show)
+pub struct Composition { pub text: str = "", pub cursor: u64 = 0, pub selected: u64 = 0 }
+
+/// What is dropped on the canvas: files, already read, an address, or items of the library.
+@derive(Eq, Show)
+pub struct Drop {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub mods: Mods = Mods {}
+    pub files: Vec<File> = []
+    pub text: str = ""
+    /// Items dragged out of the library menu, by id.
+    pub library_items: Vec<str> = []
+    /// `application/vnd.excalidrawlib+json`, which other programs may put on a drag.
+    pub library: str = ""
+}
+
+@derive(Eq, Show)
+pub struct File {
+    pub name: str = ""
+    pub path: Option<str> = .None
+    pub mime_type: str = ""
+    pub bytes: Vec<u8> = []
+}

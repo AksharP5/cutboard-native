@@ -1,0 +1,66 @@
+/// What always holds for a sticky note: solid fill, never transparent, a minimum size. Port of the normalizers in
+/// `element/src/newElement.ts` and `stickyNote.ts`; fitting its text and drawing it live in `shape`.
+namespace model
+
+/// `normalizeStickyNoteStrokeColor`.
+pub fn normalize_sticky_note_stroke_color(color: str) -> str {
+    if color == "" || is_transparent(color) { "#1e1e1e" } else { color.clone() }
+}
+
+/// `normalizeStickyNoteBackgroundColor`.
+pub fn normalize_sticky_note_background_color(color: str) -> str {
+    if color == "" || is_transparent(color) { DEFAULT_STICKY_NOTE_BG.clone() } else { color.clone() }
+}
+
+/// `normalizeStickyNoteStyle`. Returns whether the note changed.
+pub fn normalize_sticky_note_style(mut e: Element, mut env: Env) -> bool {
+    let update = ElementUpdate {
+        background_color: .Some(normalize_sticky_note_background_color(e.background_color)),
+        stroke_color: .Some(normalize_sticky_note_stroke_color(e.stroke_color)),
+        fill_style: .Some(.Solid),
+    }
+    new_element_with(mut e, move update, mut env)
+}
+
+/// `normalizeStickyNoteGeometry`, for a note whose drawing has ended. Returns whether it changed.
+pub fn normalize_sticky_note_geometry(mut e: Element, mut env: Env) -> bool {
+    let base = if e.base_height != 0.0 && !std.f64.is_nan(e.base_height) {
+        e.base_height
+    } else if e.height != 0.0 && !std.f64.is_nan(e.height) {
+        e.height
+    } else {
+        DEFAULT_STICKY_NOTE_SIZE
+    }
+    let base_height = geo.js.max(base, STICKY_NOTE_MIN_SIZE)
+    let update = ElementUpdate {
+        width: .Some(geo.js.max(e.width, STICKY_NOTE_MIN_SIZE)),
+        height: .Some(geo.js.max(e.height, base_height)),
+        base_height: .Some(base_height),
+    }
+    new_element_with(mut e, move update, mut env)
+}
+
+/// `normalizeStickyNote`: style and geometry. Returns whether the note changed.
+pub fn normalize_sticky_note(mut e: Element, mut env: Env) -> bool {
+    let restyled = normalize_sticky_note_style(mut e, mut env)
+    normalize_sticky_note_geometry(mut e, mut env) || restyled
+}
+
+/// `isStickyNoteBoundText`: whether the text is a sticky note's label.
+pub fn is_sticky_note_bound_text(text: Element, scene: Scene) -> bool {
+    if text.container_id is .Some(id) {
+        if scene.get_any(id) is .Some(container) { return container.ty is .StickyNote }
+    }
+    false
+}
+
+/// `getBaseFontSize`: the size the user picked, which a sticky note's label shrinks from.
+pub fn get_base_font_size(text: Element, scene: Scene) -> f64 {
+    if is_sticky_note_bound_text(text, scene) { text.base_font_size ?? text.font_size } else { text.font_size }
+}
+
+/// `normalizeStickyNoteFontSize`.
+pub fn normalize_sticky_note_font_size(font_size: f64) -> f64 {
+    if !std.f64.is_finite(font_size) { return STICKY_NOTE_FALLBACK_FONT_SIZE }
+    geo.js.min(STICKY_NOTE_MAX_FONT_SIZE, geo.js.max(MIN_FONT_SIZE, font_size))
+}

@@ -1,0 +1,154 @@
+/// Reading the parameters of a call, which were checked against their schema before.
+namespace service
+
+pub fn invalid(message: str) -> Failure { failure("INVALID_PARAMS", message) }
+
+/// The text, or nothing when it was left out.
+priv fn text_of_field(p: std.json.Value, name: str) -> str { text_if(p, name) ?? "" }
+
+priv fn text_if(p: std.json.Value, name: str) -> Option<str> { if p.get_view(name) is .Some(v) { v.as_str() } else { .None } }
+
+priv fn number_if(p: std.json.Value, name: str) -> Option<f64> { if p.get_view(name) is .Some(v) { v.as_f64() } else { .None } }
+
+priv fn number_of(p: std.json.Value, name: str) -> f64 { number_if(p, name) ?? 0.0 }
+
+priv fn flag_if(p: std.json.Value, name: str) -> Option<bool> { if p.get_view(name) is .Some(v) { v.as_bool() } else { .None } }
+
+priv fn flag_of(p: std.json.Value, name: str) -> bool { flag_if(p, name) ?? false }
+
+priv fn has_field(p: std.json.Value, name: str) -> bool { p.get_view(name).is_some() }
+
+priv fn is_null_field(p: std.json.Value, name: str) -> bool { if p.get_view(name) is .Some(v) { v.is_null() } else { false } }
+
+/// A list of texts, or nothing when it was left out.
+priv fn texts_if(p: std.json.Value, name: str) -> Option<Vec<str>> {
+    let .Some(list) = p.get_view(name) else { return .None }
+    let out: Vec<str> = Vec.with_capacity(list.len())
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(v) { out.push(v.as_str() ?? "") }
+    }
+    .Some(move out)
+}
+
+/// `[x, y]` pairs.
+priv fn points_of(p: std.json.Value, name: str) -> Vec<geo.Point> {
+    let out: Vec<geo.Point> = []
+    let .Some(list) = p.get_view(name) else { return out }
+    for i in 0..list.len() {
+        let .Some(v) = list.at_view(i) else { continue }
+        let x = if v.at_view(0) is .Some(n) { n.as_f64() ?? 0.0 } else { 0.0 }
+        let y = if v.at_view(1) is .Some(n) { n.as_f64() ?? 0.0 } else { 0.0 }
+        out.push(geo.pt(x, y))
+    }
+    out
+}
+
+/// A JSON object being put together.
+pub struct Fields { names: Vec<str> = [], values: Vec<std.json.Value> = [] }
+
+/// The fields of an object, or none.
+pub fn Fields.of(v: std.json.Value) -> Fields {
+    let out = Fields {}
+    out.merge(v)
+    out
+}
+
+pub fn Fields.set(mut f: Fields, name: str, move value: std.json.Value) {
+    if f.names.find_index({ n => n == name }) is .Some(i) {
+        f.values[i] = move value
+        return
+    }
+    f.names.push(name.clone())
+    f.values.push(move value)
+}
+
+pub fn Fields.set_text(mut f: Fields, name: str, value: str) { f.set(name, std.json.Value.Str(value.clone())) }
+pub fn Fields.set_number(mut f: Fields, name: str, value: f64) { f.set(name, number_value(value)) }
+pub fn Fields.set_flag(mut f: Fields, name: str, value: bool) { f.set(name, std.json.Value.Bool(value)) }
+
+pub fn Fields.has(f: Fields, name: str) -> bool { f.names.contains(name) }
+
+/// Sets every field of the object.
+pub fn Fields.merge(mut f: Fields, from: std.json.Value) {
+    if from is .Object { keys, values } {
+        for i in 0..keys.len() { f.set(keys[i], values[i].clone()) }
+    }
+}
+
+pub fn Fields.drop(mut f: Fields, name: str) {
+    let i = f.names.find_index({ n => n == name }) ?? return
+    let _ = f.names.remove(i) catch { _ => return }
+    let _ = f.values.remove(i) catch { _ => return }
+}
+
+pub fn Fields.finish(move f: Fields) -> std.json.Value {
+    let out = std.json.object()
+    for i in 0..f.names.len() { out.push(f.names[i], f.values[i]) }
+    (move out).finish()
+}
+
+priv fn write_ids(mut w: std.json.Writer, name: str, ids: [str]) {
+    w.key(name)
+    w.begin_array()
+    for id in ids { w.str(id) }
+    w.end_array()
+}
+
+/// A number as JavaScript writes it, and null for what JSON has no number for.
+priv fn put_number(mut w: std.json.Writer, n: f64) {
+    if n == n.floor() && n.abs() <= MAX_SAFE { w.i64(n.to_i64()) } else { w.f64(n) }
+}
+
+priv fn put_field(mut w: std.json.Writer, name: str, n: f64) {
+    w.key(name)
+    put_number(mut w, n)
+}
+
+priv fn put_points(mut w: std.json.Writer, name: str, points: [geo.Point]) {
+    w.key(name)
+    w.begin_array()
+    for p in points {
+        w.begin_array()
+        put_number(mut w, p.x)
+        put_number(mut w, p.y)
+        w.end_array()
+    }
+    w.end_array()
+}
+
+priv fn put_bounds(mut w: std.json.Writer, name: str, b: geo.Bounds) {
+    w.key(name)
+    w.begin_array()
+    for n in [b.x1, b.y1, b.x2, b.y2] { put_number(mut w, n) }
+    w.end_array()
+}
+
+/// JSON that is known to be whole, without its line breaks and indentation.
+priv fn put_json(mut w: std.json.Writer, name: str, text: str) {
+    w.key(name)
+    w.raw(minify(text)) catch { _ => w.null() }
+}
+
+/// The same JSON without space between its tokens.
+pub fn minify(text: str) -> str {
+    let src: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let i: u64 = 0
+    while i < src.len() {
+        let b = src[i]
+        if b == 32 || b == 10 || b == 13 || b == 9 {
+            i += 1
+            continue
+        }
+        let start = i
+        if b == '"' {
+            i += 1
+            while i < src.len() && src[i] != '"' { i += if src[i] == '\\' { 2 } else { 1 } }
+            i = std.num.min<u64>(i + 1, src.len())
+        } else {
+            while i < src.len() && src[i] != '"' && src[i] > 32 { i += 1 }
+        }
+        out.push_bytes(src[start..i])
+    }
+    out.into_str() ?? ""
+}

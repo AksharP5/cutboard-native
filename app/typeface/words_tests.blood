@@ -1,0 +1,90 @@
+namespace typeface
+
+test "words break where Unicode's test file breaks them" {
+    provide { std.sys.SystemFs } {
+        let file = std.sys.Fs.read_text("app/typeface/fixtures/word_breaks.txt")?
+        let report = Report {}
+        let seen: u64 = 0
+        for line in file.split("\n") {
+            if line.is_empty() || line.starts_with("#") { continue }
+            let text = std.bytes.Bytes.new()
+            let expected: Vec<u64> = []
+            for part in line.split(" ") {
+                if part == "÷" { expected.push(text.len()) } else if part != "×" { push_char(mut text, (std.num.parse_u64_radix(part, 16) ?? 0).to_u32()) }
+            }
+            let s = text.to_str() ?? ""
+            let got: Vec<u64> = [0]
+            while got[got.len() - 1] < s.len() { got.push(word_break(s, got[got.len() - 1], false)) }
+            seen += 1
+            if "${got}" != "${expected}" { note(mut report, "${line}: ${got}") }
+        }
+        assert "${report.wrong} of ${seen}${report.sample}" == "0 of ${seen}"
+    }
+}
+
+test "words around line breaks" {
+    let text = "one two\n\nthree  \n four"
+    let right: Vec<u64> = []
+    let at: u64 = 0
+    while at < text.len() {
+        at = next_word(text, at, false)
+        right.push(at)
+    }
+    assert "${right}" == "[3, 7, 8, 9, 14, 16, 22]"
+    let left: Vec<u64> = []
+    while at > 0 {
+        at = previous_word(text, at)
+        left.push(at)
+    }
+    assert "${left}" == "[18, 17, 16, 9, 8, 7, 4, 0]"
+    assert next_word("one  two", 0, true) == 5 && next_word("one  \n", 0, true) == 5
+    assert word_at("one two", 7) == (4, 7) && word_at("", 0) == (0, 0) && word_at("a\n\nb", 2) == (2, 2)
+}
+
+priv fn text_of_codes(codes: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for code in codes.split(" ") { push_char(mut out, (std.num.parse_u64_radix(code, 16) ?? 0).to_u32()) }
+    out.to_str() ?? ""
+}
+
+test "text is composed as Unicode's test file composes it" {
+    provide { std.sys.SystemFs } {
+        let report = Report {}
+        let seen: u64 = 0
+        for line in std.sys.Fs.read_text("app/typeface/fixtures/composed.txt")?.split("\n") {
+            if line.is_empty() || line.starts_with("#") { continue }
+            let parts = line.split(";")
+            let text = text_of_codes(parts[0])
+            let want = text_of_codes(parts[1])
+            seen += 1
+            if (nfc(text) ?? text) != want { note(mut report, line) }
+        }
+        assert "${report.wrong} of ${seen}${report.sample}" == "0 of ${seen}"
+    }
+}
+
+test "ctrl and the arrows go where they do in Chromium" {
+    provide { std.sys.SystemFs } {
+        let doc = std.json.Doc.parse(fixture("word_moves")?)?
+        let report = Report {}
+        let root = doc.root()
+        for i in 0..root.len() {
+            let c = item(root, i)?
+            let text = text_of(item(c, 0)?)
+            let offsets = unit_offsets(text)
+            for j in 0..offsets.len() {
+                let at = offsets[j]
+                if (j > 0 && offsets[j - 1] == at) || at > 0 && next_grapheme(text, previous_grapheme(text, at)) != at { continue }
+                let want: Vec<u64> = [offsets[number_of(item(item(c, way)?, j)?).to_u64()] for way in 1..4]
+                // Chromium 159 cannot leave the start of a line backwards, unless the line is empty.
+                if want[2] == at && at > 0 { want[2] = at - 1 }
+                let got: Vec<u64> = [next_word(text, at, false), next_word(text, at, true), previous_word(text, at)]
+                if "${got}" != "${want}" {
+                    note(mut report, "'${text.replace("\n", "|").replace("\t", ">")}' from ${at}: ${got}, not ${want}")
+                    break
+                }
+            }
+        }
+        assert "${report.wrong} of ${root.len()}${report.sample}" == "0 of ${root.len()}"
+    }
+}

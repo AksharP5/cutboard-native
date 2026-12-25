@@ -1,0 +1,166 @@
+/// SVG files from anywhere. One that could run something, or load anything when it is shown, is refused; of the others
+/// only the opening tag is changed.
+namespace assets
+
+pub struct SafeSvg { pub text: str, pub width: f64, pub height: f64 }
+
+priv const LONGEST_SIDE: f64 = 16_384.0
+priv const MOST_PIXELS: f64 = 50_000_000.0
+/// Larger pictures are made to fit.
+const KEPT_SIDE: f64 = 2560.0
+
+priv fn active() -> Refusal { refusal("INVALID_IMAGE", "SVG contains active content.") }
+priv fn external() -> Refusal { refusal("INVALID_IMAGE", "SVG contains an external resource.") }
+priv fn invalid_svg() -> Refusal { refusal("INVALID_IMAGE", "Asset is not a valid SVG.") }
+
+/// Gives the file a size in pixels, a view box, and `color` for what is drawn in `currentColor`.
+pub fn safe_svg(file: [u8], color: Option<str> = .None) -> SafeSvg fails { Refusal } {
+    let source = std.text.from_utf8_slice(file) catch { _ => fail invalid_svg() }
+    let lower = source.lower()
+    if lower.contains("<!doctype") || lower.contains("<!entity") || lower.contains("<?xml-stylesheet") { fail refusal("INVALID_IMAGE", "SVG contains active or external content.") }
+    let scanner = xml.Scanner.new()
+    scanner.push(source)
+    scanner.finish()
+    let open: Vec<str> = []
+    let sheet = ""
+    let root: Option<xml.Token> = .None
+    let end: u64 = 0
+    loop {
+        let step = scanner.next() catch { _ => fail invalid_svg() }
+        let .Token { token: t } = step else { break }
+        let buf = scanner.buffer()
+        match t.kind {
+            .StartTag | .EmptyTag => {
+                if open.is_empty() {
+                    if root.is_some() || std.text.from_utf8_lossy(t.local(buf)) != "svg" { fail invalid_svg() }
+                    root = .Some(t)
+                }
+                check_element(t, buf)?
+                if t.kind is .StartTag { open.push(std.text.from_utf8_lossy(t.qualified(buf))) }
+            }
+            .EndTag => {
+                if open.try_pop() != .Some(std.text.from_utf8_lossy(t.qualified(buf))) { fail invalid_svg() }
+                check_css(std.mem.take(mut sheet))?
+            }
+            .Text | .Cdata => {
+                let content = if t.kind is .Text { xml.decode(t.content(buf)) } else { std.text.from_utf8_lossy(t.content(buf)) }
+                if open.is_empty() { if content.trim() != "" && content != "\u{feff}" { fail invalid_svg() } }
+                else if open[open.len() - 1].lower().ends_with("style") { sheet.push(content) }
+            }
+            .Declaration => fail invalid_svg()
+            _ => {}
+        }
+        if open.is_empty() && root.is_some() && end == 0 { end = t.end }
+    }
+    let .Some(tag) = root else { fail invalid_svg() }
+    if end == 0 || !open.is_empty() { fail invalid_svg() }
+    size_root(tag, scanner.buffer(), end, color)?
+}
+
+priv fn check_element(t: xml.Token, buf: [u8]) fails { Refusal } {
+    match std.text.from_utf8_lossy(t.local(buf)).lower() {
+        "script" | "foreignobject" | "iframe" | "object" | "embed" | "audio" | "video" | "animate" | "animatemotion" | "animatetransform" | "set" | "discard" => fail active()
+        _ => {}
+    }
+    let attributes = t.attrs(buf)
+    while attributes.next(buf) is .Some(a) {
+        let name = std.text.from_utf8_lossy(a.local(buf)).lower()
+        let value = a.value(buf).trim().clone()
+        if name.starts_with("on") || std.text.from_utf8_lossy(a.qualified(buf)).lower().starts_with("on") || names_script(value) { fail active() }
+        if name == "style" { check_css(value)? }
+        if value.contains("\\") { fail refusal("INVALID_IMAGE", "SVG contains unsupported escaped resource syntax.") }
+        if (name == "href" || name == "src") && !value.starts_with("#") || points_outside(value) { fail external() }
+    }
+}
+
+priv fn check_css(css: str) fails { Refusal } {
+    let lower = css.lower()
+    if lower.contains("@import") || lower.contains("\\") || is_followed_by(lower, "expression", '(') { fail refusal("INVALID_IMAGE", "SVG contains unsupported or external CSS.") }
+    if points_outside(css) { fail external() }
+}
+
+/// `javascript:`, with spaces before the colon or without.
+priv fn names_script(value: str) -> bool {
+    let lower = value.lower()
+    is_followed_by(lower, "javascript", ':') || is_followed_by(lower, "vbscript", ':')
+}
+
+priv fn is_followed_by(text: str, word: str, mark: u8) -> bool {
+    let bytes: [u8] = text
+    let from: u64 = 0
+    loop {
+        let found = text.find_from(word, from) ?? return false
+        let at = found + word.len()
+        while at < bytes.len() && is_space(bytes[at]) { at += 1 }
+        if at < bytes.len() && bytes[at] == mark { return true }
+        from = found + 1
+    }
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b >= 9 && b <= 13 }
+
+/// Whether any `url()` leads out of the file.
+priv fn points_outside(text: str) -> bool {
+    let lower = text.lower()
+    let bytes: [u8] = lower
+    let from: u64 = 0
+    loop {
+        let found = lower.find_from("url(", from) ?? return false
+        let at = found + 4
+        while at < bytes.len() && is_space(bytes[at]) { at += 1 }
+        if at < bytes.len() && (bytes[at] == '"' || bytes[at] == '\'') { at += 1 }
+        if at < bytes.len() && bytes[at] != '#' && bytes[at] != ')' { return true }
+        from = found + 4
+    }
+}
+
+fn root_value(tag: xml.Token, buf: [u8], name: str) -> Option<str> { if tag.attr_qualified(buf, name) is .Some(a) { .Some(a.value(buf)) } else { .None } }
+
+/// `12`, `.5` or `12px`. Percentages and other units say nothing here.
+priv fn pixels_in(value: Option<str>) -> Option<f64> {
+    let text = (value ?? return .None).trim()
+    let number = if text.ends_with("px") { text[..text.len() - 2].clone() } else { text.clone() }
+    let bytes: [u8] = number
+    if bytes.is_empty() || !bytes.all({ b => b >= '0' && b <= '9' || b == '.' }) || number.ends_with(".") { return .None }
+    (try std.num.parse_f64(if number.starts_with(".") { "0$number" } else { number.clone() })).ok()
+}
+
+fn check_size(width: f64, height: f64) fails { Refusal } {
+    if !(width > 0.0 && height > 0.0 && width <= LONGEST_SIDE && height <= LONGEST_SIDE && width * height <= MOST_PIXELS) {
+        fail refusal("INVALID_IMAGE", "Asset dimensions must fit within 16384 pixels per side and 50 million pixels.")
+    }
+}
+
+/// The size that is kept of a picture.
+fn kept_size(width: f64, height: f64) -> (f64, f64) {
+    let scale = geo.js.min(1.0, KEPT_SIDE / geo.js.max(width, height))
+    (geo.js.max(1.0, geo.js.round(width * scale)), geo.js.max(1.0, geo.js.round(height * scale)))
+}
+
+/// The file from its root on, with the size and the colour in the root.
+priv fn size_root(tag: xml.Token, buf: [u8], end: u64, color: Option<str>) -> SafeSvg fails { Refusal } {
+    let view_box = root_value(tag, buf, "viewBox")
+    let sides = [(try std.num.parse_f64(part)).ok() ?? std.f64.NAN for part in (view_box ?? "").replace(",", " ").split(" ") if part != ""]
+    let width = pixels_in(root_value(tag, buf, "width")) ?? if sides.len() > 2 { sides[2] } else { 0.0 }
+    let height = pixels_in(root_value(tag, buf, "height")) ?? if sides.len() > 3 { sides[3] } else { 0.0 }
+    check_size(width, height)?
+    let (w, h) = kept_size(width, height)
+
+    let set: Vec<(str, str)> = [("width", model.js_number_str(w)), ("height", model.js_number_str(h))]
+    if view_box.is_none() { set.push(("viewBox", "0 0 ${model.js_number_str(width)} ${model.js_number_str(height)}")) }
+    if color is .Some(c) { set.push(("color", c.clone())) }
+    if tag.prefix(buf).is_empty() && root_value(tag, buf, "xmlns").is_none() { set.push(("xmlns", "http://www.w3.org/2000/svg")) }
+
+    let out = "<${std.text.from_utf8_lossy(tag.qualified(buf))}"
+    let attributes = tag.attrs(buf)
+    while attributes.next(buf) is .Some(a) {
+        let name = std.text.from_utf8_lossy(a.qualified(buf))
+        if set.any({ s => s.0 == name }) { continue }
+        let quote = if a.quote == '"' { "\"" } else { "'" }
+        out.push(" $name=$quote${std.text.from_utf8_lossy(a.raw_value(buf))}$quote")
+    }
+    for (name, value) in set { out.push(" $name=\"$value\"") }
+    out.push(if tag.kind is .EmptyTag { "/>" } else { ">" })
+    out.push(std.text.from_utf8_lossy(buf[tag.end..end]))
+    SafeSvg { text: out, width: w, height: h }
+}

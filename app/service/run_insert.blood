@@ -1,0 +1,192 @@
+/// Carries out the editing commands that bring something from outside into the drawing.
+namespace service
+
+/// A pasted table that waits for a kind of chart.
+priv struct PastedTable { id: str, text: str, data: data.Spreadsheet, seed: f64 }
+
+/// The elements of a chart of the table.
+priv struct Chart { table: str, seed: f64, elements: Vec<model.Element> }
+
+priv fn run_insert(mut s: Session, mut e: editor.Editor, method: str, p: std.json.Value, now: f64, mut w: std.json.Writer)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Failure }
+{
+    let at = geo.pt(number_of(p, "x"), number_of(p, "y"))
+    match method {
+        "paste" => paste(mut s, mut e, text_of_field(p, "text"), flag_of(p, "plain"), at, now, mut w)?
+        "chart_insert" => {
+            let chart = s.chart(mut e, p)?
+            let middle = e.state.to_scene(e.state.width / 2.0 + e.state.offset_left, e.state.height / 2.0 + e.state.offset_top)
+            write_ids(mut w, "ids", insert_around(mut e, chart.elements.clone(), model.Files.new(), middle, false))
+            w.field_str("dialogId", chart.table)
+            w.field_str("type", text_of_field(p, "type"))
+            put_field(mut w, "colorSeed", chart.seed)
+            s.table = .None
+        }
+        "import_mermaid" => {
+            let definition = text_of_field(p, "definition")
+            let (elements, files) = convert_diagram(mut e, definition, number_of(p, "fontSize"))?
+            let is_editable = !elements.any({ x => x.ty is .Image })
+            write_ids(mut w, "ids", insert_around(mut e, move elements, move files, at, false))
+            w.field_bool("editable", is_editable)
+        }
+        "add_image" => {
+            let picture = read_picture_file(mut e.fonts, text_of_field(p, "path"))?
+            place_picture(mut s, mut e, move picture, p, now, mut w)
+        }
+        "add_images" => add_images(mut s, mut e, p, now, mut w)
+        "paste_image" => {
+            let bytes = std.enc.base64_decode_vec(text_of_field(p, "data"), .Standard) catch { _ => fail invalid("data is not base64.") }
+            let picture = read_picture(mut e.fonts, "", text_of_field(p, "mimeType"), bytes)?
+            place_picture(mut s, mut e, move picture, p, now, mut w)
+        }
+        "library_insert" => {
+            let ids = item_ids(p)?
+            write_ids(mut w, "ids", insert_library_items(s.places, mut e, ids, at)?)
+        }
+        "asset_import" => {
+            check_origin(p)?
+            if has_field(p, "assetUrl") { fail invalid("A batch can't wait for a download. Use asset_import with assetUrl by itself first, then asset_place in the batch.") }
+            let (path, bytes) = read_asset_file(p)?
+            let id = keep_asset(s.places, p, bytes, .Some(path), .None, now, mut e.fonts)?
+            place_asset(mut s, mut e, id, p, now, mut w)?
+        }
+        "asset_place" => place_asset(mut s, mut e, text_of_field(p, "id"), p, now, mut w)?
+        _ => fail unknown_method(method)
+    }
+}
+
+/// Inserts copies of elements with their middle at a point of the drawing and selects them. Returns the ids of all.
+priv fn insert_around(mut e: editor.Editor, move elements: Vec<model.Element>, move files: model.Files, at: geo.Point, keeps_seeds: bool) -> Vec<str> {
+    let known: Set<str> = Set.new()
+    for x in e.scene.elements { known.insert(x.id.clone()) }
+    e.insert_elements(move elements, move files, editor.InsertOptions { at: .Window(e.state.to_viewport(at.x, at.y)), retain_seed: keeps_seeds })
+    [x.id.clone() for x in e.scene.elements if !known.contains(x.id)]
+}
+
+/// `paste`: what the text is decides what comes of it, as when a person pastes it.
+priv fn paste(mut s: Session, mut e: editor.Editor, text: str, plain: bool, at: geo.Point, now: f64, mut w: std.json.Writer) needs { std.tasks.Tasks } fails { Failure } {
+    let warnings: Vec<str> = []
+    let items: Vec<data.PasteItem> = [.Text { mime: data.MIME_TEXT.clone(), value: text.clone() }]
+    let content = data.parse_clipboard(items, plain) catch {
+        shape.SkeletonError { message } => fail invalid("The elements in the text can't be read: $message.")
+    }
+    let pasted: Option<Vec<str>> = .None
+    match move content {
+        .Elements { elements, files, .. } => { pasted = .Some(insert_around(mut e, move elements, move files, at, plain)) }
+        .Skeletons { skeletons, files, .. } => {
+            let made = shape.convert_to_excalidraw_elements(skeletons, mut e.scene.env, mut e.fonts) catch {
+                shape.SkeletonError { message } => fail invalid("The elements can't be made: $message.")
+            }
+            pasted = .Some(insert_around(mut e, move made, move files, at, plain))
+        }
+        _ => {}
+    }
+    if pasted.is_none() && !plain {
+        let table = try data.try_parse_spreadsheet(text)
+        if table is .Ok(sheet) {
+            if sheet.series.all({ series => series.values.all({ v => v.is_finite() }) }) {
+                let id = e.scene.env.random_id()
+                s.table = .Some(PastedTable { id: id.clone(), text: text.clone(), data: sheet.clone(), seed: e.scene.env.random_integer().to_f64() / 2_147_483_648.0 })
+                write_ids(mut w, "ids", [])
+                w.field_str("dialogId", id)
+                write_chart_kinds(mut w, sheet)
+                write_ids(mut w, "warnings", warnings)
+                return
+            }
+        }
+        if text.starts_with("<svg") && text.ends_with("</svg>") {
+            let picture = read_picture(mut e.fonts, "", data.MIME_SVG, text)?
+            pasted = .Some([insert_picture(mut s, mut e, move picture, Placement { x: at.x, y: at.y, width: .None, at_cursor: true }, .None, now)])
+        } else if mermaid.is_maybe_mermaid_definition(text) {
+            let diagram = try convert_diagram(mut e, text, mermaid.FONT_SIZE)
+            match move diagram {
+                .Ok((elements, files)) => { pasted = .Some(insert_around(mut e, move elements, move files, at, false)) }
+                .Err(why) => warnings.push("Pasted Mermaid definition could not be converted: ${why.message}")
+            }
+        }
+        if pasted.is_none() { pasted = paste_links(mut e, text, at) }
+    }
+    if pasted is .Some(ids) {
+        if !ids.is_empty() { select_new(mut e, [id.clone() for id in ids if !is_label(e, id)]) }
+        write_ids(mut w, "ids", ids)
+    } else {
+        write_ids(mut w, "ids", paste_words(mut e, text, plain, at))
+    }
+    write_ids(mut w, "warnings", warnings)
+}
+
+priv fn is_label(e: editor.Editor, id: str) -> bool { if e.scene.get(id) is .Some(x) { x.is_bound_to_container() } else { false } }
+
+priv fn write_chart_kinds(mut w: std.json.Writer, sheet: data.Spreadsheet) {
+    let kinds: Vec<str> = ["bar", "line"]
+    if data.is_spreadsheet_valid_for_chart_type(sheet, .Radar) { kinds.push("radar") }
+    write_ids(mut w, "chartTypes", kinds)
+}
+
+/// Text that is nothing else: one element, or one for each line as the person has set it.
+priv fn paste_words(mut e: editor.Editor, text: str, plain: bool, at: geo.Point) -> Vec<str> {
+    let known: Set<str> = Set.new()
+    for x in e.scene.elements { known.insert(x.id.clone()) }
+    let was = e.pointers.position
+    e.pointers.position = e.state.to_viewport(at.x, at.y)
+    editor.paste_text(mut e, text, plain)
+    e.pointers.position = was
+    e.set_active_tool(e.preferred_selection_tool(), editor.ToolChoice { keep_selection: true })
+    [x.id.clone() for x in e.scene.elements if !known.contains(x.id)]
+}
+
+/// Links to pages that can be embedded, side by side. `.None` when there is anything else in the text.
+priv fn paste_links(mut e: editor.Editor, text: str, at: geo.Point) -> Option<Vec<str>> {
+    let urls = embeddable_links(text)
+    if urls.is_empty() { return .None }
+    let ids: Vec<str> = []
+    let x = at.x
+    for url in urls {
+        let .Some(id) = editor.insert_embeddable_element(mut e, geo.pt(x, at.y), model.normalize_link(url)) else { continue }
+        if e.scene.get(id) is .Some(made) { x = made.x + made.width + 20.0 }
+        ids.push(move id)
+    }
+    .Some(move ids)
+}
+
+priv const LOADER_SCRIPT: str = "^<script\\b[^>]*>\\s*<\\/script\\b[^>]*>\\s*$$"
+priv const WEB_ADDRESS: str = "^(http|https):\\/\\/[^\\s/$$.?#].[^\\s]*$$"
+
+/// The pages in a text, when there is nothing else in it.
+priv fn embeddable_links(text: str) -> Vec<str> {
+    let loader = shape.Pattern.of(LOADER_SCRIPT, true)
+    let address = shape.Pattern.of(WEB_ADDRESS)
+    let urls: Vec<str> = []
+    for given in model.normalize_text(text).split("\n") {
+        let line = model.js_trim(given)
+        if line == "" { continue }
+        let url = shape.maybe_parse_embed_src(line)
+        // Some embed codes have the script of their provider on a line of its own.
+        if url == line && loader.is_in(line) { continue }
+        let is_video = if shape.get_embed_link(url) is .Some(embed) { embed.kind is .Video } else { false }
+        if !shape.embeddable_url_validator(url) || !(address.is_in(url) || is_video) { return [] }
+        urls.push(url)
+    }
+    urls
+}
+
+priv fn stale_table() -> Failure { failure("CHART_DIALOG_CONFLICT", "The pasted table changed. Paste it again, or use the dialogId of the last paste.") }
+
+/// The pasted table as the kind of chart that was asked for.
+fn Session.chart(s: Session, mut e: editor.Editor, p: std.json.Value) -> Chart fails { Failure } {
+    let table = s.table.clone() ?? fail failure("NO_CHART_DIALOG", "Paste a table before choosing a chart.")
+    if text_if(p, "dialogId") is .Some(id) { if id != table.id { fail stale_table() } }
+    let seed = number_if(p, "colorSeed") ?? table.seed
+    let kind: data.ChartType = match text_of_field(p, "type") {
+        "plaintext" => {
+            let text = shape.new_text_element(model.Element { ty: .Text, text: table.text.clone() }, mut e.scene.env, mut e.fonts)
+            return Chart { table: table.id.clone(), seed, elements: [move text] }
+        }
+        "line" => .Line
+        "radar" => .Radar
+        _ => .Bar
+    }
+    let elements = data.render_spreadsheet(kind, table.data, 0.0, 0.0, .Some(seed), mut e.scene.env, mut e.fonts)
+        ?? fail invalid("This table can't be drawn as a radar chart. It needs at least three values in each series.")
+    Chart { table: table.id.clone(), seed, elements: move elements }
+}

@@ -1,0 +1,118 @@
+/// Images drawn by id, with the smaller copies that keep them smooth when scaled down.
+namespace raster
+
+/// `levels[0]` is the image itself; each next level is half the size, down to one pixel.
+priv struct Picture { levels: Vec<Pixels> = [] }
+
+pub struct ImageStore { priv slots: Vec<Picture> = [], priv free: Vec<u32> = [] }
+
+pub fn ImageStore.new() -> ImageStore { ImageStore {} }
+
+/// Registers an image and returns the id `List.image` takes. Build it with `Pixels.from_straight` or
+/// `Pixels.from_premultiplied`.
+pub fn ImageStore.insert(mut s: ImageStore, move image: Pixels) -> u32 {
+    let picture = Picture { levels: mip_levels(move image) }
+    if s.free.try_pop() is .Some(id) {
+        s.slots[id] = move picture
+        return id
+    }
+    s.slots.push(move picture)
+    (s.slots.len() - 1).to_u32()
+}
+
+/// Replaces the pixels of `id`.
+pub fn ImageStore.replace(mut s: ImageStore, id: u32, move image: Pixels) { s.slots[id].levels = mip_levels(move image) }
+
+/// Frees `id` for the next `insert`. Lists that still draw it draw nothing there.
+pub fn ImageStore.remove(mut s: ImageStore, id: u32) {
+    s.slots[id].levels = []
+    s.free.push(id)
+}
+
+/// Width and height, `(0, 0)` when `id` holds no image.
+pub fn ImageStore.size(s: ImageStore, id: u32) -> (u32, u32) {
+    if id.to_u64() >= s.slots.len() || s.slots[id].levels.is_empty() { return (0, 0) }
+    (s.slots[id].levels[0].width, s.slots[id].levels[0].height)
+}
+
+/// The full-size pixels. Traps when `id` holds no image.
+pub fn ImageStore.get(s: ImageStore, id: u32) -> view Pixels {
+    let levels: [Pixels] = s.slots[id].levels
+    levels[0]
+}
+
+priv fn mip_levels(move image: Pixels) -> Vec<Pixels> {
+    let levels: Vec<Pixels> = []
+    if image.width == 0 || image.height == 0 { return levels }
+    levels.push(move image)
+    loop {
+        let last = levels.len() - 1
+        let w = levels[last].width
+        let h = levels[last].height
+        if w == 1 && h == 1 { break }
+        let next = halved(levels[last])
+        levels.push(move next)
+    }
+    levels
+}
+
+/// Area average: every destination pixel covers `w / dw` by `h / dh` source pixels, so odd sizes don't shift.
+priv fn halved(src: Pixels) -> Pixels {
+    let w = src.width.to_u64()
+    let h = src.height.to_u64()
+    let dw = if w > 1 { w / 2 } else { 1 }
+    let dh = if h > 1 { h / 2 } else { 1 }
+    let out = Pixels.new(dw.to_u32(), dh.to_u32())
+    let even = w == dw * 2 && h == dh * 2
+    for y in 0..dh {
+        for x in 0..dw {
+            let px = if even {
+                let at = (y * 2 * w + x * 2) * 4
+                let below = at + w * 4
+                box4(
+                    std.bytes.load_u32_le(src.data, at), std.bytes.load_u32_le(src.data, at + 4),
+                    std.bytes.load_u32_le(src.data, below), std.bytes.load_u32_le(src.data, below + 4),
+                )
+            } else {
+                area(src, x, y, dw, dh)
+            }
+            std.bytes.store_u32_le(mut out.data.items, (y * dw + x) * 4, px)
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+@inline
+priv fn box4(a: u32, b: u32, c: u32, d: u32) -> u32 {
+    let m: u32 = 0x00ff00ff
+    let rb = (a & m) + (b & m) + (c & m) + (d & m) + 0x00020002
+    let ga = ((a >> 8) & m) + ((b >> 8) & m) + ((c >> 8) & m) + ((d >> 8) & m) + 0x00020002
+    ((rb >> 2) & m) | (((ga >> 2) & m) << 8)
+}
+
+/// Weights are in units of `1 / (dw * dh)` source pixels, so they are exact integers.
+priv fn area(src: Pixels, x: u64, y: u64, dw: u64, dh: u64) -> u32 {
+    let w = src.width.to_u64()
+    let h = src.height.to_u64()
+    let sum: [u64; 4] = [0, 0, 0, 0]
+    let sy = y * h / dh
+    while sy * dh < (y + 1) * h {
+        let wy = std.num.min((y + 1) * h, (sy + 1) * dh) - std.num.max(y * h, sy * dh)
+        let sx = x * w / dw
+        while sx * dw < (x + 1) * w {
+            let k = wy * (std.num.min((x + 1) * w, (sx + 1) * dw) - std.num.max(x * w, sx * dw))
+            let px = std.bytes.load_u32_le(src.data, (sy * w + sx) * 4)
+            sum[0] += (px & 255).to_u64() * k
+            sum[1] += ((px >> 8) & 255).to_u64() * k
+            sum[2] += ((px >> 16) & 255).to_u64() * k
+            sum[3] += (px >> 24).to_u64() * k
+            sx += 1
+        }
+        sy += 1
+    }
+    let total = w * h
+    let half = total / 2
+    ((sum[0] + half) / total).to_u32() | (((sum[1] + half) / total).to_u32() << 8)
+        | (((sum[2] + half) / total).to_u32() << 16) | (((sum[3] + half) / total).to_u32() << 24)
+}

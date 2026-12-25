@@ -1,0 +1,255 @@
+namespace sketch
+
+/// Scores one computed list against a full fixture list, or against a digest when `digest` is set.
+priv fn score_list(mut score: Score, got: [f64], want: std.json.DocNode, digest: bool) -> bool {
+    if digest { score_digest(mut score, got, want, 0) } else { score_values(mut score, got, numbers(want)) }
+}
+
+/// Counts a mismatch and prints the first few.
+priv fn settle(name: str, i: u64, ok: bool, mut missed: u64) {
+    if ok { return }
+    missed += 1
+    if missed < 10 { let _ = dbg("$name $i") }
+}
+
+priv fn read_taper(end: std.json.DocNode) -> Taper {
+    let .Some(taper) = end.get("taper") else { return .None }
+    if taper.as_bool() is .Some(full) { return if full { .Full } else { .None } }
+    .Length(number_of(taper))
+}
+
+priv fn read_stroke_options(c: std.json.DocNode) -> StrokeOptions fails { NotFound } {
+    let o = field(c, "options")?
+    let start = field(o, "start")?
+    let end = field(o, "end")?
+    let easing = text(c, "easing", "Linear")
+    StrokeOptions {
+        size: num(o, "size", 16.0)
+        thinning: num(o, "thinning", 0.5)
+        smoothing: num(o, "smoothing", 0.5)
+        streamline: num(o, "streamline", 0.5)
+        simulate_pressure: flag(o, "simulatePressure", true)
+        easing: if easing == "OutSine" { .OutSine } else if easing == "OutQuad" { .OutQuad } else if easing == "OutCubic" { .OutCubic } else { .Linear }
+        start_cap: flag(start, "cap", true)
+        start_taper: read_taper(start)
+        end_cap: flag(end, "cap", true)
+        end_taper: read_taper(end)
+        last: flag(o, "last", false)
+    }
+}
+
+priv fn flatten_center(center: [StrokePoint]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(center.len() * 7)
+    for p in center {
+        for x in [p.point.x, p.point.y, p.pressure, p.vector.x, p.vector.y, p.distance, p.running_length] { out.push(x) }
+    }
+    out
+}
+
+priv fn check_strokes(name: str, digest: bool) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.json.Bad, std.Malformed, NotFound } {
+    let centers = Score {}
+    let outlines = Score {}
+    let missed: u64 = 0
+    let source = fixture(name)?
+    let doc = std.json.Doc.parse(source)?
+    let root = doc.root()
+    for i in 0..root.len() {
+        let c = item(root, i)?
+        let o = read_stroke_options(c)?
+        let points = ink_points(flat_pairs(number_list(c, "points")), number_list(c, "pressures"))
+        let center = get_stroke_points(points, o)
+        let center_ok = score_list(mut centers, flatten_center(center), field(c, "center")?, digest)
+        let ok = score_list(mut outlines, flatten_points(get_stroke(points, o)), field(c, "outline")?, digest) && center_ok
+        settle(name, i, ok, mut missed)
+    }
+    let _ = dbg("$name center: ${centers.exact}/${centers.cases} bit for bit, worst ${centers.worst}")
+    let _ = dbg("$name outline: ${outlines.exact}/${outlines.cases} bit for bit, worst ${outlines.worst}")
+    assert root.len() > 0 && missed == 0
+}
+
+test "strokes match perfect-freehand" { provide { std.sys.SystemFs } { check_strokes("strokes", false)? } }
+test "stroke digests match perfect-freehand" { provide { std.sys.SystemFs } { check_strokes("stroke_digests", true)? } }
+
+/// In one of the 500 freedraw digests, and two of the 700 laser ones, a single corner has one fan point more or fewer.
+/// Upstream's loop there ends on the last bit of an angle, and its own result changes between Bun and Node too.
+priv fn check_freedraw(name: str, digest: bool) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.json.Bad, std.Malformed, NotFound } {
+    let outlines = Score {}
+    let centers = Score {}
+    let polygons = Score {}
+    let svgs: u64 = 0
+    let same_svgs: u64 = 0
+    let missed: u64 = 0
+    let source = fixture(name)?
+    let doc = std.json.Doc.parse(source)?
+    let root = doc.root()
+    for i in 0..root.len() {
+        let c = item(root, i)?
+        let points = flat_pairs(number_list(c, "points"))
+        let f = Freedraw {
+            stroke_width: num(c, "strokeWidth", 1.0)
+            constant: flag(c, "constant", false)
+            streamline: num(c, "streamline", 0.5)
+            simulate_pressure: flag(c, "simulatePressure", true)
+        }
+        let outline = freedraw_outline_points(points, number_list(c, "pressures"), f)
+        let ok = freedraw_max_stroke_radius(f) == num(c, "radius", 0.0)
+        ok = score_list(mut outlines, flatten_points(outline), field(c, "outline")?, digest) && ok
+        ok = score_list(mut centers, flatten_points(freedraw_center_points(points, f)), field(c, "center")?, digest) && ok
+        let polygon: Vec<geo.Point> = if points.len() > 2 { freedraw_fill_polygon(points) } else { [] }
+        ok = score_list(mut polygons, flatten_points(polygon), field(c, "polygon")?, digest) && ok
+        if !digest {
+            let svg = freedraw_svg_path(outline)
+            svgs += 1
+            if svg == text(c, "svg", "") { same_svgs += 1 } else { ok = false }
+            ok = ok && same_path(freedraw_path(outline), svg)
+        }
+        settle(name, i, ok, mut missed)
+    }
+    let _ = dbg("$name outline: ${outlines.exact}/${outlines.cases} bit for bit, worst ${outlines.worst}")
+    let _ = dbg("$name center: ${centers.exact}/${centers.cases} bit for bit, worst ${centers.worst}")
+    let _ = dbg("$name polygon: ${polygons.exact}/${polygons.cases} bit for bit, worst ${polygons.worst}")
+    let _ = dbg("$name svg: $same_svgs/$svgs strings equal")
+    assert root.len() > 0 && missed <= if digest { 1 } else { 0 }
+}
+
+test "freedraw outlines match upstream" { provide { std.sys.SystemFs } { check_freedraw("freedraw", false)? } }
+test "freedraw digests match upstream" { provide { std.sys.SystemFs } { check_freedraw("freedraw_digests", true)? } }
+
+/// Whether `path` is what an SVG reader makes of `d`.
+priv fn same_path(path: geo.Path, d: str) -> bool {
+    let commands = parse_path(d) catch { BadPath { .. } => return false }
+    let want: Vec<geo.Seg> = []
+    let at = geo.Point.ZERO
+    let control = geo.Point.ZERO
+    for command in commands {
+        let a = command.data
+        match command.key {
+            'M' => want.push(.Move(geo.pt(a[0], a[1])))
+            'L' => want.push(.Line(geo.pt(a[0], a[1])))
+            'Q' => {
+                control = geo.pt(a[0], a[1])
+                at = geo.pt(a[2], a[3])
+                want.push(.Quad { c: control, p: at })
+            }
+            'T' => {
+                control = geo.pt(2.0 * at.x - control.x, 2.0 * at.y - control.y)
+                at = geo.pt(a[0], a[1])
+                want.push(.Quad { c: control, p: at })
+            }
+            'Z' => want.push(.Close)
+            _ => return false
+        }
+    }
+    let score = Score {}
+    score_values(mut score, flatten_segs(path.segs), flatten_segs(want))
+}
+
+priv fn read_mapping(name: str) -> SizeMapping {
+    if name == "pressure" { return .Pressure }
+    if name == "fixed" { return .Fixed(1.75) }
+    if name == "decay" { return .Decay { time: 1000.0, length: 50.0 } }
+    assert name == "one"
+    .One
+}
+
+priv fn check_laser(name: str, digest: bool) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.json.Bad, std.Malformed, NotFound } {
+    let outlines = Score {}
+    let centers = Score {}
+    let svgs: u64 = 0
+    let same_svgs: u64 = 0
+    let missed: u64 = 0
+    let source = fixture(name)?
+    let doc = std.json.Doc.parse(source)?
+    let root = doc.root()
+    for i in 0..root.len() {
+        let c = item(root, i)?
+        let o = field(c, "options")?
+        let points = flat_pairs(number_list(c, "points"))
+        let times = number_list(c, "times")
+        let pointer = LaserPointer.new(LaserOptions {
+            size: num(o, "size", 2.0)
+            streamline: num(o, "streamline", 0.45)
+            simplify: num(o, "simplify", 0.1)
+            simplify_phase: if text(o, "simplifyPhase", "output") == "input" { .Input } else { .Output }
+            keep_head: flag(o, "keepHead", false)
+            size_mapping: read_mapping(text(c, "mapping", "one"))
+        })
+        for i in 0..points.len() { pointer.add_point(LaserPoint { x: points[i].x, y: points[i].y, r: times[i] }) }
+        let center: Vec<f64> = []
+        for p in pointer.get_stroke_centerline() {
+            for x in [p.x, p.y, p.r] { center.push(x) }
+        }
+        let given = field(c, "override")?
+        let outline = pointer.get_stroke_outline(given.as_f64(), num(c, "now", 0.0))
+        let flat = flatten_points(outline)
+        if digest {
+            // The digest has no NaN.
+            for x in mut flat { if x.is_nan() { x = 1e9 } }
+            for x in mut center { if x.is_nan() { x = 1e9 } }
+        }
+        let ok = score_list(mut centers, center, field(c, "center")?, digest)
+        ok = score_list(mut outlines, flat, field(c, "outline")?, digest) && ok
+        if !digest {
+            svgs += 2
+            let closed = stroke_svg_path(points, true)
+            if closed == text(c, "svg", "") { same_svgs += 1 } else { ok = false }
+            if stroke_svg_path(points, false) == text(c, "open", "") { same_svgs += 1 } else { ok = false }
+            let path = geo.Path.new()
+            push_stroke_path(mut path, points, true)
+            ok = ok && same_path(path, closed)
+        }
+        settle(name, i, ok, mut missed)
+    }
+    let _ = dbg("$name center: ${centers.exact}/${centers.cases} bit for bit, worst ${centers.worst}")
+    let _ = dbg("$name outline: ${outlines.exact}/${outlines.cases} bit for bit, worst ${outlines.worst}")
+    let _ = dbg("$name svg: $same_svgs/$svgs strings equal")
+    assert root.len() > 0 && missed <= if digest { 2 } else { 0 }
+}
+
+test "laser outlines match upstream" { provide { std.sys.SystemFs } { check_laser("laser", false)? } }
+test "laser digests match upstream" { provide { std.sys.SystemFs } { check_laser("laser_digests", true)? } }
+
+test "trails fade and disappear as upstream's do" {
+    provide { std.sys.SystemFs } {
+        let frames: u64 = 0
+        let missed: u64 = 0
+        let source = fixture("trails")?
+        let doc = std.json.Doc.parse(source)?
+        let root = doc.root()
+        for i in 0..root.len() {
+            let c = item(root, i)?
+            let v = field(c, "view")?
+            let view = TrailView { zoom: at(v, 0), scroll_x: at(v, 1), scroll_y: at(v, 2), offset_left: at(v, 3), offset_top: at(v, 4) }
+            let trail = AnimatedTrail.new(LaserOptions {
+                size: 5.0
+                streamline: 0.4
+                simplify: 0.0
+                keep_head: flag(c, "keepHead", false)
+                size_mapping: .Decay { time: num(c, "time", 0.0), length: num(c, "length", 0.0) }
+            })
+            let steps = field(c, "steps")?
+            let ok = true
+            for s in 0..steps.len() {
+                let step = item(steps, s)?
+                let kind = str_at(step, 0)?
+                let now = at(step, 1)
+                if kind == "start" { trail.start_path(at(step, 2), at(step, 3), now) }
+                if kind == "add" {
+                    trail.add_point(at(step, 2), at(step, 3), now)
+                    ok = ok && trail.has_last_point(at(step, 2), at(step, 3))
+                }
+                if kind == "end" { trail.end_path() }
+                if kind != "frame" { continue }
+                frames += 1
+                let path = geo.Path.new()
+                let more = trail.frame(view, now, mut path)
+                let same = more == (item(step, 2)?.as_bool() ?? false) && trail.past.len().to_f64() == at(step, 4) && same_path(path, str_at(step, 3)?)
+                if !same { let _ = dbg("trail $i step $s") }
+                ok = ok && same
+            }
+            settle("trails", i, ok, mut missed)
+        }
+        let _ = dbg("trails: $frames frames")
+        assert frames > 100 && missed == 0
+    }
+}

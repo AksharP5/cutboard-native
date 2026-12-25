@@ -1,0 +1,133 @@
+/// What a timeline says, and reading its text. Port of Pele's `diagrams/timeline/db.ts`, `lexer.ts` and `parser.ts`.
+namespace mermaid
+
+/// `section` is the number of the section it is in, -1 before the first one.
+struct TimelinePeriod { text: str, events: Vec<str> = [], section: i64 }
+
+struct TimelineDb {
+    title: str = ""
+    acc: Accessible = Accessible {}
+    down: bool = false
+    sections: Vec<str> = []
+    periods: Vec<TimelinePeriod> = []
+}
+
+fn MarkScan.timeline_header(mut l: MarkScan) -> bool {
+    if !l.sees_word("timeline") { return false }
+    let e = l.p + 8
+    while is_blank(at(l.src, e)) { e += 1 }
+    if e > l.p + 8 && !is_word(at(l.src, e + 2)) {
+        for way in ["lr", "td"] {
+            if !word_at(l.src, way, e) { continue }
+            l.emit("timeline_$way", e + 2)
+            return true
+        }
+    }
+    if is_word(l.byte(8)) { return false }
+    l.emit("timeline", l.p + 8)
+    true
+}
+
+/// The title. Unlike in Mermaid, one without text is passed over.
+fn MarkScan.timeline_title(mut l: MarkScan) -> bool {
+    if !l.sees_word("title") { return false }
+    let e = l.p + 5
+    while at(l.src, e) != '\n' && is_space(l.src, e) { e += space_len(l.src, e) }
+    if e >= l.src.len() || at(l.src, e) == '\n' {
+        l.p = e
+        return true
+    }
+    if l.byte(5) == '\r' || !is_space(l.src, l.p + 5) { return false }
+    l.emit_until("title", "\n")
+    true
+}
+
+/// Where an event that starts at the current place ends: at the end of the line or before a colon with white space after it.
+fn MarkScan.timeline_event_end(l: MarkScan) -> u64 {
+    let e = l.p + 1 + space_len(l.src, l.p + 1)
+    while e < l.src.len() {
+        let c = at(l.src, e)
+        if c == '\n' || c == ':' && is_space(l.src, e + 1) { break }
+        e += 1
+    }
+    e
+}
+
+fn MarkScan.timeline_token(mut l: MarkScan) {
+    let c = l.byte()
+    if c == '\n' {
+        l.emit_run("NEWLINE") { c => c == '\n' }
+        return
+    }
+    if l.timeline_header() || l.timeline_title() || l.accessibility() { return }
+    // As in Mermaid, a section without a name takes the next line as its name.
+    if l.sees_word("section") && is_space(l.src, l.p + 7) {
+        let from = l.p + 7 + space_len(l.src, l.p + 7)
+        let e = from
+        while e < l.src.len() && !(at(l.src, e) is ':' | '\n') { e += 1 }
+        if e > from {
+            l.emit("section", e)
+            return
+        }
+    }
+    if c != ':' {
+        l.emit_run("period") { c => !(c is '#' | ':' | '\n') }
+        return
+    }
+    if is_space(l.src, l.p + 1) {
+        let e = l.timeline_event_end()
+        if e > l.p + 1 + space_len(l.src, l.p + 1) {
+            l.emit("event", e)
+            return
+        }
+    }
+    l.emit("INVALID", l.p + 1)
+}
+
+priv fn tokenize_timeline(src: str) -> Vec<Mark> {
+    let l = MarkScan.of(src)
+    while true {
+        l.skip_trivia()
+        if l.done() { break }
+        l.timeline_token()
+    }
+    l.end_marks()
+    l.out
+}
+
+/// A statement's text without its keyword and the character after it.
+priv fn after_first_space(text: str, keyword: u64) -> str { text[keyword + space_len(text, keyword)..].clone() }
+
+fn TimelineDb.statement(mut db: TimelineDb, name: str, text: str, mut r: MarkReader) fails { Fault } {
+    match name {
+        "NEWLINE" => {}
+        "title" => db.title = after_first_space(text, 5)
+        "acc_title" => db.acc.title = trim(r.next())
+        "acc_descr" => set_accessible_descr(mut db.acc, trim(r.next()))
+        "acc_descr_multiline_value" => set_accessible_descr(mut db.acc, trim(text))
+        "section" => db.sections.push(after_first_space(text, 7))
+        "period" => db.periods.push(TimelinePeriod { text: text.clone(), section: db.sections.len().to_i64() - 1 })
+        "event" => {
+            if db.periods.is_empty() { fail plain_fault("An event needs a time period before it.", .Semantic) }
+            db.periods[db.periods.len() - 1].events.push(after_first_space(text, 1))
+        }
+        _ => {
+            r.i -= 1
+            fail r.wrong("'EOF', 'SPACE', 'NEWLINE', 'title', 'acc_title', 'acc_descr', 'acc_descr_multiline_value', 'section', 'period', 'event'")
+        }
+    }
+}
+
+fn parse_timeline(source: str, title: str) -> TimelineDb fails { Fault } {
+    let r = MarkReader { marks: tokenize_timeline(source) }
+    let db = TimelineDb { title: title.clone() }
+    if !(r.name() is "timeline" | "timeline_lr" | "timeline_td") { fail r.wrong("'timeline', 'timeline_lr', 'timeline_td'") }
+    db.down = r.name() == "timeline_td"
+    r.i += 1
+    while !r.sees("EOF") {
+        let name = r.name()
+        let text = r.next()
+        db.statement(name, text, mut r)?
+    }
+    db
+}

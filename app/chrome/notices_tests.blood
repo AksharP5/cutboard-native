@@ -1,0 +1,42 @@
+/// What the window says about files: that one is being read, that changes are not in it yet, and what dropping one does.
+namespace chrome
+
+test "a drawing that takes a while says that it loads" { provide { std.sys.Host } {
+    let s = Stage.open()?
+    defer s.close()
+    s.e.state.is_loading = true
+    s.c.invalidate()
+    s.settle()
+    let words = t(Lang {}, "labels.loadingScene")
+    assert !s.has(.Status, words)
+    s.wait(400.0)
+    assert s.has(.Status, words)
+    s.e.state.is_loading = false
+    s.c.invalidate()
+    s.settle()
+    assert !s.has(.Status, words)
+} }
+
+test "changes that are not saved are marked" { provide { std.sys.Host } {
+    let s = Stage.open()?
+    defer s.close()
+    assert !s.has(.Status, "Unsaved changes")
+    s.c.parts.is_unsaved = true
+    s.c.invalidate()
+    s.settle()
+    assert s.has(.Status, "Unsaved changes")
+} }
+
+test "files dragged over the window tell what dropping them does" { provide { std.sys.Host } {
+    let s = Stage.open()?
+    defer s.close()
+    let (replace, add) = (t(Lang {}, "fileDrop.replace"), t(Lang {}, "fileDrop.add"))
+    s.send(.DragOver { x: 700.0, y: 400.0 })
+    assert s.has(.Status, replace)
+    s.send(.Key(editor.Key { key: "Shift", mods: SHIFT }))
+    assert s.has(.Status, add) && !s.has(.Status, replace)
+    s.send(.Key(editor.Key { key: "Shift", down: false }))
+    assert s.has(.Status, replace)
+    s.send(.DragLeave)
+    assert !s.has(.Status, replace) && !s.has(.Status, add)
+} }

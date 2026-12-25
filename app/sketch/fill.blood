@@ -1,0 +1,266 @@
+/// Port of `sloppy/src/hachure.ts` and `sloppy/src/fillers`.
+namespace sketch
+
+@derive(Copy)
+priv struct Hatch { a: geo.Point, b: geo.Point }
+
+@derive(Copy)
+priv struct Edge { ymin: f64, ymax: f64, x: f64, slope: f64 }
+
+priv fn turn(p: geo.Point, sin: f64, cos: f64) -> geo.Point {
+    geo.pt(p.x * cos - p.y * sin, p.x * sin + p.y * cos)
+}
+
+/// `patternFillPolygons`. The points are turned to the hachure angle and back in place, as upstream does, so the
+/// rounding left in them carries over to whatever draws them next.
+priv fn pattern_fill(mut pen: Pen, style: FillStyle, fill_weight: f64, dashes: Dashes, mut rings: Rings) -> Vec<geo.Seg> {
+    let out: Vec<geo.Seg> = []
+    match style {
+        .CrossHatch => {
+            draw_hatches(mut pen, hatches(mut pen, mut rings), mut out)
+            let angle = pen.hachure_angle
+            pen.hachure_angle = angle + 90.0
+            draw_hatches(mut pen, hatches(mut pen, mut rings), mut out)
+            pen.hachure_angle = angle
+        }
+        .Zigzag => fill_zigzag(mut pen, mut rings, mut out)
+        .ZigzagLine => fill_zigzag_line(mut pen, dashes.zigzag_offset, mut rings, mut out)
+        .Dots => fill_dots(mut pen, fill_weight, mut rings, mut out)
+        .Dashed => fill_dashed(mut pen, dashes, mut rings, mut out)
+        .Hachure | .Solid => draw_hatches(mut pen, hatches(mut pen, mut rings), mut out)
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Dashes { offset: f64, gap: f64, zigzag_offset: f64 }
+
+priv fn hachure_gap(pen: Pen) -> f64 { if pen.hachure_gap < 0.0 { pen.stroke_width * 4.0 } else { pen.hachure_gap } }
+
+/// `polygonHachureLines` and `hachureLines`.
+priv fn hatches(mut pen: Pen, mut rings: Rings) -> Vec<Hatch> {
+    let gap = geo.js.max(hachure_gap(pen), 0.1)
+    let step = 1.0
+    if pen.roughness >= 1.0 {
+        let r = random(mut pen)
+        if r == 0.0 { r = unseeded(mut pen) }
+        if r > 0.7 { step = gap }
+    }
+    let angle = pen.hachure_angle + 90.0
+    if angle == 0.0 { return straight_hatches(rings, gap, step) }
+    let (sin, cos) = geo.js.sin_cos(std.f64.PI / 180.0 * angle)
+    let (back_sin, back_cos) = geo.js.sin_cos(std.f64.PI / 180.0 * -angle)
+    for p in mut rings.points { p = turn(p, sin, cos) }
+    let lines = straight_hatches(rings, gap, step)
+    for p in mut rings.points { p = turn(p, back_sin, back_cos) }
+    for line in mut lines { line = Hatch { a: turn(line.a, back_sin, back_cos), b: turn(line.b, back_sin, back_cos) } }
+    lines
+}
+
+/// `straightHachureLines`: scans down `step` at a time, drawing a line between every pair of edges it crosses.
+priv fn straight_hatches(rings: Rings, gap: f64, step: f64) -> Vec<Hatch> {
+    let lines: Vec<Hatch> = []
+    let edges = edge_table(rings)
+    if edges.len() == 0 { return lines }
+    let scan = Scan { every: if gap == std.f64.floor(gap) && gap < 4294967296.0 { gap.to_u64() } else { 0 } }
+    let active: Vec<Edge> = Vec.with_capacity(8)
+    let y = edges[0].ymin
+    let next: u64 = 0
+    while active.len() > 0 || next < edges.len() {
+        while next < edges.len() && !(edges[next].ymin > y) {
+            active.push(edges[next])
+            next += 1
+        }
+        retire(mut active, y)
+        order_by_x(mut active)
+        if step != 1.0 || scan.hits(gap) {
+            let i: u64 = 0
+            while i + 1 < active.len() {
+                lines.push(Hatch { a: geo.pt(geo.js.round(active[i].x), y), b: geo.pt(geo.js.round(active[i + 1].x), y) })
+                i += 2
+            }
+        }
+        let below = y + step
+        // Past 2^53 (or at NaN) the scan stops moving and upstream never returns.
+        if !(below > y) { break }
+        y = below
+        for edge in mut active { edge.x = edge.x + step * edge.slope }
+        scan.row += 1
+    }
+    lines
+}
+
+/// Counts scan rows: `iteration % gap === 0`, without a floating remainder when the gap is whole.
+@derive(Copy)
+priv struct Scan { row: u64 = 0, every: u64 }
+
+@inline
+priv fn Scan.hits(s: Scan, gap: f64) -> bool {
+    if s.every > 0 { s.row % s.every == 0 } else { s.row.to_f64() % gap == 0.0 }
+}
+
+priv fn edge_table(rings: Rings) -> Vec<Edge> {
+    let edges: Vec<Edge> = Vec.with_capacity(rings.points.len() + rings.ends.len())
+    let start: u64 = 0
+    for end in rings.ends {
+        let len = end - start
+        let closed = len > 0 && rings.points[start] == rings.points[end - 1]
+        let vertices = if closed { len } else { len + 1 }
+        if vertices > 2 {
+            for i in 1..vertices {
+                let p1 = rings.points[start + i - 1]
+                let p2 = rings.points[if i < len { start + i } else { start }]
+                if p1.y != p2.y {
+                    let ymin = geo.js.min(p1.y, p2.y)
+                    edges.push(Edge {
+                        ymin
+                        ymax: geo.js.max(p1.y, p2.y)
+                        x: if ymin == p1.y { p1.x } else { p2.x }
+                        slope: (p2.x - p1.x) / (p2.y - p1.y)
+                    })
+                }
+            }
+        }
+        start = end
+    }
+    edges.sort_by { a, b =>
+        if a.ymin < b.ymin { Ordering.Less }
+        else if a.ymin > b.ymin { Ordering.Greater }
+        else if a.x < b.x { Ordering.Less }
+        else if a.x > b.x { Ordering.Greater }
+        else if a.ymax < b.ymax { Ordering.Less }
+        else if a.ymax > b.ymax { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    edges
+}
+
+priv fn retire(mut active: Vec<Edge>, y: f64) {
+    let kept: u64 = 0
+    for i in 0..active.len() {
+        if active[i].ymax <= y { continue }
+        if kept != i { active[kept] = active[i] }
+        kept += 1
+    }
+    active.truncate(kept)
+}
+
+/// The rows barely change order, so an insertion sort is both stable and nearly free.
+priv fn order_by_x(mut active: Vec<Edge>) {
+    for i in 1..active.len() {
+        let edge = active[i]
+        let at = i
+        while at > 0 && active[at - 1].x > edge.x {
+            active[at] = active[at - 1]
+            at -= 1
+        }
+        if at != i { active[at] = edge }
+    }
+}
+
+priv fn draw_hatches(mut pen: Pen, lines: [Hatch], mut out: Vec<geo.Seg>) {
+    let single = pen.single_fill_stroke
+    out.items.reserve(lines.len() * 4)
+    for line in lines { double_line(mut pen, line.a, line.b, single, mut out) }
+}
+
+priv fn hatch_length(line: Hatch) -> f64 { distance_sq(line.a, line.b).sqrt() }
+
+priv fn left_to_right(line: Hatch) -> Hatch { if line.a.x > line.b.x { Hatch { a: line.b, b: line.a } } else { line } }
+
+priv fn fill_zigzag(mut pen: Pen, mut rings: Rings, mut out: Vec<geo.Seg>) {
+    let gap = geo.js.max(hachure_gap(pen), 0.1)
+    let (sin, cos) = geo.js.sin_cos(std.f64.PI / 180.0 * pen.hachure_angle)
+    let dx = gap * 0.5 * cos
+    let dy = gap * 0.5 * sin
+    let single = pen.single_fill_stroke
+    let lines = hatches(mut pen, mut rings)
+    out.items.reserve(lines.len() * 8)
+    for line in lines {
+        if !(hatch_length(line) > 0.0) { continue }
+        double_line(mut pen, geo.pt(line.a.x - dx, line.a.y + dy), line.b, single, mut out)
+        double_line(mut pen, geo.pt(line.a.x + dx, line.a.y - dy), line.b, single, mut out)
+    }
+}
+
+priv fn fill_zigzag_line(mut pen: Pen, zigzag_offset: f64, mut rings: Rings, mut out: Vec<geo.Seg>) {
+    let gap = hachure_gap(pen)
+    let zo = if zigzag_offset < 0.0 { gap } else { zigzag_offset }
+    let single = pen.single_fill_stroke
+    let own_gap = pen.hachure_gap
+    pen.hachure_gap = gap + zo
+    let lines = hatches(mut pen, mut rings)
+    pen.hachure_gap = own_gap
+    for hatch in lines {
+        let count = geo.js.round(hatch_length(hatch) / (2.0 * zo))
+        if !std.f64.is_finite(count) { continue }
+        let line = left_to_right(hatch)
+        let alpha = geo.js.atan((line.b.y - line.a.y) / (line.b.x - line.a.x))
+        let (sin, cos) = geo.js.sin_cos(alpha)
+        let (tip_sin, tip_cos) = geo.js.sin_cos(alpha + std.f64.PI / 4.0)
+        let dz = (2.0 * (zo * zo)).sqrt()
+        let i = 0.0
+        while i < count {
+            let from = i * 2.0 * zo
+            let to = (i + 1.0) * 2.0 * zo
+            let start = geo.pt(line.a.x + from * cos, line.a.y + from * sin)
+            let end = geo.pt(line.a.x + to * cos, line.a.y + to * sin)
+            let tip = geo.pt(start.x + dz * tip_cos, start.y + dz * tip_sin)
+            double_line(mut pen, start, tip, single, mut out)
+            double_line(mut pen, tip, end, single, mut out)
+            i = i + 1.0
+        }
+    }
+}
+
+priv fn fill_dashed(mut pen: Pen, dashes: Dashes, mut rings: Rings, mut out: Vec<geo.Seg>) {
+    let dash = if dashes.offset < 0.0 { hachure_gap(pen) } else { dashes.offset }
+    let gap = if dashes.gap < 0.0 { hachure_gap(pen) } else { dashes.gap }
+    let single = pen.single_fill_stroke
+    let lines = hatches(mut pen, mut rings)
+    for hatch in lines {
+        let length = hatch_length(hatch)
+        let count = std.f64.floor(length / (dash + gap))
+        if !std.f64.is_finite(count) { continue }
+        let inset = (length + gap - count * (dash + gap)) / 2.0
+        let line = left_to_right(hatch)
+        let (sin, cos) = geo.js.sin_cos(geo.js.atan((line.b.y - line.a.y) / (line.b.x - line.a.x)))
+        let i = 0.0
+        while i < count {
+            let from = i * (dash + gap)
+            let to = from + dash
+            let start = geo.pt(line.a.x + from * cos + inset * cos, line.a.y + from * sin + inset * sin)
+            let end = geo.pt(line.a.x + to * cos + inset * cos, line.a.y + to * sin + inset * sin)
+            double_line(mut pen, start, end, single, mut out)
+            i = i + 1.0
+        }
+    }
+}
+
+priv fn fill_dots(mut pen: Pen, fill_weight: f64, mut rings: Rings, mut out: Vec<geo.Seg>) {
+    let gap = geo.js.max(hachure_gap(pen), 0.1)
+    let size = if fill_weight < 0.0 { pen.stroke_width / 2.0 } else { fill_weight }
+    let ro = gap / 4.0
+    let own_angle = pen.hachure_angle
+    pen.hachure_angle = 0.0
+    let lines = hatches(mut pen, mut rings)
+    pen.hachure_angle = own_angle
+    let core: Vec<geo.Point> = []
+    for line in lines {
+        let length = hatch_length(line)
+        let count = std.f64.ceil(length / gap) - 1.0
+        let inset = length - count * gap
+        let x = (line.a.x + line.b.x) / 2.0 - gap / 4.0
+        let top = geo.js.min(line.a.y, line.b.y)
+        let i = 0.0
+        while i < count {
+            let y = top + inset + i * gap
+            let cx = x - ro + unseeded(mut pen) * 2.0 * ro
+            let cy = y - ro + unseeded(mut pen) * 2.0 * ro
+            let params = ellipse_params(mut pen, size, size)
+            core.clear()
+            ellipse_with_params(mut pen, geo.pt(cx, cy), params, mut core, mut out)
+            i = i + 1.0
+        }
+    }
+}

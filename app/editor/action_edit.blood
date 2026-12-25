@@ -1,0 +1,315 @@
+/// Deleting, duplicating and copying styles. Port of `actionDeleteSelected.tsx`, `actionDuplicateSelection.tsx` and
+/// `actionStyles.ts`.
+namespace editor
+
+/// `copiedStyles`: the element whose style was copied, and its label.
+pub struct CopiedStyles { element: model.Element, label: Option<model.Element> }
+
+pub fn action_edit(mut e: Editor, move action: Action) -> ActionResult {
+    match move action {
+        .DeleteSelectedElements { with_frame_children } => delete_selected(mut e, with_frame_children)
+        .Do(name) => match name {
+            .DeleteSelectedElements => delete_selected(mut e, false)
+            .DuplicateSelection => duplicate_selection(mut e)
+            .CopyStyles => copy_styles(mut e)
+            .PasteStyles => paste_styles(mut e)
+            _ => .Unavailable
+        }
+        _ => .Unavailable
+    }
+}
+
+priv fn delete_selected(mut e: Editor, with_frame_children: bool) -> ActionResult {
+    if e.state.selected_linear_element is .Some(line) { if line.is_editing { return delete_selected_points(mut e) } }
+    let had_selection = e.selection().len() > 0
+    delete_selected_elements(mut e, with_frame_children)
+    let deleted = [i for i in 0..e.scene.elements.len() if e.scene.elements[i].is_deleted]
+    shape.fix_bindings_after_deletion(mut e.scene, deleted)
+    select_sibling_in_edited_group(mut e)
+    e.state.active_tool = model.update_active_tool(e.state.active_tool, e.preferred_selection_tool())
+    e.state.multi_element = .None
+    e.state.new_element = .None
+    e.state.active_embeddable = .None
+    e.state.selected_linear_element = .None
+    .Done(if had_selection { .Immediately } else { .Eventually })
+}
+
+/// Refuses without a selected point: the user meant to delete one, and not the line.
+priv fn delete_selected_points(mut e: Editor) -> ActionResult {
+    let .Some(line) = e.state.selected_linear_element else { return .Nothing }
+    let points = line.selected_points_indices.clone() ?? { return .Nothing }
+    let .Some(i) = e.find(.Some(line.element_id.clone())) else { return .Nothing }
+    if points.len() >= e.scene.elements[i].points.len() {
+        e.update_element(i, model.ElementUpdate { is_deleted: .Some(true) })
+        select_sibling_in_edited_group(mut e)
+        e.state.selected_linear_element = .None
+        return .Done(.Immediately)
+    }
+    shape.delete_points(mut e.scene, i, points)
+    let next: u64 = if points.len() > 0 && points[0] > 0 { points[0] - 1 } else { 0 }
+    if std.mem.take(mut e.state.selected_linear_element) is .Some(editing) {
+        editing.selected_points_indices = .Some([next])
+        // The point under the pointer stays: upstream no longer knows it by then, since all points were made anew.
+        if editing.last_uncommitted_point.is_some() { editing.last_uncommitted_point = .Some(geo.pt(std.f64.INFINITY, std.f64.INFINITY)) }
+        e.state.selected_linear_element = .Some(move editing)
+    }
+    .Done(.Immediately)
+}
+
+/// `deleteSelectedElements`. The children of deleted frames stay when nothing but frames was selected, unless
+/// `with_frame_children`.
+priv fn delete_selected_elements(mut e: Editor, with_frame_children: bool) {
+    let selected = e.selection()
+    let frames: Set<str> = Set.new()
+    for i in selected { if e.scene.elements[i].is_frame_like() { frames.insert(e.scene.elements[i].id.clone()) } }
+    let keeps_children = !with_frame_children && frames.len() == selected.len()
+    let doomed: Vec<bool> = [
+        e.is_selected(x.id) || !keeps_children && (if x.frame_id is .Some(id) { frames.contains(id) } else { false })
+        for x in e.scene.elements
+    ]
+
+    let ids: Set<str> = Set.new()
+    let selects_edited_group = true
+    let replaced: Set<u64> = Set.new()
+    for i in 0..e.scene.elements.len() {
+        if e.scene.elements[i].is_deleted { continue }
+        let container = container_before(e, i, replaced)
+        if doomed[i] || (if container is .Some(c) { doomed[c] } else { false }) {
+            unbind_elbow_arrows(mut e, i, replaced)
+            e.update_element(i, model.ElementUpdate { is_deleted: .Some(true) })
+            replaced.insert(i)
+            continue
+        }
+        let is_orphan = if e.scene.elements[i].frame_id is .Some(id) { frames.contains(id) } else { false }
+        if !is_orphan { continue }
+        selects_edited_group = false
+        ids.insert(e.scene.elements[container ?? i].id.clone())
+        e.update_element(i, model.ElementUpdate { frame_id: .Some(.None) })
+        replaced.insert(i)
+    }
+
+    let editing = e.state.editing_group_id.clone()
+    if selects_edited_group && e.state.editing_group_id is .Some(group) {
+        let members = shape.get_elements_in_group(e.scene, group)
+        if members.len() > 0 { ids.insert(e.scene.elements[members[0]].id.clone()) }
+        if members.len() <= 1 {
+            editing = .None
+            if members.len() == 1 && parent_group_of(e.scene.elements[members[0]], group) is .Some(parent) {
+                let relatives = shape.get_elements_in_group(e.scene, parent)
+                if relatives.len() > 1 {
+                    for i in relatives { ids.insert(e.scene.elements[i].id.clone()) }
+                    editing = .Some(move parent)
+                }
+            }
+        }
+    }
+    let Selection { ids: next, groups, editing_group } = select_groups_for_selected_elements(e.scene, move ids, move editing)
+    e.state.selected_element_ids = move next
+    e.state.selected_group_ids = move groups
+    e.state.editing_group_id = move editing_group
+}
+
+/// What `i` is the label of, unless that was deleted before any of `replaced` were.
+priv fn container_before(e: Editor, i: u64, replaced: Set<u64>) -> Option<u64> {
+    if !e.scene.elements[i].is_bound_to_container() { return .None }
+    let id = e.scene.elements[i].container_id ?? { return .None }
+    let at = e.scene.position(id) ?? { return .None }
+    if e.scene.elements[at].is_deleted && !replaced.contains(at) { .None } else { .Some(at) }
+}
+
+priv fn parent_group_of(x: model.Element, group: str) -> Option<str> {
+    let at = x.group_ids.find_index({ g => g == group }) ?? { return .None }
+    if at + 1 < x.group_ids.len() { .Some(x.group_ids[at + 1].clone()) } else { .None }
+}
+
+/// Elbow arrows let go of what is deleted before it is, and keep their route. Those in `replaced` are done already.
+priv fn unbind_elbow_arrows(mut e: Editor, i: u64, replaced: Set<u64>) {
+    let id = e.scene.elements[i].id.clone()
+    let bound: Vec<u64> = []
+    if e.scene.elements[i].bound_elements is .Some(items) {
+        for b in items { if e.scene.position(b.id) is .Some(at) { bound.push(at) } }
+    }
+    for a in bound {
+        let arrow = e.scene.elements[a]
+        if arrow.is_deleted || replaced.contains(a) || !arrow.is_elbow_arrow() { continue }
+        let start: Option<model.Binding> = if is_bound_at(arrow.start_binding, id) { .None } else { arrow.start_binding.clone() }
+        let end: Option<model.Binding> = if is_bound_at(arrow.end_binding, id) { .None } else { arrow.end_binding.clone() }
+        shape.mutate_element(mut e.scene, a, model.ElementUpdate { start_binding: .Some(move start), end_binding: .Some(move end) })
+    }
+}
+
+priv fn is_bound_at(binding: Option<model.Binding>, id: str) -> bool { if binding is .Some(b) { b.element_id == id } else { false } }
+
+/// `handleGroupEditingState`: a group being edited goes on with its first member that is left.
+priv fn select_sibling_in_edited_group(mut e: Editor) {
+    let .Some(group) = e.state.editing_group_id else { return }
+    let siblings = shape.get_elements_in_group(e.scene, group)
+    if siblings.len() > 0 { e.state.selected_element_ids = e.ids_of([siblings[0]]) }
+}
+
+priv fn duplicate_selection(mut e: Editor) -> ActionResult {
+    if e.state.selected_elements_are_being_dragged { return .Nothing }
+    if std.mem.take(mut e.state.selected_linear_element) is .Some(line) {
+        let has_duplicated = line.is_editing && shape.duplicate_selected_points(mut e.scene, mut line)
+        let is_editing = line.is_editing
+        e.state.selected_linear_element = .Some(move line)
+        if is_editing { return if has_duplicated { .Done(.Immediately) } else { .Nothing } }
+    }
+    let selected = e.selection()
+    // A wedge alone is duplicated as the next slice of its pie, in place.
+    let slice: Option<str> = .None
+    let next_arc: Option<model.EllipseArc> = .None
+    if selected.len() == 1 && e.scene.elements[selected[0]].arc is .Some(arc) {
+        if e.scene.elements[selected[0]].is_ellipse_arc() {
+            slice = .Some(e.scene.elements[selected[0]].id.clone())
+            next_arc = model.normalize_ellipse_arc(.Some(model.EllipseArc { start: arc.start + arc.sweep, sweep: arc.sweep }))
+        }
+    }
+
+    let copied = e.selection(model.SelectionOptions { include_bound_text_element: true, include_elements_in_frames: true })
+    let mode = shape.DuplicateMode.InPlace {
+        ids: e.ids_of(copied)
+        editing_group_id: e.state.editing_group_id.clone()
+        selected_group_ids: e.state.selected_group_ids.clone()
+    }
+    let duplicates = shape.duplicate_elements(mut e.scene, mode, true)
+    for k in 0..duplicates.copies.elements.len() {
+        let original = e.scene.elements[duplicates.originals[k]]
+        let frame: Option<str> = if original.frame_id is .Some(id) { .Some(duplicates.new_ids.lookup(id) ?? id.clone()) } else { .None }
+        duplicates.copies.elements[k].frame_id = move frame
+        let .Some(id) = slice else {
+            duplicates.copies.elements[k].x = original.x + model.DEFAULT_GRID_SIZE / 2.0
+            duplicates.copies.elements[k].y = original.y + model.DEFAULT_GRID_SIZE / 2.0
+            continue
+        }
+        if original.id == id {
+            duplicates.copies.elements[k].arc = next_arc
+        } else if original.is_bound_to_container() && is_id(original.container_id, id) {
+            // The label moves on with the slice.
+            let wedge = e.scene.elements[selected[0]].clone()
+            wedge.arc = next_arc
+            let at = shape.compute_bound_text_position(wedge, original)
+            duplicates.copies.elements[k].x = at.x
+            duplicates.copies.elements[k].y = at.y
+        }
+    }
+    let ids = [x.id.clone() for x in duplicates.copies.elements]
+    duplicates.insert_into(mut e.scene)
+    let copies = [i for id in ids if e.scene.position(id) is .Some(i)]
+    e.set_selection(selection_of(e.scene, copies, e.state.editing_group_id, false))
+    e.defer(.NumberDuplicates { ids: move ids })
+    .Done(.Immediately)
+}
+
+priv fn copy_styles(mut e: Editor) -> ActionResult {
+    if e.scene.elements.find_index({ x => e.is_selected(x.id) }) is .Some(i) {
+        let label = e.label_position(i)
+        e.properties.copied = .Some(CopiedStyles {
+            element: e.scene.elements[i].clone()
+            label: if label is .Some(t) { .Some(e.scene.elements[t].clone()) } else { .None }
+        })
+    }
+    e.toast(model.Toast { message: "toast.copyStyles" })
+    .Done(.Eventually)
+}
+
+priv fn paste_styles(mut e: Editor) -> ActionResult {
+    let copied = std.mem.take(mut e.properties.copied) ?? { return .Done(.Eventually) }
+    let selected = e.selection(model.SelectionOptions { include_bound_text_element: true })
+    let before = shape.StickyNotesBefore.of(e.scene, selected)
+    let was = note_boxes(e, selected)
+    for i in selected {
+        if e.scene.elements[i].ty is .Text && e.scene.elements[i].container_id.is_some() {
+            if copied.label is .Some(label) {
+                paste_style(mut e, i, label, copied.element.ty is .StickyNote, selected)
+            }
+        } else {
+            paste_style(mut e, i, copied.element, false, selected)
+        }
+    }
+    e.properties.copied = .Some(move copied)
+    shape.sync_sticky_note_ink(mut e.scene, before)
+    shape.relayout_sticky_notes(mut e.scene, selected, .Some(before), mut e.fonts)
+    follow_changed_notes(mut e, was)
+    .Done(.Immediately)
+}
+
+/// Gives one element the style of `source`, which is a note's label if `is_note_label`.
+priv fn paste_style(mut e: Editor, i: u64, source: model.Element, is_note_label: bool, selected: [u64]) {
+    let ty = e.scene.elements[i].ty
+    let roundness = source.roundness
+    if roundness is .Some(r) { if !model.can_apply_roundness_type(r.ty, ty) { roundness = model.get_default_roundness(ty) } }
+    e.update_element(i, model.ElementUpdate {
+        background_color: .Some(source.background_color.clone())
+        stroke_width: .Some(source.stroke_width)
+        stroke_color: .Some(source.stroke_color.clone())
+        stroke_style: .Some(source.stroke_style)
+        fill_style: .Some(source.fill_style)
+        opacity: .Some(source.opacity)
+        roughness: .Some(source.roughness)
+        roundness: .Some(roundness)
+    })
+    match ty {
+        .Text => paste_text_style(mut e, i, source, is_note_label, selected)
+        .Arrow => {
+            if source.ty is .Arrow {
+                e.update_element(i, model.ElementUpdate { start_arrowhead: .Some(source.start_arrowhead), end_arrowhead: .Some(source.end_arrowhead) })
+                reroute_elbow_arrow(mut e, i)
+            }
+        }
+        .Frame | .MagicFrame => {
+            e.update_element(i, model.ElementUpdate { roundness: .Some(.None), background_color: .Some("transparent") })
+        }
+        .StickyNote => {
+            model.normalize_sticky_note(mut e.scene.elements[i], mut e.scene.env)
+            e.scene.trigger_update()
+        }
+        _ => {}
+    }
+}
+
+priv fn paste_text_style(mut e: Editor, i: u64, source: model.Element, is_note_label: bool, selected: [u64]) {
+    let is_text = source.ty is .Text
+    let size = if !is_text { model.DEFAULT_FONT_SIZE } else if is_note_label { source.base_font_size ?? source.font_size } else { source.font_size }
+    let family: model.FontFamily = if is_text { source.font_family.clone() } else { .BuiltIn(model.DEFAULT_FONT_FAMILY) }
+    let update = shape.get_base_font_size_update(e.scene.elements[i], if size == 0.0 { model.DEFAULT_FONT_SIZE } else { size }, e.scene)
+    update.line_height = .Some(if is_text { source.line_height } else { typeface.get_line_height(model.DEFAULT_FONT_FAMILY) })
+    update.text_align = .Some(if is_text { source.text_align } else { .Left })
+    update.font_family = .Some(move family)
+    e.update_element(i, move update)
+    if model.is_sticky_note_bound_text(e.scene.elements[i], e.scene) {
+        // The label is laid out along with its note, and never transparent.
+        let ink = shape.get_color_update(e.scene, i, .Stroke, e.scene.elements[i].stroke_color)
+        e.update_element(i, move ink)
+        return
+    }
+    let container = e.find(e.scene.elements[i].container_id)
+    if container is .Some(c) { if !selected.any({ j => j == c }) { container = .None } }
+    redraw_text(mut e, i, container)
+}
+
+/// `updateElbowArrowRoute` applied, for an arrow whose arrowheads changed.
+pub fn reroute_elbow_arrow(mut e: Editor, i: u64) {
+    if !e.scene.elements[i].is_elbow_arrow() { return }
+    if shape.update_elbow_arrow_route(e.scene.elements[i], e.scene) is .Some(route) { e.update_element(i, move route) }
+}
+
+/// Where the notes among `elements`, and those of the labels among them, were.
+priv fn note_boxes(e: Editor, elements: [u64]) -> Vec<(u64, geo.Bounds)> {
+    let out: Vec<(u64, geo.Bounds)> = []
+    for i in elements {
+        let note = if e.scene.elements[i].ty is .StickyNote { i } else { e.find(e.scene.elements[i].container_id) ?? continue }
+        let x = e.scene.elements[note]
+        if !(x.ty is .StickyNote) || out.any({ was => was.0 == note }) { continue }
+        out.push((note, geo.Bounds { x1: x.x, y1: x.y, x2: x.x + x.width, y2: x.y + x.height }))
+    }
+    out
+}
+
+/// Takes the arrows bound to notes that moved or grew along.
+priv fn follow_changed_notes(mut e: Editor, before: [(u64, geo.Bounds)]) {
+    for (note, was) in before {
+        let x = e.scene.elements[note]
+        if x.x != was.x1 || x.y != was.y1 || x.y + x.height != was.y2 { follow_bound_arrows(mut e, note) }
+    }
+}

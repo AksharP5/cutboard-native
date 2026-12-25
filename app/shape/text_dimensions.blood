@@ -1,0 +1,146 @@
+/// Making texts and keeping them anchored as they are edited: the parts of `element/src/newElement.ts` that measure.
+namespace shape
+
+/// `newTextElement`. `opts` is an element with what the caller wants to set, as for `model.new_text_element`; a
+/// `line_height` of 0 stands for the font family's.
+pub fn new_text_element(move opts: model.Element, mut env: model.Env, mut fonts: typeface.Fonts, seed: Option<u32> = .None) -> model.Element {
+    if opts.font_size == 0.0 { opts.font_size = model.DEFAULT_FONT_SIZE }
+    let font = fonts.font(opts.font_family, opts.font_size)
+    if opts.line_height == 0.0 { opts.line_height = typeface.get_line_height(font.family) }
+    let size = typeface.measure_text(mut fonts, typeface.normalize_text(opts.text), font, opts.line_height)
+    model.new_text_element(move opts, geo.Size { width: size.width, height: size.height }, mut env, seed)
+}
+
+/// A text's content and box after an edit, from `refresh_text_dimensions`.
+pub struct TextDimensions {
+    pub text: str
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+    /// Set to false when the text reached `max_width` and wraps from now on.
+    pub auto_resize: Option<bool> = .None
+}
+
+pub fn TextDimensions.into_update(move d: TextDimensions) -> model.ElementUpdate {
+    model.ElementUpdate {
+        x: .Some(d.x), y: .Some(d.y), width: .Some(d.width), height: .Some(d.height), auto_resize: d.auto_resize
+        text: .Some(move d.text)
+    }
+}
+
+/// `refreshTextDimensions`: wraps `content` for the text element and gives the box that keeps the text's anchor in
+/// place. `max_width` is the widest a free text that grows with its content may get: crossing it, the text wraps at
+/// that width from then on. A text that is already wider keeps growing. `.None` for a deleted element.
+pub fn refresh_text_dimensions(
+    e: model.Element,
+    container: Option<view model.Element>,
+    scene: model.Scene,
+    content: str,
+    max_width: Option<f64>,
+    mut fonts: typeface.Fonts,
+) -> Option<TextDimensions> {
+    if e.is_deleted { return .None }
+    let font = fonts.font(e.font_family, e.font_size)
+    if max_width is .Some(widest) {
+        if container.is_none() && e.auto_resize && e.width <= widest {
+            if typeface.measure_text(mut fonts, content, font, e.line_height).width > widest {
+                let text = typeface.wrap_text(mut fonts, content, font, widest)
+                let wrapped = get_adjusted_dimensions(e, scene, move text, .Some(widest), mut fonts)
+                wrapped.auto_resize = .Some(false)
+                return .Some(move wrapped)
+            }
+        }
+    }
+    let wrap_at: Option<f64> = if container is .Some(c) {
+        .Some(get_bound_text_max_width(c, e.font_size))
+    } else if e.auto_resize {
+        .None
+    } else {
+        .Some(e.width)
+    }
+    let text = if wrap_at is .Some(width) { typeface.wrap_text(mut fonts, content, font, width) } else { content.clone() }
+    .Some(get_adjusted_dimensions(e, scene, move text, .None, mut fonts))
+}
+
+/// `getAdjustedDimensions`
+priv fn get_adjusted_dimensions(
+    e: model.Element,
+    scene: model.Scene,
+    move text: str,
+    fixed_width: Option<f64>,
+    mut fonts: typeface.Fonts,
+) -> TextDimensions {
+    let font = fonts.font(e.font_family, e.font_size)
+    let next = typeface.measure_text(mut fonts, text, font, e.line_height)
+    let width = fixed_width ?? (if e.auto_resize { next.width } else { e.width })
+    let height = next.height
+    let at = if e.text_align is .Center && e.vertical_align is .Middle && e.container_id.is_none() && e.auto_resize {
+        let previous = typeface.measure_text(mut fonts, e.text, font, e.line_height)
+        geo.pt(e.x - (width - previous.width) * 0.5, e.y - (height - previous.height) * 0.5)
+    } else {
+        let was = get_element_absolute_coords(e, scene)
+        // The edges that move are the ones the alignment doesn't anchor the text to. An arrow attached to a free text
+        // sets the vertical alignment for this.
+        adjust_xy_with_rotation(
+            Edges {
+                n: e.vertical_align is .Middle | .Bottom
+                s: e.vertical_align is .Middle | .Top
+                e: e.text_align is .Center | .Left
+                w: e.text_align is .Center | .Right
+            },
+            geo.pt(e.x, e.y),
+            e.angle,
+            geo.Bounds {
+                x1: (was.x1 - e.x) / 2.0
+                y1: (was.y1 - e.y) / 2.0
+                x2: (was.x2 - (e.x + width)) / 2.0
+                y2: (was.y2 - (e.y + height)) / 2.0
+            }
+        )
+    }
+    TextDimensions {
+        text: move text
+        width
+        height
+        x: if std.f64.is_finite(at.x) { at.x } else { e.x }
+        y: if std.f64.is_finite(at.y) { at.y } else { e.y }
+    }
+}
+
+@derive(Copy)
+priv struct Edges { n: bool, s: bool, e: bool, w: bool }
+
+/// `adjustXYWithRotation`
+priv fn adjust_xy_with_rotation(edges: Edges, at: geo.Point, angle: f64, delta: geo.Bounds) -> geo.Point {
+    let (sin, cos) = geo.js.sin_cos(angle)
+    let x = at.x
+    let y = at.y
+    if edges.e && edges.w {
+        x += delta.x1 + delta.x2
+    } else if edges.e {
+        x += delta.x1 * (1.0 + cos)
+        y += delta.x1 * sin
+        x += delta.x2 * (1.0 - cos)
+        y += delta.x2 * -sin
+    } else if edges.w {
+        x += delta.x1 * (1.0 - cos)
+        y += delta.x1 * -sin
+        x += delta.x2 * (1.0 + cos)
+        y += delta.x2 * sin
+    }
+    if edges.n && edges.s {
+        y += delta.y1 + delta.y2
+    } else if edges.n {
+        x += delta.y1 * sin
+        y += delta.y1 * (1.0 - cos)
+        x += delta.y2 * -sin
+        y += delta.y2 * (1.0 + cos)
+    } else if edges.s {
+        x += delta.y1 * -sin
+        y += delta.y1 * (1.0 + cos)
+        x += delta.y2 * sin
+        y += delta.y2 * (1.0 - cos)
+    }
+    geo.pt(x, y)
+}

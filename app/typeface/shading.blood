@@ -1,0 +1,293 @@
+/// Solid colors, gradients and blending for the layers of color glyphs. A sheet is premultiplied RGBA, four numbers
+/// from 0 to 1 a pixel.
+namespace typeface
+
+@derive(Copy)
+priv struct Rgba { r: f64, g: f64, b: f64, a: f64 }
+
+/// Straight color with its alpha times `alpha`.
+priv fn rgba_of(c: raster.Color, alpha: f64) -> Rgba {
+    Rgba { r: c.r.to_f64() / 255.0, g: c.g.to_f64() / 255.0, b: c.b.to_f64() / 255.0, a: c.a.to_f64() / 255.0 * alpha }
+}
+
+@inline priv fn premultiplied(c: Rgba) -> Rgba { Rgba { r: c.r * c.a, g: c.g * c.a, b: c.b * c.a, a: c.a } }
+
+priv enum Shading {
+    Solid(Rgba)
+    Gradient(Gradient)
+}
+
+@derive(Copy)
+priv struct ColorStop { at: f64, color: Rgba }
+
+priv const EXTEND_PAD: u32 = 0
+priv const EXTEND_REPEAT: u32 = 1
+
+@derive(Copy)
+priv enum Along {
+    /// `a * x + b * y + c`.
+    Linear { a: f64, b: f64, c: f64 }
+    Radial { x0: f64, y0: f64, r0: f64, x1: f64, y1: f64, r1: f64 }
+    /// Counter-clockwise turns of a half circle.
+    Sweep { x: f64, y: f64, start: f64, end: f64 }
+}
+
+priv struct Gradient {
+    along: Along
+    stops: Vec<ColorStop>
+    extend: u32
+    /// From pixels to the units of the gradient.
+    inverse: geo.Affine
+}
+
+priv fn inverted(m: geo.Affine) -> Option<geo.Affine> {
+    let size = m.a * m.d - m.b * m.c
+    if size == 0.0 { return .None }
+    .Some(geo.Affine {
+        a: m.d / size, b: -m.b / size, c: -m.c / size, d: m.a / size, e: (m.c * m.f - m.d * m.e) / size, f: (m.b * m.e - m.a * m.f) / size
+    })
+}
+
+/// Reads paint formats 2 to 9. `.None` for gradients that have no direction and so draw nothing.
+priv fn read_shading(d: [u8], f: Face, at: u64, m: geo.Affine, text_color: raster.Color) -> Option<Shading> {
+    let format = be8(d, at)
+    if format <= 3 { return .Some(.Solid(palette_color(d, f, be16(d, at + 1), fraction(d, at + 3), text_color))) }
+    let .Some(inverse) = inverted(m) else { return .None }
+    let line = at + be24(d, at + 1).to_u64()
+    let extend = be8(d, line)
+    let step: u64 = if format % 2 == 1 { 10 } else { 6 }
+    let stops: Vec<ColorStop> = []
+    for i in 0..off16(d, line + 1) {
+        let stop = line + 3 + step * i
+        if stop >= d.len() { break }
+        stops.push(ColorStop { at: fraction(d, stop), color: palette_color(d, f, be16(d, stop + 2), fraction(d, stop + 4), text_color) })
+    }
+    if stops.is_empty() { return .None }
+    stops.sort_by { a, b => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal } }
+    if extend != EXTEND_PAD && stops[stops.len() - 1].at <= stops[0].at { return .None }
+    let x0 = int16(d, at + 4).to_f64()
+    let y0 = int16(d, at + 6).to_f64()
+    let along: Along = if format <= 5 {
+        let x1 = int16(d, at + 8).to_f64() - x0
+        let y1 = int16(d, at + 10).to_f64() - y0
+        // Bands of one color run parallel to the line to the third point.
+        let nx = int16(d, at + 14).to_f64() - y0
+        let ny = -(int16(d, at + 12).to_f64() - x0)
+        let reach = x1 * nx + y1 * ny
+        if reach == 0.0 { return .None }
+        .Linear { a: nx / reach, b: ny / reach, c: -(x0 * nx + y0 * ny) / reach }
+    } else if format <= 7 {
+        .Radial {
+            x0, y0, r0: be16(d, at + 8).to_f64(), x1: int16(d, at + 10).to_f64(), y1: int16(d, at + 12).to_f64(), r1: be16(d, at + 14).to_f64()
+        }
+    } else {
+        .Sweep { x: x0, y: y0, start: fraction(d, at + 8) + 1.0, end: fraction(d, at + 10) + 1.0 }
+    }
+    .Some(.Gradient(Gradient { along, stops: move stops, extend, inverse }))
+}
+
+/// How far along the gradient a point is, `.None` where it doesn't reach.
+priv fn progress(along: Along, x: f64, y: f64) -> Option<f64> {
+    match along {
+        .Linear { a, b, c } => .Some(a * x + b * y + c)
+        .Radial { x0, y0, r0, x1, y1, r1 } => {
+            // The last circle between the two, or beyond them, that goes through the point.
+            let cx = x1 - x0
+            let cy = y1 - y0
+            let dr = r1 - r0
+            let px = x - x0
+            let py = y - y0
+            let a = cx * cx + cy * cy - dr * dr
+            let b = px * cx + py * cy + r0 * dr
+            let c = px * px + py * py - r0 * r0
+            if a.abs() < 1e-9 {
+                if b == 0.0 { return .None }
+                let t = c / (2.0 * b)
+                return if r0 + t * dr >= 0.0 { .Some(t) } else { .None }
+            }
+            let square = b * b - a * c
+            if square < 0.0 { return .None }
+            let root = std.f64.sqrt(square)
+            let high = std.num.max((b + root) / a, (b - root) / a)
+            if r0 + high * dr >= 0.0 { return .Some(high) }
+            let low = std.num.min((b + root) / a, (b - root) / a)
+            if r0 + low * dr >= 0.0 { .Some(low) } else { .None }
+        }
+        .Sweep { x: cx, y: cy, start, end } => {
+            let turn = geo.js.atan2(y - cy, x - cx) / std.f64.PI
+            let angle = if turn < 0.0 { turn + 2.0 } else { turn }
+            if start == end { return .Some(if angle < start { -1e9 } else { 1e9 }) }
+            .Some((angle - start) / (end - start))
+        }
+    }
+}
+
+priv fn stop_color(stops: Vec<ColorStop>, extend: u32, along: f64) -> Rgba {
+    let first = stops[0].at
+    let last = stops[stops.len() - 1].at
+    let t = along
+    if extend != EXTEND_PAD {
+        let turns = (t - first) / (last - first)
+        let part = if extend == EXTEND_REPEAT {
+            turns - std.f64.floor(turns)
+        } else {
+            let pair = turns - 2.0 * std.f64.floor(turns / 2.0)
+            if pair > 1.0 { 2.0 - pair } else { pair }
+        }
+        t = first + part * (last - first)
+    }
+    if t < first { return premultiplied(stops[0].color) }
+    if t >= last { return premultiplied(stops[stops.len() - 1].color) }
+    let i: u64 = 0
+    while stops[i + 1].at <= t { i += 1 }
+    let k = (t - stops[i].at) / (stops[i + 1].at - stops[i].at)
+    let a = stops[i].color
+    let b = stops[i + 1].color
+    premultiplied(Rgba { r: a.r + (b.r - a.r) * k, g: a.g + (b.g - a.g) * k, b: a.b + (b.b - a.b) * k, a: a.a + (b.a - a.a) * k })
+}
+
+@inline
+priv fn put(mut sheet: Vec<f32>, i: u64, c: Rgba, covered: f64) {
+    let keep = 1.0 - c.a * covered
+    sheet[4 * i] = (c.r * covered + sheet[4 * i].to_f64() * keep).to_f32()
+    sheet[4 * i + 1] = (c.g * covered + sheet[4 * i + 1].to_f64() * keep).to_f32()
+    sheet[4 * i + 2] = (c.b * covered + sheet[4 * i + 2].to_f64() * keep).to_f32()
+    sheet[4 * i + 3] = (c.a * covered + sheet[4 * i + 3].to_f64() * keep).to_f32()
+}
+
+/// Fills the part of the sheet that `mask` covers, all of it when the mask is empty.
+priv fn shade(mut sheet: Vec<f32>, width: u32, mask: [f32], shading: Shading) {
+    let row = width.to_u64()
+    for i in 0..sheet.len() / 4 {
+        let covered = if mask.len() == 0 { 1.0 } else { mask[i].to_f64() }
+        if covered == 0.0 { continue }
+        match shading {
+            .Solid(c) => put(mut sheet, i, premultiplied(c), covered)
+            .Gradient(g) => {
+                let at = g.inverse.apply(geo.pt((i % row).to_f64() + 0.5, (i / row).to_f64() + 0.5))
+                if progress(g.along, at.x, at.y) is .Some(t) { put(mut sheet, i, stop_color(g.stops, g.extend, t), covered) }
+            }
+        }
+    }
+}
+
+@inline
+priv fn pixel(sheet: Vec<f32>, i: u64) -> Rgba {
+    Rgba { r: sheet[4 * i].to_f64(), g: sheet[4 * i + 1].to_f64(), b: sheet[4 * i + 2].to_f64(), a: sheet[4 * i + 3].to_f64() }
+}
+
+priv fn lay_over(mut sheet: Vec<f32>, above: Vec<f32>, mask: [f32]) {
+    for i in 0..sheet.len() / 4 { put(mut sheet, i, pixel(above, i), if mask.len() == 0 { 1.0 } else { mask[i].to_f64() }) }
+}
+
+/// Puts `above` onto `below` by one of the font format's composite modes.
+priv fn composite(mut below: Vec<f32>, above: Vec<f32>, mode: u32) {
+    for i in 0..below.len() / 4 {
+        let c = blend(mode, pixel(above, i), pixel(below, i))
+        below[4 * i] = c.r.to_f32()
+        below[4 * i + 1] = c.g.to_f32()
+        below[4 * i + 2] = c.b.to_f32()
+        below[4 * i + 3] = c.a.to_f32()
+    }
+}
+
+priv fn blend(mode: u32, s: Rgba, b: Rgba) -> Rgba {
+    match mode {
+        0 => mixed(s, 0.0, b, 0.0)
+        1 => s
+        2 => b
+        3 => mixed(s, 1.0, b, 1.0 - s.a)
+        4 => mixed(s, 1.0 - b.a, b, 1.0)
+        5 => mixed(s, b.a, b, 0.0)
+        6 => mixed(s, 0.0, b, s.a)
+        7 => mixed(s, 1.0 - b.a, b, 0.0)
+        8 => mixed(s, 0.0, b, 1.0 - s.a)
+        9 => mixed(s, b.a, b, 1.0 - s.a)
+        10 => mixed(s, 1.0 - b.a, b, s.a)
+        11 => mixed(s, 1.0 - b.a, b, 1.0 - s.a)
+        12 => {
+            let sum = mixed(s, 1.0, b, 1.0)
+            Rgba { r: std.num.min(sum.r, 1.0), g: std.num.min(sum.g, 1.0), b: std.num.min(sum.b, 1.0), a: std.num.min(sum.a, 1.0) }
+        }
+        24 | 25 | 26 | 27 => {
+            if s.a == 0.0 || b.a == 0.0 { return mixed(s, 1.0, b, 1.0) }
+            let top = Rgba { r: s.r / s.a, g: s.g / s.a, b: s.b / s.a, a: 1.0 }
+            let under = Rgba { r: b.r / b.a, g: b.g / b.a, b: b.b / b.a, a: 1.0 }
+            over_blended(s, b, match mode {
+                24 => with_luminosity(with_saturation(top, saturation(under)), luminosity(under))
+                25 => with_luminosity(with_saturation(under, saturation(top)), luminosity(under))
+                26 => with_luminosity(top, luminosity(under))
+                _ => with_luminosity(under, luminosity(top))
+            })
+        }
+        _ => {
+            if s.a == 0.0 || b.a == 0.0 { return mixed(s, 1.0, b, 1.0) }
+            over_blended(s, b, Rgba {
+                r: blend_channel(mode, s.r / s.a, b.r / b.a), g: blend_channel(mode, s.g / s.a, b.g / b.a)
+                b: blend_channel(mode, s.b / s.a, b.b / b.a), a: 1.0
+            })
+        }
+    }
+}
+
+@inline
+priv fn mixed(s: Rgba, ks: f64, b: Rgba, kb: f64) -> Rgba {
+    Rgba { r: s.r * ks + b.r * kb, g: s.g * ks + b.g * kb, b: s.b * ks + b.b * kb, a: s.a * ks + b.a * kb }
+}
+
+/// `blended` where both are, each alone where the other isn't.
+priv fn over_blended(s: Rgba, b: Rgba, blended: Rgba) -> Rgba {
+    let both = s.a * b.a
+    let apart = mixed(s, 1.0 - b.a, b, 1.0 - s.a)
+    Rgba { r: apart.r + blended.r * both, g: apart.g + blended.g * both, b: apart.b + blended.b * both, a: s.a + b.a - both }
+}
+
+/// The W3C compositing formulas for straight colors.
+priv fn blend_channel(mode: u32, s: f64, b: f64) -> f64 {
+    match mode {
+        13 => s + b - s * b
+        14 => blend_channel(19, b, s)
+        15 => std.num.min(s, b)
+        16 => std.num.max(s, b)
+        17 => if b <= 0.0 { 0.0 } else if s >= 1.0 { 1.0 } else { std.num.min(1.0, b / (1.0 - s)) }
+        18 => if b >= 1.0 { 1.0 } else if s <= 0.0 { 0.0 } else { 1.0 - std.num.min(1.0, (1.0 - b) / s) }
+        19 => if s <= 0.5 { 2.0 * s * b } else { blend_channel(13, 2.0 * s - 1.0, b) }
+        20 => {
+            if s <= 0.5 { return b - (1.0 - 2.0 * s) * b * (1.0 - b) }
+            let curve = if b <= 0.25 { ((16.0 * b - 12.0) * b + 4.0) * b } else { std.f64.sqrt(b) }
+            b + (2.0 * s - 1.0) * (curve - b)
+        }
+        21 => (s - b).abs()
+        22 => s + b - 2.0 * s * b
+        23 => s * b
+        _ => s
+    }
+}
+
+@inline priv fn luminosity(c: Rgba) -> f64 { 0.3 * c.r + 0.59 * c.g + 0.11 * c.b }
+@inline priv fn largest(c: Rgba) -> f64 { std.num.max(c.r, std.num.max(c.g, c.b)) }
+@inline priv fn smallest(c: Rgba) -> f64 { std.num.min(c.r, std.num.min(c.g, c.b)) }
+@inline priv fn saturation(c: Rgba) -> f64 { largest(c) - smallest(c) }
+
+priv fn with_luminosity(c: Rgba, wanted: f64) -> Rgba {
+    let more = wanted - luminosity(c)
+    let moved = Rgba { r: c.r + more, g: c.g + more, b: c.b + more, a: c.a }
+    let low = smallest(moved)
+    let high = largest(moved)
+    let k = if low < 0.0 { wanted / (wanted - low) } else { 1.0 }
+    if high > 1.0 { k = std.num.min(k, (1.0 - wanted) / (high - wanted)) }
+    Rgba { r: wanted + (moved.r - wanted) * k, g: wanted + (moved.g - wanted) * k, b: wanted + (moved.b - wanted) * k, a: c.a }
+}
+
+priv fn with_saturation(c: Rgba, wanted: f64) -> Rgba {
+    let low = smallest(c)
+    let range = largest(c) - low
+    if range <= 0.0 { return Rgba { r: 0.0, g: 0.0, b: 0.0, a: c.a } }
+    Rgba { r: (c.r - low) * wanted / range, g: (c.g - low) * wanted / range, b: (c.b - low) * wanted / range, a: c.a }
+}
+
+priv fn to_pixels(sheet: Vec<f32>, width: u32, height: u32) -> raster.Pixels {
+    let data: Vec<u8> = []
+    for x in sheet { data.push((std.num.min(std.num.max(x.to_f64(), 0.0), 1.0) * 255.0 + 0.5).to_u8()) }
+    raster.Pixels.from_premultiplied(width, height, move data)
+}

@@ -1,0 +1,353 @@
+/// Dragging things into another order, and onto a strip of them, as upstream does with the colors and fonts it keeps
+/// at hand (`topPicksDnD.tsx`).
+///
+/// What is dragged leaves its place faint and follows the pointer. The strip shows the order a drop would leave.
+namespace widget
+
+@derive(Copy)
+pub struct StripStyle {
+    pub gap: f64 = 5.0
+    /// Takes no part in dragging.
+    pub is_locked: bool = false
+}
+
+/// What was dropped.
+@derive(Copy)
+pub struct StripReply {
+    /// One of its things went from the first place to the second, the rest closing up.
+    pub moved: Option<(u64, u64)> = .None
+    /// The slot and the value of something dropped on it from elsewhere, to take the place of what was there.
+    pub placed: Option<(u64, u64)> = .None
+}
+
+/// A place something can be dragged from.
+@derive(Copy)
+struct Handle { strip: u64, index: u64, node: u64, value: u64 }
+
+/// How what is dragged looks.
+@derive(Copy)
+struct Ghost { w: f64, h: f64, scale: f64, opacity: f64 }
+
+/// A press that may become a drag, and the drag.
+struct Lift {
+    pointer: u64
+    strip: u64
+    /// Its place in the strip; none for things from elsewhere.
+    from: Option<u64>
+    value: u64
+    node: u64
+    start: geo.Point
+    at: geo.Point
+    since: f64
+    is_active: bool = false
+    home: geo.Bounds
+    slots: Vec<geo.Bounds> = []
+    /// Where a drop would put it, or the same thing already there.
+    over: Option<u64> = .None
+    twin: Option<u64> = .None
+    was: Ghost
+    to: Ghost
+    changed: f64 = 0.0
+    /// When it was let go, and where it flies to.
+    dropped: Option<f64> = .None
+    target: geo.Bounds
+}
+
+/// How far and how long a press goes on before it drags. A quick sloppy click stays one.
+priv const LIFT_DISTANCE: f64 = 10.0
+priv const LIFT_TIME: f64 = 100.0
+priv const GHOST_EASE: f64 = 150.0
+priv const DROP_TIME: f64 = 180.0
+priv const DROP_FADE: f64 = 160.0
+priv const DROP_END: f64 = 340.0
+
+/// A row of things of one size, one for each of `values`, that can be dragged into another order. A value is any
+/// number that tells what is dragged; the same value is not taken twice.
+pub fn Ui.strip(mut ui: Ui, name: str, values: [u64], s: StripStyle, item: (mut Ui, u64) -> ()) -> StripReply {
+    let t = ui.theme
+    let id = ui.id(name)
+    let span: f64 = 0.0
+    let from: Option<u64> = .None
+    let over: Option<u64> = .None
+    let twin: Option<u64> = .None
+    let is_dragging = false
+    if ui.lift is .Some(l) {
+        if l.is_active && l.dropped is .None && l.strip == id {
+            is_dragging = true
+            from = l.from
+            over = l.over
+            twin = l.twin
+            if l.slots.len() > 1 { span = (l.slots[1].x1 - l.slots[0].x1).abs() }
+        }
+    }
+    ui.row(key: name.clone(), gap: s.gap, role: .RadioGroup, name: name.clone()) { ui =>
+        if is_dragging {
+            let look = Style { base: Look { border: t.primary }, border_width: 1.0, radii: raster.Radii.all(6.0), dash: 4.0, is_marching: true }
+            ui.block(pin: .Some(Pin { l: -5.0, t: -5.0, r: -5.0, b: -5.0 }), style: .Some(look))
+        }
+        for i in 0..values.len() {
+            let look = Look {}
+            let enter: Enter = .None
+            if from is .Some(k) { look = Look { opacity: if k == i { 0.3 } else { 1.0 }, dx: (shift_of(i, k, over ?? k) * span).to_f32() } } else if over == .Some(i) {
+                look = Look { scale: 1.2, ring: t.primary_darkest, ring_width: 1.0 }
+            }
+            if twin == .Some(i) {
+                look = Look { ring: t.danger, ring_width: 1.0 }
+                enter = .Pulse
+            }
+            let style = Style { base: look, radii: raster.Radii.all(4.0), ease: if is_dragging { 140.0 } else { 0.0 }, enter }
+            ui.stack(key: "slot ${i}", style: .Some(style)) { ui => item(mut ui, i) }
+            if !s.is_locked { ui.slots.push(Handle { strip: id, index: i, node: ui.last, value: values[i] }) }
+        }
+    }
+    ui.last = id
+    let reply = StripReply {}
+    if ui.hear(id, { a => a is .Moved { .. } || a is .Placed { .. } }) is .Some(act) {
+        match act {
+            .Moved { from, to } => reply.moved = .Some((from, to))
+            .Placed { slot, value } => reply.placed = .Some((slot, value))
+            _ => ()
+        }
+    }
+    reply
+}
+
+/// Lets the control described last be dragged onto the strip with this id.
+pub fn Ui.drag_onto(mut ui: Ui, strip: u64, value: u64) { ui.slots.push(Handle { strip, index: std.u64.MAX, node: ui.last, value }) }
+
+/// How many places the thing at `i` moves while the one at `from` is held over `to`.
+priv fn shift_of(i: u64, from: u64, to: u64) -> f64 {
+    if i == from { return to.to_f64() - from.to_f64() }
+    if i > from && i <= to { return -1.0 }
+    if i < from && i >= to { return 1.0 }
+    0.0
+}
+
+// The drag
+
+/// Notes a press on something that can be dragged.
+fn Ui.lift_down(mut ui: Ui, control: u64, p: Pointer) {
+    let slot: Option<Handle> = .None
+    for s in ui.slots { if ui.index(s.node) is .Some(i) { if ui.is_within(control, i) { slot = .Some(s) } } }
+    let s = slot ?? return
+    let i = ui.index(s.node) ?? return
+    let home = ui.places[i].rect()
+    let at = geo.pt(p.x, p.y)
+    let rest = Ghost { w: home.x2 - home.x1, h: home.y2 - home.y1, scale: 1.0, opacity: 1.0 }
+    ui.lift = .Some(Lift {
+        pointer: p.id
+        strip: s.strip
+        from: if s.index == std.u64.MAX { .None } else { .Some(s.index) }
+        value: s.value
+        node: s.node
+        start: at
+        at
+        since: ui.now
+        home
+        was: rest
+        to: rest
+        target: home
+    })
+}
+
+/// Follows the pointer. Returns whether something is being dragged.
+fn Ui.lift_move(mut ui: Ui, p: Pointer) -> bool {
+    let l = std.mem.replace(mut ui.lift, .None) ?? return false
+    if l.pointer != p.id || l.dropped is .Some(_) {
+        ui.lift = .Some(move l)
+        return false
+    }
+    if l.is_active { ui.touch(ui.ghost_reach(l)) }
+    l.at = geo.pt(p.x, p.y)
+    if !l.is_active && l.is_far() && ui.now - l.since >= LIFT_TIME { ui.activate(mut l) }
+    let is_active = l.is_active
+    if is_active {
+        ui.aim_lift(mut l)
+        ui.touch(ui.ghost_reach(l))
+    }
+    ui.lift = .Some(move l)
+    is_active
+}
+
+fn Lift.is_far(l: Lift) -> bool { std.f64.hypot(l.at.x - l.start.x, l.at.y - l.start.y) >= LIFT_DISTANCE }
+
+fn Ui.activate(mut ui: Ui, mut l: Lift) {
+    let slots: Vec<geo.Bounds> = []
+    for s in ui.slots {
+        if s.strip != l.strip || s.index == std.u64.MAX { continue }
+        if ui.index(s.node) is .Some(i) { slots.push(ui.places[i].rect()) }
+    }
+    if slots.is_empty() { return }
+    l.slots = move slots
+    l.is_active = true
+    l.changed = ui.now
+    l.to.scale = 1.2
+    ui.is_dirty = true
+    ui.hide_tip()
+}
+
+/// Finds the slot under the pointer, and shapes what is dragged to it.
+fn Ui.aim_lift(mut ui: Ui, mut l: Lift) {
+    let first = l.slots[0]
+    let last = l.slots[l.slots.len() - 1]
+    let span = if l.slots.len() > 1 { (l.slots[1].x1 - first.x1).abs() } else { first.x2 - first.x1 + 4.0 }
+    let side = std.num.max(span / 2.0, 10.0)
+    let over: Option<u64> = .None
+    let twin: Option<u64> = .None
+    let left = std.num.min(first.x1, last.x1) - side
+    let right = std.num.max(first.x2, last.x2) + side
+    if l.at.x >= left && l.at.x <= right && l.at.y >= first.y1 - 14.0 && l.at.y <= first.y2 + 14.0 {
+        let best: u64 = 0
+        let least = std.f64.INFINITY
+        for i in 0..l.slots.len() {
+            let far = (l.at.x - (l.slots[i].x1 + l.slots[i].x2) / 2.0).abs()
+            if far < least {
+                least = far
+                best = i
+            }
+        }
+        over = .Some(best)
+        if l.from is .None {
+            for s in ui.slots { if s.strip == l.strip && s.index != std.u64.MAX && s.value == l.value { twin = .Some(s.index) } }
+            if twin is .Some(_) { over = .None }
+        }
+    }
+    if over == l.over && twin == l.twin { return }
+    l.was = ui.ghost_now(l)
+    l.changed = ui.now
+    l.over = over
+    l.twin = twin
+    let r = if over is .Some(i) { l.slots[i] } else { l.home }
+    l.to = Ghost {
+        w: r.x2 - r.x1
+        h: r.y2 - r.y1
+        scale: if twin is .Some(_) { 0.85 } else if over is .Some(_) { 1.05 } else { 1.2 }
+        opacity: if twin is .Some(_) { 0.4 } else { 1.0 }
+    }
+    ui.is_dirty = true
+}
+
+/// Lets go. Returns whether that ended a drag, and so is not a click.
+fn Ui.lift_up(mut ui: Ui, pointer: u64) -> bool {
+    let l = std.mem.replace(mut ui.lift, .None) ?? return false
+    if l.pointer != pointer || l.dropped is .Some(_) {
+        ui.lift = .Some(move l)
+        return false
+    }
+    if !l.is_active { return false }
+    if l.over is .Some(to) {
+        l.target = l.slots[to]
+        if l.from is .Some(from) {
+            if from != to { ui.signals.push(Signal { id: l.strip, act: .Moved { from, to } }) }
+        } else {
+            ui.signals.push(Signal { id: l.strip, act: .Placed { slot: to, value: l.value } })
+        }
+    }
+    ui.drop_lift(move l)
+    true
+}
+
+/// Has what is dragged fly to its target, and the strip stand still in its new order.
+fn Ui.drop_lift(mut ui: Ui, move l: Lift) {
+    for s in ui.slots { ui.eases.retain { e => e.id != s.node } }
+    l.was = ui.ghost_now(l)
+    l.dropped = .Some(ui.now)
+    if !ui.is_calm { ui.lift = .Some(move l) }
+    ui.is_dirty = true
+}
+
+/// Gives the drag up. Returns whether there was one.
+fn Ui.lift_cancel(mut ui: Ui) -> bool {
+    let l = std.mem.replace(mut ui.lift, .None) ?? return false
+    if l.dropped is .Some(_) {
+        ui.lift = .Some(move l)
+        return false
+    }
+    if !l.is_active { return false }
+    ui.drop_lift(move l)
+    true
+}
+
+fn Ui.is_lifting(ui: Ui) -> bool { if ui.lift is .Some(l) { l.is_active && l.dropped is .None } else { false } }
+
+/// Starts a drag whose pointer waits out the time, and moves what flies.
+fn Ui.move_lift(mut ui: Ui, before: f64) {
+    let l = std.mem.replace(mut ui.lift, .None) ?? return
+    if !l.is_active {
+        if l.is_far() && ui.now - l.since >= LIFT_TIME {
+            ui.activate(mut l)
+            if l.is_active { ui.aim_lift(mut l) }
+        }
+    } else if l.dropped is .Some(t) {
+        ui.touch(join(ui.ghost_reach(l), grown(join(l.target, l.home), 20.0)))
+        if ui.now - t >= DROP_END { return }
+    } else if before < l.changed + GHOST_EASE {
+        ui.touch(ui.ghost_reach(l))
+    }
+    ui.lift = .Some(move l)
+}
+
+/// When `move_lift` has something to do.
+fn Ui.lift_wake(ui: Ui) -> Option<f64> {
+    if ui.lift is .Some(l) {
+        if !l.is_active { return if l.is_far() { .Some(l.since + LIFT_TIME) } else { .None } }
+        if l.dropped is .Some(_) || ui.now < l.changed + GHOST_EASE { return .Some(ui.now) }
+    }
+    .None
+}
+
+fn Ui.ghost_now(ui: Ui, l: Lift) -> Ghost {
+    let u = if ui.is_calm { 1.0 } else { ease_out(clamp((ui.now - l.changed) / GHOST_EASE, 0.0, 1.0)) }
+    Ghost {
+        w: l.was.w + (l.to.w - l.was.w) * u
+        h: l.was.h + (l.to.h - l.was.h) * u
+        scale: l.was.scale + (l.to.scale - l.was.scale) * u
+        opacity: l.was.opacity + (l.to.opacity - l.was.opacity) * u
+    }
+}
+
+/// The middle, scale and opacity of what is dragged at this moment.
+fn Ui.ghost_at(ui: Ui, l: Lift) -> (geo.Point, f64, f64) {
+    let whole = std.num.max(l.home.x2 - l.home.x1, 1.0)
+    let t = l.dropped ?? {
+        let g = ui.ghost_now(l)
+        return (l.at, g.scale * g.w / whole, g.opacity)
+    }
+    let u = bezier((ui.now - t) / DROP_TIME, 0.2, 0.8, 0.3, 1.0)
+    let to = geo.pt((l.target.x1 + l.target.x2) / 2.0, (l.target.y1 + l.target.y2) / 2.0)
+    let scale = l.was.scale * l.was.w / whole
+    let end = (l.target.x2 - l.target.x1) / whole
+    let fade = clamp((ui.now - t - DROP_FADE) / GHOST_EASE, 0.0, 1.0)
+    (geo.pt(l.at.x + (to.x - l.at.x) * u, l.at.y + (to.y - l.at.y) * u), scale + (end - scale) * u, l.was.opacity * (1.0 - ease_out(fade)))
+}
+
+fn Ui.ghost_reach(ui: Ui, l: Lift) -> geo.Bounds {
+    let (c, scale, _) = ui.ghost_at(l)
+    let w = (l.home.x2 - l.home.x1) * scale / 2.0 + 28.0
+    let h = (l.home.y2 - l.home.y1) * scale / 2.0 + 32.0
+    geo.Bounds { x1: c.x - w, y1: c.y - h, x2: c.x + w, y2: c.y + h }
+}
+
+/// Paints what is dragged over everything else: the same boxes as in its place.
+fn Ui.paint_lift(
+    mut ui: Ui, mut list: raster.List, area: geo.Bounds, lists: raster.ListStore, mut fonts: typeface.Fonts, mut images: raster.ImageStore
+) needs { std.tasks.Tasks } {
+    let l = std.mem.replace(mut ui.lift, .None) ?? return
+    if l.is_active && touches(ui.ghost_reach(l), area) {
+        if ui.index(l.node) is .Some(i) {
+            let (c, scale, opacity) = ui.ghost_at(l)
+            let r = ui.places[i].rect()
+            let mid = geo.pt((r.x1 + r.x2) / 2.0, (r.y1 + r.y2) / 2.0)
+            list.push_transform(geo.Affine { a: scale, b: 0.0, c: 0.0, d: scale, e: c.x - mid.x * scale, f: c.y - mid.y * scale })
+            list.push_layer(opacity, .SrcOver)
+            if l.dropped is .None && l.twin is .None { list.shadow(r, raster.Radii.all(4.0), 8.0, geo.pt(0.0, 6.0), 0.0, raster.Color.rgba(0, 0, 0, 64)) }
+            // A slot is faint and shifted, what is in it is not.
+            let is_slot = l.from is .Some(_)
+            let inside = if is_slot { i + 1 } else { i }
+            if inside < ui.nodes.len() { ui.paint_node(mut list, inside, ui.places[inside].reach, ui.theme.on_surface, lists, mut fonts, mut images) }
+            list.pop()
+            list.pop()
+        }
+    }
+    ui.lift = .Some(move l)
+}

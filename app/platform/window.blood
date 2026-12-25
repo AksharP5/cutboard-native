@@ -1,0 +1,220 @@
+/// A window: its size, state, title, icon, pointer capture and text-input focus.
+namespace platform
+
+pub struct WindowOptions {
+    pub title: str
+    /// Logical pixels.
+    pub width: f64 = 1280.0
+    pub height: f64 = 800.0
+    pub min_width: f64 = 320.0
+    pub min_height: f64 = 240.0
+    pub maximized: bool = false
+    /// `Window.present` waits for the screen to refresh.
+    pub vsync: bool = true
+}
+
+/// Sizes of a window. `scale` is `devicePixelRatio`: physical pixels per logical pixel.
+@derive(Copy, Eq, Show)
+pub struct Metrics {
+    pub width: f64
+    pub height: f64
+    pub pixel_width: u32
+    pub pixel_height: u32
+    pub scale: f64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x: i32, pub y: i32, pub w: i32, pub h: i32 }
+
+/// An open window and the GPU layers it shows. It appears at its first `present`.
+pub struct Window {
+    /// The `window` of its events.
+    pub id: u32
+    priv handle: u64
+    priv renderer: u64
+    priv layers: Vec<LayerSlot> = []
+    priv shown: bool = false
+    priv maximize: bool = false
+}
+
+priv const HIDDEN: i64 = 0x8
+priv const RESIZABLE: i64 = 0x20
+priv const HIGH_PIXEL_DENSITY: i64 = 0x2000
+
+pub fn App.open_window(mut _app: App, options: WindowOptions) -> Window needs { Sdl } fails { Error } {
+    let to_units = initial_unit_scale()
+    let props = Sdl.create_properties()
+    provide { std.mem.Arena } {
+        let _ = Sdl.set_string_property(props, c"SDL.window.create.title", c_str(options.title))
+        let _ = Sdl.set_number_property(props, c"SDL.window.create.width", (options.width * to_units).to_i64())
+        let _ = Sdl.set_number_property(props, c"SDL.window.create.height", (options.height * to_units).to_i64())
+        let _ = Sdl.set_number_property(props, c"SDL.window.create.flags", HIDDEN | RESIZABLE | HIGH_PIXEL_DENSITY)
+    }
+    let handle = Sdl.create_window(props)
+    Sdl.destroy_properties(props)
+    if handle == 0 { fail sdl_error("open a window") }
+    errdefer Sdl.destroy_window(handle)
+    fit_to_screen(handle)
+
+    let render_props = Sdl.create_properties()
+    let _ = Sdl.set_pointer_property(render_props, c"SDL.renderer.create.window", handle)
+    let renderer = Sdl.create_renderer(render_props)
+    Sdl.destroy_properties(render_props)
+    if renderer == 0 { fail sdl_error("draw in the window") }
+    // Software and headless renderers have no vertical sync to wait for.
+    let _ = Sdl.set_render_vsync(renderer, if options.vsync { 1 } else { 0 })
+
+    let window = Window { id: Sdl.get_window_id(handle), handle, renderer, maximize: options.maximized }
+    window.set_min_size(options.min_width, options.min_height)
+    window
+}
+
+/// Puts a new window, with its title bar and edges, in the middle of the free part of the screen, and makes it smaller if it is too large for it.
+/// SDL leaves out the title bar when it places a window. The window managers of Linux do this themselves.
+priv fn fit_to_screen(handle: u64) needs { Sdl } {
+    if std.os.target() is .Linux { return }
+    let area: [i32; 4] = [0; 4]
+    let top: i32 = 0
+    let left: i32 = 0
+    let bottom: i32 = 0
+    let right: i32 = 0
+    let w: i32 = 0
+    let h: i32 = 0
+    if !Sdl.get_display_usable_bounds(Sdl.get_display_for_window(handle), mut area) || !Sdl.get_window_size(handle, mut w, mut h) { return }
+    if !Sdl.get_window_borders_size(handle, mut top, mut left, mut bottom, mut right) { return }
+    let widest = area[2] - left - right
+    let highest = area[3] - top - bottom
+    let fitted_w = std.num.min(w, widest)
+    let fitted_h = std.num.min(h, highest)
+    if fitted_w != w || fitted_h != h { let _ = Sdl.set_window_size(handle, fitted_w, fitted_h) }
+    let _ = Sdl.set_window_position(handle, area[0] + left + (widest - fitted_w) / 2, area[1] + top + (highest - fitted_h) / 2)
+}
+
+/// The system's own window, for what must be put into it: an `NSWindow` or a `HWND`. 0 elsewhere.
+pub fn Window.native_handle(w: Window) -> u64 needs { Sdl } {
+    let name = match std.os.target() {
+        .MacOs => c"SDL.window.cocoa.window"
+        .Windows => c"SDL.window.win32.hwnd"
+        _ => return 0
+    }
+    Sdl.get_pointer_property(Sdl.get_window_properties(w.handle), name, 0)
+}
+
+/// SDL window units per logical pixel before a window exists to ask.
+priv fn initial_unit_scale() -> f64 needs { Sdl } {
+    let driver = driver_name()
+    if driver != "x11" && driver != "windows" { return 1.0 }
+    let scale = Sdl.get_display_content_scale(Sdl.get_primary_display()).to_f64()
+    if scale > 0.0 { scale } else { 1.0 }
+}
+
+pub fn Window.close(move w: Window) needs { Sdl } {
+    for layer in w.layers { if layer.texture != 0 { Sdl.destroy_texture(layer.texture) } }
+    Sdl.destroy_renderer(w.renderer)
+    Sdl.destroy_window(w.handle)
+}
+
+pub fn Window.metrics(w: Window) -> Metrics needs { Sdl } {
+    let units_w: i32 = 0
+    let units_h: i32 = 0
+    let pixel_w: i32 = 0
+    let pixel_h: i32 = 0
+    let _ = Sdl.get_window_size(w.handle, mut units_w, mut units_h)
+    let _ = Sdl.get_window_size_in_pixels(w.handle, mut pixel_w, mut pixel_h)
+    let k = unit_scale(w.handle)
+    let scale = Sdl.get_window_display_scale(w.handle).to_f64()
+    Metrics {
+        width: units_w.to_f64() * k
+        height: units_h.to_f64() * k
+        pixel_width: pixel_w.to_u32()
+        pixel_height: pixel_h.to_u32()
+        scale: if scale > 0.0 { scale } else { 1.0 }
+    }
+}
+
+/// The width in logical pixels of the display the window is on, or 0 where the system doesn't tell.
+pub fn Window.display_width(w: Window) -> f64 needs { Sdl } {
+    let area: [i32; 4] = [0; 4]
+    if !Sdl.get_display_bounds(Sdl.get_display_for_window(w.handle), mut area) { return 0.0 }
+    area[2].to_f64() * unit_scale(w.handle)
+}
+
+priv fn window_state(handle: u64) -> WindowState needs { Sdl } {
+    let flags = Sdl.get_window_flags(handle)
+    if flags & 0x1 != 0 { return .Fullscreen }
+    if flags & 0x40 != 0 { return .Minimized }
+    if flags & 0x80 != 0 { .Maximized } else { .Normal }
+}
+
+pub fn Window.state(w: Window) -> WindowState needs { Sdl } { window_state(w.handle) }
+
+/// Minimize, maximize, enter fullscreen or return to normal. The system may refuse; `Event.WindowState` reports what happened.
+pub fn Window.set_state(w: Window, state: WindowState) needs { Sdl } {
+    if state is .Fullscreen {
+        let _ = Sdl.set_window_fullscreen(w.handle, true)
+        return
+    }
+    if window_state(w.handle) is .Fullscreen { let _ = Sdl.set_window_fullscreen(w.handle, false) }
+    let _ = match state {
+        .Minimized => Sdl.minimize_window(w.handle)
+        .Maximized => Sdl.maximize_window(w.handle)
+        .Normal | .Fullscreen => Sdl.restore_window(w.handle)
+    }
+}
+
+pub fn Window.is_focused(w: Window) -> bool needs { Sdl } { Sdl.get_window_flags(w.handle) & 0x200 != 0 }
+
+/// Asks to come to the front with keyboard focus, for a second launch or an agent's request.
+pub fn Window.raise(w: Window) needs { Sdl } { let _ = Sdl.raise_window(w.handle) }
+
+pub fn Window.set_title(w: Window, title: str) needs { Sdl } {
+    provide { std.mem.Arena } { let _ = Sdl.set_window_title(w.handle, c_str(title)) }
+}
+
+pub fn Window.set_size(w: Window, width: f64, height: f64) needs { Sdl } {
+    let k = unit_scale(w.handle)
+    let _ = Sdl.set_window_size(w.handle, (width / k).to_i32(), (height / k).to_i32())
+}
+
+pub fn Window.set_min_size(w: Window, width: f64, height: f64) needs { Sdl } {
+    let k = unit_scale(w.handle)
+    let _ = Sdl.set_window_minimum_size(w.handle, (width / k).to_i32(), (height / k).to_i32())
+}
+
+/// Straight-alpha RGBA. Where the desktop takes icons from the desktop file or bundle, that one wins.
+pub fn Window.set_icon(w: Window, rgba: [u8], width: u32, height: u32) needs { Sdl } {
+    let icon = surface_from(rgba, width, height)
+    if icon == 0 { return }
+    let _ = Sdl.set_window_icon(w.handle, icon)
+    Sdl.destroy_surface(icon)
+}
+
+/// Keeps a drag going outside the window. SDL does this by itself between a press and its release.
+pub fn capture_pointer(on: bool) needs { Sdl } { let _ = Sdl.capture_mouse(on) }
+
+/// Hides and pins the mouse; only `Pointer.dx` and `dy` change until it is unlocked.
+pub fn Window.lock_pointer(w: Window, on: bool) needs { Sdl } { let _ = Sdl.set_window_relative_mouse_mode(w.handle, on) }
+
+/// Starts text input. `caret` is where to put the candidate window, in logical pixels; call again as it moves.
+pub fn Window.start_text(w: Window, caret: Rect) needs { Sdl } {
+    let k = unit_scale(w.handle)
+    let area: [i32; 4] = [
+        (caret.x.to_f64() / k).to_i32(), (caret.y.to_f64() / k).to_i32(),
+        std.num.max((caret.w.to_f64() / k).to_i32(), 1), std.num.max((caret.h.to_f64() / k).to_i32(), 1),
+    ]
+    let _ = Sdl.set_text_input_area(w.handle, area, 0)
+    let _ = Sdl.start_text_input(w.handle)
+}
+
+pub fn Window.stop_text(w: Window) needs { Sdl } { let _ = Sdl.stop_text_input(w.handle) }
+
+/// Drops the uncommitted text, as Escape or a click elsewhere does.
+pub fn Window.cancel_composition(w: Window) needs { Sdl } { let _ = Sdl.clear_composition(w.handle) }
+
+/// The window an SDL event watch must redraw now, while the system runs its own resize loop on Windows and macOS.
+/// Pass an `@c_fn` to `Sdl.add_event_watch`; draw and `present` when this answers `Some`.
+pub fn live_resize_window(event: u64) -> Option<u32> needs { Sdl } {
+    let e: [u64; 4] = [0; 4]
+    let _ = Sdl.read_words(mut e, event, std.ffi.CSize.from_u64(32))
+    if raw_u32(e, 0) == 0x204 && raw_i32(e, 20) == 1 { .Some(raw_u32(e, 16)) } else { .None }
+}

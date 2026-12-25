@@ -1,0 +1,346 @@
+/// Port of `sloppy/src/pathData`.
+namespace sketch
+
+/// The path string is not one upstream accepts either.
+@derive(Copy, Eq, Show)
+pub struct BadPath { pub at: u64 = 0 }
+
+/// One command of an SVG path. `data` holds `Command.arity(key)` numbers.
+@derive(Copy, Eq)
+pub struct Command { pub key: u8, pub data: [f64; 7] = [0.0; 7] }
+
+/// `PARAMS`: how many numbers a command takes, or `.None` for a letter that is not a command.
+pub fn Command.arity(key: u8) -> Option<u64> {
+    match key {
+        'A' | 'a' => .Some(7)
+        'C' | 'c' => .Some(6)
+        'Q' | 'q' | 'S' | 's' => .Some(4)
+        'L' | 'l' | 'M' | 'm' | 'T' | 't' => .Some(2)
+        'H' | 'h' | 'V' | 'v' => .Some(1)
+        'Z' | 'z' => .Some(0)
+        _ => .None
+    }
+}
+
+@derive(Copy)
+priv enum Token { Command(u8), Number(f64), End }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// The end of the number at `from`, or `from` when there is none.
+priv fn number_end(d: [u8], from: u64) -> u64 {
+    let at = from
+    if at < d.len() && (d[at] == '-' || d[at] == '+') { at += 1 }
+    let digits = at
+    while at < d.len() && is_digit(d[at]) { at += 1 }
+    let whole = at - digits
+    if at < d.len() && d[at] == '.' && (whole > 0 || at + 1 < d.len() && is_digit(d[at + 1])) {
+        at += 1
+        while at < d.len() && is_digit(d[at]) { at += 1 }
+    } else if whole == 0 {
+        return from
+    }
+    let exp = at
+    if exp < d.len() && (d[exp] == 'e' || d[exp] == 'E') {
+        exp += 1
+        if exp < d.len() && (d[exp] == '-' || d[exp] == '+') { exp += 1 }
+        if exp < d.len() && is_digit(d[exp]) {
+            while exp < d.len() && is_digit(d[exp]) { exp += 1 }
+            return exp
+        }
+    }
+    at
+}
+
+priv fn tokenize(d: str) -> Vec<Token> fails { BadPath } {
+    let bytes = std.bytes.of_str(d)
+    let tokens: Vec<Token> = Vec.with_capacity(d.len() / 3 + 1)
+    let at: u64 = 0
+    while at < bytes.len() {
+        let c = bytes[at]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',' {
+            at += 1
+            continue
+        }
+        if Command.arity(c).is_some() {
+            tokens.push(.Command(c))
+            at += 1
+            continue
+        }
+        let end = number_end(bytes, at)
+        if end == at { fail BadPath { at } }
+        let text: view str = d[at..end]
+        tokens.push(.Number(std.num.parse_f64(text) catch { _ => fail BadPath { at } }))
+        at = end
+    }
+    tokens.push(.End)
+    tokens
+}
+
+/// `parsePath`. A path that doesn't begin with a move gets `M0,0` in front.
+pub fn parse_path(d: str) -> Vec<Command> fails { BadPath } {
+    let tokens = tokenize(d)?
+    match tokens[0] {
+        .End => []
+        .Command('M' | 'm') => read_commands(tokens)?
+        _ => read_commands(tokenize("M0,0$d")?)?
+    }
+}
+
+priv fn read_commands(tokens: [Token]) -> Vec<Command> fails { BadPath } {
+    let out: Vec<Command> = Vec.with_capacity(tokens.len() / 3 + 1)
+    let mode: u8 = 'M'
+    let at: u64 = 0
+    while true {
+        match tokens[at] {
+            .End => break
+            .Command(key) => {
+                mode = key
+                at += 1
+            }
+            // Upstream loops forever on a number after a close.
+            .Number(_) => if mode == 'Z' || mode == 'z' { fail BadPath { at } }
+        }
+        let command = Command { key: mode }
+        let arity = Command.arity(mode) ?? 0
+        if at + arity >= tokens.len() { fail BadPath { at } }
+        for i in 0..arity {
+            if tokens[at + i] is .Number(n) { command.data[i] = n } else { fail BadPath { at: at + i } }
+        }
+        out.push(command)
+        at += arity
+        if mode == 'M' { mode = 'L' }
+        if mode == 'm' { mode = 'l' }
+    }
+    out
+}
+
+/// `serialize`.
+pub fn serialize_path(commands: [Command]) -> str {
+    let out = ""
+    for c in commands {
+        if out.len() > 0 { out.push(" ") }
+        push_byte(mut out, c.key)
+        let arity = Command.arity(c.key) ?? 0
+        let curve = arity == 4 || arity == 6
+        for i in 0..arity {
+            out.push(" ")
+            push_number(mut out, c.data[i])
+            if curve && i % 2 == 1 && i + 1 < arity { out.push(",") }
+        }
+    }
+    out
+}
+
+priv fn push_byte(mut out: str, b: u8) {
+    let one: [u8; 1] = [b]
+    out.push(std.text.from_utf8_lossy(one))
+}
+
+priv fn command(key: u8, data: [f64]) -> Command {
+    let c = Command { key }
+    for i in 0..data.len() { c.data[i] = data[i] }
+    c
+}
+
+/// `absolutize`.
+pub fn absolutize(commands: [Command]) -> Vec<Command> {
+    let cx = 0.0
+    let cy = 0.0
+    let sub = geo.Point.ZERO
+    let out: Vec<Command> = Vec.with_capacity(commands.len())
+    for c in commands {
+        let abs = c
+        let d = c.data
+        match c.key {
+            'm' | 'l' | 't' => abs = command(c.key - 32, [cx + d[0], cy + d[1]])
+            'h' => abs = command('H', [cx + d[0]])
+            'v' => abs = command('V', [cy + d[0]])
+            'c' | 'q' | 's' => {
+                abs.key = c.key - 32
+                for i in 0..Command.arity(c.key) ?? 0 { abs.data[i] = if i % 2 == 1 { d[i] + cy } else { d[i] + cx } }
+            }
+            'a' => {
+                abs.key = 'A'
+                abs.data[5] = cx + d[5]
+                abs.data[6] = cy + d[6]
+            }
+            'z' => abs.key = 'Z'
+            _ => {}
+        }
+        out.push(abs)
+        let a = abs.data
+        match abs.key {
+            'M' | 'L' | 'T' => {
+                cx = a[0]
+                cy = a[1]
+            }
+            'C' => {
+                cx = a[4]
+                cy = a[5]
+            }
+            'Q' | 'S' => {
+                cx = a[2]
+                cy = a[3]
+            }
+            'A' => {
+                cx = a[5]
+                cy = a[6]
+            }
+            'H' => cx = a[0]
+            'V' => cy = a[0]
+            _ => {
+                cx = sub.x
+                cy = sub.y
+            }
+        }
+        if abs.key == 'M' { sub = geo.pt(cx, cy) }
+    }
+    out
+}
+
+/// `normalize`: rewrites absolute commands as moves, lines, cubics and closes.
+pub fn normalize(commands: [Command]) -> geo.Path {
+    let out = geo.Path.new()
+    let last: u8 = 0
+    let at = geo.Point.ZERO
+    let sub = geo.Point.ZERO
+    let control = geo.Point.ZERO
+    for c in commands {
+        let d = c.data
+        match c.key {
+            'M' => {
+                at = geo.pt(d[0], d[1])
+                sub = at
+                out.segs.push(.Move(at))
+            }
+            'C' => {
+                control = geo.pt(d[2], d[3])
+                at = geo.pt(d[4], d[5])
+                out.segs.push(.Cubic { c1: geo.pt(d[0], d[1]), c2: control, p: at })
+            }
+            'L' => {
+                at = geo.pt(d[0], d[1])
+                out.segs.push(.Line(at))
+            }
+            'H' => {
+                at.x = d[0]
+                out.segs.push(.Line(at))
+            }
+            'V' => {
+                at.y = d[0]
+                out.segs.push(.Line(at))
+            }
+            'S' => {
+                let c1 = if last == 'C' || last == 'S' { reflect(at, control) } else { at }
+                control = geo.pt(d[0], d[1])
+                at = geo.pt(d[2], d[3])
+                out.segs.push(.Cubic { c1, c2: control, p: at })
+            }
+            'T' => {
+                control = if last == 'Q' || last == 'T' { reflect(at, control) } else { at }
+                let p = geo.pt(d[0], d[1])
+                out.segs.push(raise_quad(at, control, p))
+                at = p
+            }
+            'Q' => {
+                control = geo.pt(d[0], d[1])
+                let p = geo.pt(d[2], d[3])
+                out.segs.push(raise_quad(at, control, p))
+                at = p
+            }
+            'A' => {
+                let p = geo.pt(d[5], d[6])
+                let r1 = d[0].abs()
+                let r2 = d[1].abs()
+                if r1 == 0.0 || r2 == 0.0 {
+                    out.segs.push(.Cubic { c1: at, c2: p, p })
+                } else if at.x != p.x || at.y != p.y {
+                    arc_to_cubics(at, p, r1, r2, d[2], d[3], d[4], mut out)
+                }
+                at = p
+            }
+            _ => {
+                out.segs.push(.Close)
+                at = sub
+            }
+        }
+        last = c.key
+    }
+    out
+}
+
+priv fn reflect(at: geo.Point, control: geo.Point) -> geo.Point {
+    geo.pt(at.x + (at.x - control.x), at.y + (at.y - control.y))
+}
+
+/// A quadratic curve as the cubic upstream writes for it.
+priv fn raise_quad(from: geo.Point, c: geo.Point, p: geo.Point) -> geo.Seg {
+    .Cubic {
+        c1: geo.pt(from.x + 2.0 * (c.x - from.x) / 3.0, from.y + 2.0 * (c.y - from.y) / 3.0)
+        c2: geo.pt(p.x + 2.0 * (c.x - p.x) / 3.0, p.y + 2.0 * (c.y - p.y) / 3.0)
+        p
+    }
+}
+
+/// `arcToCubicCurves`.
+priv fn arc_to_cubics(
+    from: geo.Point, to: geo.Point, rx: f64, ry: f64, degrees: f64, large: f64, sweep: f64, mut out: geo.Path,
+) {
+    let angle = std.f64.PI * degrees / 180.0
+    let (sin, cos) = geo.js.sin_cos(angle)
+    let (back_sin, back_cos) = geo.js.sin_cos(-angle)
+    let p1 = turn(from, back_sin, back_cos)
+    let p2 = turn(to, back_sin, back_cos)
+    let r1 = rx
+    let r2 = ry
+
+    let x = (p1.x - p2.x) / 2.0
+    let y = (p1.y - p2.y) / 2.0
+    let h = x * x / (r1 * r1) + y * y / (r2 * r2)
+    if h > 1.0 {
+        h = h.sqrt()
+        r1 = h * r1
+        r2 = h * r2
+    }
+    let sign = if large == sweep { -1.0 } else { 1.0 }
+    let r1_sq = r1 * r1
+    let r2_sq = r2 * r2
+    let left = r1_sq * r2_sq - r1_sq * y * y - r2_sq * x * x
+    let right = r1_sq * y * y + r2_sq * x * x
+    let k = sign * (left / right).abs().sqrt()
+    let c = geo.pt(k * r1 * y / r2 + (p1.x + p2.x) / 2.0, k * -r2 * x / r1 + (p1.y + p2.y) / 2.0)
+
+    let f1 = geo.js.asin(fixed((p1.y - c.y) / r2, 9))
+    let f2 = geo.js.asin(fixed((p2.y - c.y) / r2, 9))
+    if p1.x < c.x { f1 = std.f64.PI - f1 }
+    if p2.x < c.x { f2 = std.f64.PI - f2 }
+    if f1 < 0.0 { f1 = TAU + f1 }
+    if f2 < 0.0 { f2 = TAU + f2 }
+    if sweep != 0.0 && f1 > f2 { f1 = f1 - TAU }
+    if sweep == 0.0 && f2 > f1 { f2 = f2 - TAU }
+
+    let third = std.f64.PI * 120.0 / 180.0
+    let start = p1
+    while true {
+        let split = (f2 - f1).abs() > third
+        let f = f2
+        let end = p2
+        if split {
+            f = if sweep != 0.0 && f2 > f1 { f1 + third } else { f1 - third }
+            let (sf, cf) = geo.js.sin_cos(f)
+            end = geo.pt(c.x + r1 * cf, c.y + r2 * sf)
+        }
+        let (s1, c1) = geo.js.sin_cos(f1)
+        let (s2, c2) = geo.js.sin_cos(f)
+        let t = geo.js.tan((f - f1) / 4.0)
+        let hx = 4.0 / 3.0 * r1 * t
+        let hy = 4.0 / 3.0 * r2 * t
+        let m2 = geo.pt(2.0 * start.x - (start.x + hx * s1), 2.0 * start.y - (start.y - hy * c1))
+        let m3 = geo.pt(end.x + hx * s2, end.y - hy * c2)
+        out.segs.push(.Cubic { c1: turn(m2, sin, cos), c2: turn(m3, sin, cos), p: turn(end, sin, cos) })
+        if !split { break }
+        f1 = f
+        start = end
+    }
+}

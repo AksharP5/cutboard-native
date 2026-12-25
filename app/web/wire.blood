@@ -1,0 +1,131 @@
+/// What the app and the process with the web views tell each other: length-prefixed messages over a socket pair, and pixels in shared memory.
+namespace web
+
+/// Changed pixels of a page, in device pixels.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Patch { pub x: u32, pub y: u32, pub w: u32, pub h: u32 }
+
+/// Keys, buttons and scrolling in a page's own device pixels. Buttons are `PointerEvent.buttons`; `modifiers` is a GDK state.
+@derive(Eq, Show, bind.Pack)
+priv enum Input {
+    Move { x: f64, y: f64, state: u32 }
+    /// `button` counts from 1: left, middle, right.
+    Press { x: f64, y: f64, button: u32, state: u32 }
+    Release { x: f64, y: f64, button: u32, state: u32 }
+    Leave
+    /// CSS pixels, positive to the right and down.
+    Scroll { x: f64, y: f64, dx: f64, dy: f64, state: u32 }
+    /// A keyval and a hardware keycode of GDK.
+    Key { is_down: bool, symbol: u32, keycode: u32, state: u32 }
+    /// Text no key stands for: an input method's, or two dead keys'.
+    Commit { text: str }
+    Compose { text: str, cursor: u32 }
+    Focus { is_on: bool }
+}
+
+/// App to web views.
+@derive(Eq, Show, bind.Pack)
+priv enum Order {
+    /// The first message. Empty folders keep nothing.
+    Start { origin: str, data: str, cache: str, muted: bool, sandboxed: bool }
+    Open { page: u32, slot: u32 }
+    /// `script` runs beside the page's document once it has loaded.
+    Run { page: u32, script: str }
+    /// The size of the view, sent with a script that ends in `placed n`. No frame leaves until then.
+    Size { page: u32, n: u32, width: u32, height: u32, density: f64 }
+    Show { page: u32, is_shown: bool }
+    /// The last frame was copied.
+    Taken { page: u32 }
+    /// The app lost its copy: send all of it again.
+    Refresh { page: u32 }
+    Input { page: u32, input: Input }
+    /// The system clipboard as pages may paste it.
+    Clipboard { text: str, html: str }
+    LeaveFullscreen { page: u32 }
+    /// An agent uses the page, which has the focus then whatever the person does.
+    Use { page: u32, is_on: bool }
+    /// Answers what the page has open.
+    Choose { page: u32, choice: Choice }
+    /// Takes a picture of the part at `x`, `y`, in device pixels, and scales it to `out_width` by `out_height`.
+    Shoot { page: u32, call: u32, x: f64, y: f64, width: f64, height: f64, out_width: u32, out_height: u32 }
+    Mute { is_muted: bool }
+    Close { page: u32 }
+}
+
+/// Web views to app.
+@derive(Eq, Show, bind.Pack)
+priv enum Report {
+    Ready
+    /// There can be no pages on this computer.
+    Unusable { reason: str }
+    Frame { page: u32, n: u32, width: u32, height: u32, patches: Vec<Patch> }
+    Cursor { page: u32, name: str }
+    /// Where text goes, in device pixels of the page.
+    Caret { page: u32, x: i32, y: i32, height: i32 }
+    /// A link of a page that wants its own window. Page 0 when it is not known which.
+    Link { page: u32, url: str }
+    Fullscreen { page: u32, is_on: bool }
+    /// What a page has open now. The choices of a `<select>` get the keys.
+    Wants { page: u32, want: Option<Want> }
+    /// The document of the page has been read.
+    Loaded { page: u32 }
+    /// What the page's script says to an `Ask`, as JSON.
+    Answer { page: u32, call: u32, text: str }
+    /// A PNG, or nothing when there is no picture.
+    Shot { page: u32, call: u32, width: u32, height: u32, png: Vec<u8> }
+    /// A download is over, with why it failed.
+    Saved { page: u32, path: str, error: str }
+    Playing { page: u32, is_on: bool }
+    Crashed { page: u32 }
+    /// The system gave the page the keyboard, and Escape was pressed in it. Only from views that get their input from the system.
+    Pressed { page: u32 }
+    Escaped { page: u32 }
+    Copied { text: str, html: str }
+}
+
+/// A page's pixels start at `slot * SLOT_BYTES`. The file has holes where nothing was written, so its size costs nothing.
+priv const SLOT_BYTES: u64 = 268_435_456
+priv const SLOTS: u32 = 256
+/// Where the second process finds its ends of the socket and of the pixels.
+priv const SOCKET_FD: i32 = 3
+priv const PIXELS_FD: i32 = 4
+/// Read from the socket at a time.
+priv const CHUNK: u64 = 65_536
+/// No message is longer.
+priv const MAX_MESSAGE: u64 = 268_435_456
+
+/// Appends `message` with its length in front.
+priv fn push_message<T: bind.Pack>(mut out: Vec<u8>, message: T) {
+    let body: buf<u8> = std.buf.new()
+    message.pack(mut body)
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body.view_of())
+}
+
+/// Bytes as they arrive from the other process.
+priv struct Mailbox { bytes: Vec<u8> = [], at: u64 = 0 }
+
+/// The next complete message. Fails when the other side is not what it should be.
+priv fn take_message<T: bind.Pack>(mut m: Mailbox) -> Option<T> fails { Garbled } {
+    let left = m.bytes.len() - m.at
+    let size = if left < 4 { 0u64 } else { std.bytes.load_u32_le(m.bytes, m.at).to_u64() }
+    if size > MAX_MESSAGE { fail Garbled {} }
+    if left < 4 || left < 4 + size {
+        // What is left moves to the front only here, so many small messages cost one copy.
+        if m.at > 0 {
+            m.bytes.drop_front(m.at)
+            m.at = 0
+        }
+        return .None
+    }
+    let start = m.at + 4
+    let message = try {
+        let r = bind.reader_with_limit(m.bytes[start..start + size], MAX_MESSAGE)?
+        bind.Pack.unpack<T>(m.bytes[start..start + size], mut r)?
+    } catch { _ => fail Garbled {} }
+    m.at = start + size
+    .Some(message)
+}
+
+@derive(Copy, Eq, Show)
+priv struct Garbled {}

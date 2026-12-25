@@ -1,0 +1,117 @@
+/// What the editor asks of the outside, because it has no window, clipboard, files or network of its own. Answers
+/// come back as `Event.Reply` with the number of the request.
+namespace editor
+
+pub enum Request {
+    /// Only sent when it changes.
+    SetCursor(Cursor)
+    ReadClipboard { id: u32 }
+    /// Reads the text that was selected last in any program, which Linux keeps apart from the clipboard.
+    ReadPrimary { id: u32 }
+    WriteClipboard { id: u32, content: ClipboardContent }
+    /// Shows a file chooser, for several files when it is for pictures. The reply has the files read.
+    OpenFiles { id: u32, purpose: OpenPurpose }
+    /// Asks for a place to save to, suggesting `name`. The outside gives back what the person chose as it is: the
+    /// extension is added here.
+    AskSavePath { id: u32, name: str, extension: str }
+    /// Without `replaces`, a file that is already there stays, and the answer is `Exists`. Writes to a new file that
+    /// then takes the place of the old one, so that a failure leaves the old one whole.
+    WriteFile { id: u32, path: str, bytes: Vec<u8>, replaces: bool }
+    /// Draws a picture and writes or copies it. The answer is `Reply.Saved`, as for `WriteFile`.
+    Export(Export)
+    /// A yes or no question.
+    Confirm { id: u32, question: Question }
+    /// Reads a picture that is being inserted, with `prepare_image`. Its size is in the answer, and the picture goes
+    /// into the `render.ImageCache` under `file_id`.
+    PrepareImage { id: u32, file_id: str, mime_type: str, bytes: Vec<u8>, max_side: Option<f64> }
+    /// Reads a picture that the drawing has in `Editor.files`, for the cache. The answer is `Reply.FileShown`.
+    ShowFile { file_id: str }
+    /// Gets the pictures of a pasted page from the web.
+    FetchImages { id: u32, urls: Vec<str> }
+    /// The library changed: keep it for the next time.
+    StoreLibrary { text: str }
+    OpenUrl { url: str, new_window: bool }
+    /// Picks a colour from the screen.
+    PickColor { id: u32 }
+    /// Moves the keyboard to the canvas, as `focusContainer`.
+    FocusCanvas
+    /// Something `chrome` shows by itself, without state of the editor.
+    Show(Panel)
+    ToggleFullScreen
+    /// Gives the page of an element the whole window.
+    ShowPageFullScreen { element_id: str }
+    /// Has an AI turn what is in this frame into a page.
+    MakePage { frame_id: str }
+    /// Stops the AI that writes the page of this iframe.
+    StopPage { element_id: str }
+}
+
+/// What is on the clipboard, by kind.
+@derive(Eq, Show)
+pub struct ClipboardContent {
+    pub text: str = ""
+    pub html: str = ""
+    /// Our own format, `application/vnd.excalidraw.clipboard+json`.
+    pub elements: str = ""
+    pub svg: str = ""
+    pub files: Vec<File> = []
+}
+
+@derive(Copy, Eq, Show) pub enum OpenPurpose { Scene, Image, Library }
+
+@derive(Eq, Show)
+pub enum Question {
+    /// `overwriteConfirm.modal.loadFromFile`: opening a file replaces the drawing.
+    ReplaceDrawing
+    /// A file with that name is already there.
+    OverwriteFile { name: str }
+}
+
+/// `ElementLink` and `Hyperlink` are the popups of a link; the rest live in state.
+@derive(Copy, Eq, Show) pub enum Panel { ShapeSwitch, ClearCanvasConfirm, FocusSearch }
+
+pub enum Reply {
+    Clipboard { id: u32, content: ClipboardContent }
+    ClipboardWritten { id: u32, ok: bool }
+    /// Empty when the person cancelled.
+    Files { id: u32, purpose: OpenPurpose, files: Vec<File> }
+    /// `.None` when the person cancelled.
+    SavePath { id: u32, path: Option<str> }
+    Saved { id: u32, outcome: FileOutcome }
+    Confirmed { id: u32, is_confirmed: bool }
+    /// What `prepare_image` made: the file to keep, and the natural size of the picture or `.None` if it can't be read.
+    ImagePrepared { id: u32, mime_type: str, bytes: Vec<u8>, size: Option<geo.Size> }
+    FileShown { file_id: str, size: Option<geo.Size> }
+    /// One for each address, `.None` for those that did not load.
+    ImagesFetched { id: u32, files: Vec<Option<File>> }
+    /// `.None` when the person cancelled.
+    Color { id: u32, color: Option<str> }
+    Failed { id: u32, error: str }
+}
+
+/// Every answer finds what it was for by its number, so they may come late and in any order.
+priv fn on_reply(mut e: Editor, move reply: Reply) {
+    match move reply {
+        .Clipboard { id, content } => { let _ = on_paste(mut e, id, move content) }
+        .ClipboardWritten { id, ok } => { let _ = on_copied(mut e, id, ok) }
+        .Files { id, purpose, files } => {
+            match purpose {
+                .Scene => { let _ = on_scene_chosen(mut e, id, move files) }
+                .Image => { let _ = on_images_chosen(mut e, id, move files) }
+                .Library => on_library_chosen(mut e, files)
+            }
+        }
+        .SavePath { id, path } => { let _ = on_save_path(mut e, id, path) }
+        .Saved { id, outcome } => { let _ = on_saved(mut e, id, move outcome) }
+        .Confirmed { id, is_confirmed } => {
+            if !on_replace_confirmed(mut e, id, is_confirmed) { let _ = on_overwrite_confirmed(mut e, id, is_confirmed) }
+        }
+        .ImagePrepared { id, mime_type, bytes, size } => { let _ = on_image_prepared(mut e, id, move mime_type, move bytes, size) }
+        .FileShown { file_id, size } => on_file_shown(mut e, move file_id, size)
+        .ImagesFetched { id, files } => on_images_fetched(mut e, id, move files)
+        .Color { .. } => {}
+        .Failed { id, error } => {
+            if !on_images_chosen(mut e, id, []) && !on_scene_chosen(mut e, id, []) { let _ = on_saved(mut e, id, .Failed(error)) }
+        }
+    }
+}

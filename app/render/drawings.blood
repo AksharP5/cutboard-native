@@ -1,0 +1,108 @@
+/// The drawings of the elements on screen, kept from frame to frame. Takes the place of `elementWithCanvasCache`:
+/// vectors instead of bitmaps, so a drawing serves at every zoom.
+namespace render
+
+/// What is drawn for an element. Each part has its own drawing.
+@derive(Copy, Eq, Show)
+pub enum Part { Body, Link, Label, Title, Whole }
+
+/// One drawing and where it was last put. `world` and `bounds` are in world pixels.
+struct Drawing {
+    id: str
+    part: Part
+    list: u32
+    key: u64 = 0
+    /// Goes up when the drawing changes.
+    generation: u32 = 0
+    /// When what the key is made of was last looked at.
+    version: u64 = 0
+    nonce: u32 = 0
+    look_epoch: u64 = 0
+    /// What `world` was computed for.
+    place_key: u64 = 0
+    world: geo.Affine = geo.Affine.IDENTITY
+    bounds: geo.Bounds = geo.Bounds.EMPTY
+    gap: Option<geo.Bounds> = .None
+    /// The part that changed when it was last made to grow, in its own coordinates, and the frame that was in.
+    grown: geo.Bounds = geo.Bounds.EMPTY
+    grown_in: u64 = 0
+    /// The frame it was last drawn in, and its place in it.
+    frame: u64 = 0
+    order: u32 = 0
+}
+
+struct Drawings {
+    lists: raster.ListStore = raster.ListStore.new()
+    slots: Vec<Drawing> = []
+    free: Vec<u32> = []
+    bodies: Map<str, u32> = Map.new()
+    links: Map<str, u32> = Map.new()
+    labels: Map<str, u32> = Map.new()
+    titles: Map<str, u32> = Map.new()
+    wholes: Map<str, u32> = Map.new()
+}
+
+fn Drawings.find(mut d: Drawings, id: str, part: Part) -> u32 {
+    let known = match part {
+        .Body => d.bodies.lookup(id)
+        .Link => d.links.lookup(id)
+        .Label => d.labels.lookup(id)
+        .Title => d.titles.lookup(id)
+        .Whole => d.wholes.lookup(id)
+    }
+    if known is .Some(slot) { return slot }
+    let list = d.lists.insert(raster.List.new())
+    let drawing = Drawing { id: id.clone(), part, list }
+    let slot = if d.free.try_pop() is .Some(slot) {
+        d.slots[slot] = move drawing
+        slot
+    } else {
+        d.slots.push(move drawing)
+        (d.slots.len() - 1).to_u32()
+    }
+    match part {
+        .Body => d.bodies.insert(id.clone(), slot)
+        .Link => d.links.insert(id.clone(), slot)
+        .Label => d.labels.insert(id.clone(), slot)
+        .Title => d.titles.insert(id.clone(), slot)
+        .Whole => d.wholes.insert(id.clone(), slot)
+    }
+    slot
+}
+
+/// Forgets drawings not used in the last frames once there are many more of them than are on screen.
+fn Drawings.trim(mut d: Drawings, frame: u64, in_use: u64) {
+    if d.slots.len() - d.free.len() < in_use * 2 + 2048 { return }
+    for i in 0..d.slots.len() {
+        if d.slots[i].id.is_empty() || d.slots[i].frame + 2 > frame { continue }
+        let id = d.slots[i].id.clone()
+        let _ = match d.slots[i].part {
+            .Body => d.bodies.remove(id)
+            .Link => d.links.remove(id)
+            .Label => d.labels.remove(id)
+            .Title => d.titles.remove(id)
+            .Whole => d.wholes.remove(id)
+        }
+        d.lists.remove(d.slots[i].list)
+        d.slots[i].id = ""
+        d.free.push(i.to_u32())
+    }
+}
+
+/// Starts the drawing over if `key` is another than it was made for. True if the caller must fill `lists`' entry.
+fn Drawings.renew(mut d: Drawings, slot: u32, key: u64) -> bool {
+    if d.slots[slot].key == key && d.slots[slot].generation > 0 { return false }
+    d.slots[slot].key = key
+    d.slots[slot].generation += 1
+    d.slots[slot].place_key = 0
+    true
+}
+
+fn Drawings.put(mut d: Drawings, slot: u32, at: geo.Affine) {
+    // Panning adds whole pixels. To numbers cut this short that is exact, so nothing flips between two pixels.
+    let world = geo.Affine { e: geo.js.round(at.e * FINENESS) / FINENESS, f: geo.js.round(at.f * FINENESS) / FINENESS, ..at }
+    d.slots[slot].world = world
+    d.slots[slot].bounds = if d.lists.bounds(d.slots[slot].list) is .Some(b) { map_bounds(world, b) } else { geo.Bounds.EMPTY }
+}
+
+priv const FINENESS: f64 = 65536.0

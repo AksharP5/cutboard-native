@@ -1,0 +1,185 @@
+/// The library of reusable drawings. Port of `excalidraw/data/library.ts`; reading and writing the file is the app's.
+namespace data
+
+/// The library while the app runs, and what of it is known to be saved.
+pub struct LibraryState {
+    /// Newest first.
+    pub items: Vec<model.LibraryItem> = []
+    /// The hash of each item at the last `take_update`, by id.
+    priv reported: Map<str, str> = Map.new()
+    priv saved_hash: u32 = 0
+}
+
+/// What changed about a library, to repeat on the copy that is saved: another window may have changed that one.
+pub struct LibraryUpdate {
+    pub deleted: Vec<str> = []
+    pub added: Vec<model.LibraryItem> = []
+    pub updated: Vec<model.LibraryItem> = []
+}
+
+/// Whether both consist of the same versions of the same elements, in the same order.
+priv fn is_same_item(a: model.LibraryItem, b: model.LibraryItem) -> bool {
+    if a.elements.len() != b.elements.len() { return false }
+    for i in 0..a.elements.len() {
+        if a.elements[i].version_nonce != b.elements[i].version_nonce || a.elements[i].id != b.elements[i].id { return false }
+    }
+    true
+}
+
+/// `mergeLibraryItems`: the items of `other` that `local` doesn't have yet, then `local`.
+pub fn merge_library_items(move local: Vec<model.LibraryItem>, move other: Vec<model.LibraryItem>) -> Vec<model.LibraryItem> {
+    let known: Set<u32> = Set.new()
+    for item in local { known.insert(model.hash_elements_version(item.elements.view_of())) }
+    let out: Vec<model.LibraryItem> = []
+    for item in move other {
+        let is_known = known.contains(model.hash_elements_version(item.elements.view_of())) && local.any({ mine => is_same_item(mine, item) })
+        if !is_known { out.push(move item) }
+    }
+    for item in move local { out.push(move item) }
+    out
+}
+
+/// Changes with the name of an item and with what is in it.
+priv fn get_library_item_hash(item: model.LibraryItem) -> str {
+    "${item.id}:${item.name ?? ""}:${model.hash_elements_version(item.elements.view_of())}"
+}
+
+/// `getLibraryItemsHash`: the same for the same items in any order.
+pub fn get_library_items_hash(items: [model.LibraryItem]) -> u32 {
+    let hashes: Vec<str> = [get_library_item_hash(item) for item in items]
+    hashes.sort_by { a, b => compare_utf16(a, b) }
+    model.hash_string(std.text.join(hashes, ","))
+}
+
+/// How JavaScript sorts text: characters outside the basic plane come before U+E000.
+priv fn compare_utf16(a: str, b: str) -> std.Ordering {
+    let x: [u8] = a
+    let y: [u8] = b
+    for i in 0..std.num.min<u64>(x.len(), y.len()) {
+        if x[i] == y[i] { continue }
+        if x[i] >= 0xEE && y[i] >= 0xEE && (x[i] >= 0xF0) != (y[i] >= 0xF0) { return if x[i] >= 0xF0 { .Less } else { .Greater } }
+        return x[i].cmp(y[i])
+    }
+    x.len().cmp(y.len())
+}
+
+/// Adds the item, or replaces the one of the same id.
+priv fn put_item(mut items: Vec<model.LibraryItem>, mut positions: Map<str, u64>, move item: model.LibraryItem) {
+    if positions.lookup(item.id) is .Some(at) {
+        items[at] = move item
+        return
+    }
+    positions.insert(item.id.clone(), items.len())
+    items.push(move item)
+}
+
+/// `createLibraryUpdate`: what is different since the last call. The first call reports every item as added.
+pub fn LibraryState.take_update(mut l: LibraryState) -> LibraryUpdate {
+    let now: Map<str, str> = Map.new()
+    for item in l.items { now.insert(item.id.clone(), get_library_item_hash(item)) }
+    let update = LibraryUpdate {}
+    for id in l.reported.keys() { if !now.contains(id) { update.deleted.push(id.clone()) } }
+    let added: Map<str, u64> = Map.new()
+    let updated: Map<str, u64> = Map.new()
+    for item in l.items {
+        if l.reported.get_view(item.id) is .Some(before) {
+            if before != get_library_item_hash(item) { put_item(mut update.updated, mut updated, item.clone()) }
+        } else {
+            put_item(mut update.added, mut added, item.clone())
+        }
+    }
+    l.reported = move now
+    update
+}
+
+/// Whether the items differ from what was last loaded or saved.
+pub fn LibraryState.has_unsaved_changes(l: LibraryState) -> bool { get_library_items_hash(l.items.view_of()) != l.saved_hash }
+
+/// Takes in the items the app has saved, behind those that were added before they could be loaded.
+pub fn LibraryState.load(mut l: LibraryState, move saved: Vec<model.LibraryItem>) {
+    l.saved_hash = get_library_items_hash(saved.view_of())
+    l.add(move saved)
+}
+
+/// Adds the items the library doesn't have yet, before the others.
+pub fn LibraryState.add(mut l: LibraryState, move items: Vec<model.LibraryItem>) {
+    l.items = merge_library_items(std.mem.take(mut l.items), move items)
+}
+
+/// `persistLibraryUpdate`: `saved`, as `parse_library_json` reads it, with the update repeated on it, to be
+/// written. Nothing if it is what was last written. Items that only `saved` has are kept.
+pub fn LibraryState.apply_to_saved(
+    mut l: LibraryState, move saved: Vec<model.LibraryItem>, move update: LibraryUpdate
+) -> Option<Vec<model.LibraryItem>> {
+    let next = apply_library_update(move saved, move update)
+    let hash = get_library_items_hash(next.view_of())
+    if hash == l.saved_hash { return .None }
+    l.saved_hash = hash
+    .Some(move next)
+}
+
+/// New items go first, changed ones stay where they are.
+pub fn apply_library_update(move saved: Vec<model.LibraryItem>, move update: LibraryUpdate) -> Vec<model.LibraryItem> {
+    let gone: Set<str> = Set.new()
+    for id in update.deleted { gone.insert(id.clone()) }
+    let kept: Vec<model.LibraryItem> = []
+    let positions: Map<str, u64> = Map.new()
+    for item in move saved { if !gone.contains(item.id) { put_item(mut kept, mut positions, move item) } }
+    let out: Vec<model.LibraryItem> = []
+    for item in move update.added {
+        if positions.contains(item.id) { put_item(mut kept, mut positions, move item) } else { out.push(move item) }
+    }
+    for item in move update.updated { put_item(mut kept, mut positions, move item) }
+    for item in move kept { out.push(move item) }
+    out
+}
+
+/// `parseLibraryJSON`: the items of a `.excalidrawlib` file, ready for use.
+pub fn parse_library_json(
+    text: str, default_status: model.LibraryStatus, mut env: model.Env, mut fonts: typeface.Fonts
+) -> Vec<model.LibraryItem> fails { model.InvalidFile } {
+    let library = model.read_library(text, default_status)?
+    shape.restore_library_items(library.items, mut env, mut fonts)
+}
+
+priv const GRID_PADDING: f64 = 50.0
+
+/// `distributeLibraryItemsOnSquareGrid`: the elements of all items next to each other, each in the middle of its cell.
+pub fn distribute_library_items_on_square_grid(items: [model.LibraryItem]) -> Vec<model.Element> {
+    let per_row = std.f64.ceil(items.len().to_f64().sqrt()).to_u64()
+    let boxes: Vec<geo.Bounds> = Vec.with_capacity(items.len())
+    let widths: Vec<f64> = []
+    let heights: Vec<f64> = []
+    for k in 0..items.len() {
+        let scene = model.Scene.new(items[k].elements.clone())
+        let all: Vec<u64> = [i for i in 0..scene.elements.len()]
+        let b = shape.get_common_bounds(scene, all.view_of())
+        boxes.push(b)
+        let (row, column) = (k / per_row, k % per_row)
+        if row == heights.len() { heights.push(0.0) }
+        if column == widths.len() { widths.push(0.0) }
+        heights[row] = geo.js.max(heights[row], b.y2 - b.y1)
+        widths[column] = geo.js.max(widths[column], b.x2 - b.x1)
+    }
+    let out: Vec<model.Element> = []
+    let left: f64 = 0.0
+    let top: f64 = 0.0
+    for k in 0..items.len() {
+        let (row, column) = (k / per_row, k % per_row)
+        if k > 0 && column == 0 {
+            top += heights[row - 1] + GRID_PADDING
+            left = 0.0
+        }
+        let b = boxes[k]
+        let inset_x = (widths[column] - (b.x2 - b.x1)) / 2.0
+        let inset_y = (heights[row] - (b.y2 - b.y1)) / 2.0
+        for source in items[k].elements {
+            let e = source.clone()
+            e.x = e.x + left + inset_x - b.x1
+            e.y = e.y + top + inset_y - b.y1
+            out.push(move e)
+        }
+        left += widths[column] + GRID_PADDING
+    }
+    out
+}

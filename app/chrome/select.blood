@@ -1,0 +1,51 @@
+/// A box that shows the chosen one of many and lists them all when clicked, as the browser's `select` in upstream's
+/// `dropdown-select`.
+namespace chrome
+
+/// Returns the index of what was just chosen.
+fn select(mut ui: widget.Ui, name: str, choices: [str], chosen: u64, mut open: bool) -> Option<u64> {
+    let t = ui.theme
+    let picked: Option<u64> = .None
+    let base = widget.Look { fill: t.island_bg, border: t.default_border, ink: t.icon_fill }
+    let look = widget.Style { base, focus: .Some(widget.Look { ring: t.focus_highlight, ring_width: 2.0, ..base }), radii: raster.Radii.all(4.0), border_width: 1.0 }
+    let b = widget.Box { name: name.clone(), w: .Fill, h: .Px(32.0), pad: widget.Pad { l: 8.0, r: 10.2 }, justify: .Between, style: .Some(look) }
+    let is_clicked = ui.control(b, widget.Control { opens: .Some(open), value: choices[chosen].clone() }) { ui =>
+        ui.text(choices[chosen], size: 12.8, ellipsis: true, is_hidden: true)
+        select_arrow(mut ui)
+    }
+    if is_clicked { open = !open }
+    let style = widget.MenuStyle { name: name.clone(), gap: 2.0 }
+    open = ui.menu(open, ui.last(), style) { ui =>
+        for i in 0..choices.len() {
+            if ui.menu_item(choices[i], is_selected: i == chosen, stays: true) {
+                picked = .Some(i)
+            }
+        }
+    }
+    if picked.is_some() { open = false }
+    picked
+}
+
+/// `--dropdown-icon`, which points up.
+priv fn select_arrow(mut ui: widget.Ui) {
+    let ink = if ui.theme.is_dark { raster.Color.rgb(206, 212, 218) } else { raster.Color.BLACK }
+    ui.draw(.Px(SELECT_ARROW), .Px(SELECT_ARROW), if ui.theme.is_dark { 1 } else { 0 }) { list =>
+        let path = geo.Path.new()
+        path.move_to(287.0, 197.0)
+        path.line_to(159.0, 69.0)
+        path.quad_to(146.0, 59.0, 133.0, 69.0)
+        path.line_to(5.0, 197.0)
+        path.quad_to(-5.0, 210.0, 5.0, 223.0)
+        path.quad_to(10.0, 228.0, 18.0, 228.0)
+        path.line_to(274.0, 228.0)
+        path.quad_to(282.0, 228.0, 287.0, 223.0)
+        path.quad_to(297.0, 210.0, 287.0, 197.0)
+        path.close()
+        list.push_transform(geo.Affine.scaling(SELECT_ARROW / 292.0, SELECT_ARROW / 292.0))
+        list.fill(path, .NonZero, ink)
+        list.pop()
+    }
+}
+
+/// 0.65em of the text beside it.
+priv const SELECT_ARROW: f64 = 8.32

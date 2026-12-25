@@ -1,0 +1,193 @@
+/// Everything the operating system tells the app, as one enum. Positions are logical pixels (CSS pixels) from the window's top left.
+namespace platform
+
+@derive(Show)
+pub enum Event {
+    /// The whole app was asked to quit: Cmd+Q, logout, SIGTERM or SIGINT. Ignoring it is the veto.
+    Quit
+    /// A window's close button. Ignoring it is the veto; `Window.close` accepts it.
+    CloseRequest { window: u32 }
+    /// The size, pixel density or scale changed: read `Window.metrics` again.
+    Resize { window: u32 }
+    WindowState { window: u32, state: WindowState }
+    Focus { window: u32, gained: bool }
+    /// The window's contents must be presented again.
+    Redraw { window: u32 }
+    /// The GPU dropped every layer: upload all of them again, then present.
+    LayersLost { window: u32 }
+    Theme(Theme)
+    Pointer(Pointer)
+    /// The mouse left the window.
+    PointerLeave { window: u32 }
+    Wheel(Wheel)
+    Pinch(Pinch)
+    Key(Key)
+    /// Text typed or committed by an input method.
+    Text { window: u32, text: str }
+    Compose(Composition)
+    DragOver { window: u32, x: f64, y: f64 }
+    DragLeave { window: u32 }
+    Drop(Drop)
+    /// A document opened from the file manager or Dock while the app runs.
+    OpenFile { path: str }
+    /// Another app, or this one, changed the clipboard.
+    ClipboardChanged
+    Dialog(DialogResult)
+    /// A timer set with `App.set_timer` is due.
+    Timer { id: u32 }
+    /// `Waker.wake` was called, possibly from another thread.
+    Wake { code: i32 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Theme { Light, Dark }
+
+@derive(Copy, Eq, Show)
+pub enum WindowState { Normal, Minimized, Maximized, Fullscreen }
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Down, Move, Up, Cancel }
+
+@derive(Copy, Eq, Show)
+pub enum Device { Mouse, Touch, Pen }
+
+@derive(Copy, Eq, Show)
+pub enum Button { Left, Middle, Right, Back, Forward, Eraser, Other(u8) }
+
+/// `PointerEvent.button`.
+pub fn Button.dom(b: Button) -> i32 {
+    match b {
+        .Left => 0
+        .Middle => 1
+        .Right => 2
+        .Back => 3
+        .Forward => 4
+        .Eraser => 5
+        .Other(n) => n.to_i32()
+    }
+}
+
+/// The bit this button has in `PointerEvent.buttons`.
+pub fn Button.mask(b: Button) -> u32 {
+    match b {
+        .Left => 1
+        .Right => 2
+        .Middle => 4
+        .Back => 8
+        .Forward => 16
+        .Eraser => 32
+        .Other(_) => 0
+    }
+}
+
+/// A mouse, finger or pen. A `Move` stands for every motion since the last event; `App.samples` lists each one.
+@derive(Copy, Eq, Show)
+pub struct Pointer {
+    pub window: u32 = 0
+    pub phase: Phase = .Move
+    pub device: Device = .Mouse
+    /// 1 for the mouse, otherwise the finger or pen. A finger keeps its id until it lifts.
+    pub id: u64 = 1
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    /// Movement since the previous event of this pointer. The only motion reported while the pointer is locked.
+    pub dx: f64 = 0.0
+    pub dy: f64 = 0.0
+    /// The button that changed, for `Down` and `Up`.
+    pub button: Button = .Left
+    /// Buttons now held, as `PointerEvent.buttons`.
+    pub buttons: u32 = 0
+    /// 1 for a single press, 2 for a double press and so on.
+    pub clicks: u32 = 0
+    /// 0 to 1, and 0.5 while a device without a pressure sensor touches.
+    pub pressure: f64 = 0.0
+    /// Degrees from vertical, -90 to 90.
+    pub tilt_x: f64 = 0.0
+    pub tilt_y: f64 = 0.0
+    /// Barrel rotation, 0 to 360 degrees.
+    pub twist: f64 = 0.0
+    pub eraser: bool = false
+    pub barrel: bool = false
+    pub mods: Mods = Mods {}
+    pub time_ns: u64 = 0
+}
+
+/// One motion folded into a `Move`.
+@derive(Copy, Eq, Show)
+pub struct Sample {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub pressure: f64 = 0.0
+    pub time_ns: u64 = 0
+}
+
+/// Scrolling, in the units and signs of `WheelEvent.deltaX` and `deltaY`: positive scrolls right and down.
+@derive(Copy, Eq, Show)
+pub struct Wheel {
+    pub window: u32
+    pub x: f64
+    pub y: f64
+    pub dx: f64
+    pub dy: f64
+    /// A touchpad or other continuous device, as opposed to a notched wheel.
+    pub precise: bool
+    pub mods: Mods
+    pub time_ns: u64
+}
+
+/// A touchpad pinch. `scale` multiplies the zoom since the previous event, about the mouse position.
+@derive(Copy, Eq, Show)
+pub struct Pinch {
+    pub window: u32
+    pub phase: Phase
+    pub x: f64
+    pub y: f64
+    pub scale: f64
+}
+
+@derive(Eq, Show)
+pub struct Key {
+    pub window: u32 = 0
+    pub down: bool = true
+    pub repeat: bool = false
+    /// Physical key, `KeyboardEvent.code`.
+    pub code: str = ""
+    /// Logical key, `KeyboardEvent.key`.
+    pub key: str = ""
+    pub mods: Mods = Mods {}
+    /// An input method is composing; the key belongs to it (`KeyboardEvent.isComposing`).
+    pub composing: bool = false
+    pub time_ns: u64 = 0
+}
+
+/// Uncommitted input-method text, to draw at the caret. Empty text ends the composition.
+@derive(Eq, Show)
+pub struct Composition {
+    pub window: u32
+    pub text: str
+    /// Caret and selected clause, in characters from the start of `text`.
+    pub cursor: u64
+    pub selected: u64
+}
+
+@derive(Eq, Show)
+pub struct Drop {
+    pub window: u32
+    pub x: f64
+    pub y: f64
+    pub files: Vec<str>
+    pub text: str
+}
+
+/// The answer to `App.open_files`, `App.save_file` or `App.pick_folder`.
+@derive(Eq, Show)
+pub struct DialogResult {
+    /// What the call that opened the dialog returned.
+    pub id: u32
+    /// Empty when the person cancelled.
+    pub paths: Vec<str>
+    /// Index of the chosen filter, where the system tells.
+    pub filter: Option<u64>
+    /// Why no dialog could be shown.
+    pub error: Option<str>
+}

@@ -1,0 +1,265 @@
+/// The island with the tools. Port of `components/Toolbar.tsx`, `ToolPopover.tsx`, `LockButton.tsx` and
+/// `PenModeButton.tsx`; the tools themselves are in `tools.blood`.
+namespace chrome
+
+pub struct ToolbarState {
+    pub is_more_open: bool = false
+    /// The buttons of the narrow layouts that stand for several tools, and which of them each was used for last.
+    pub is_selection_open: bool = false
+    pub is_drawing_open: bool = false
+    pub is_shape_open: bool = false
+    pub is_line_open: bool = false
+    pub last_drawing: model.ToolType = .Freedraw
+    pub last_shape: model.ToolType = .Rectangle
+    pub last_line: model.ToolType = .Arrow
+}
+
+fn Parts.shows_toolbar(p: Parts, e: editor.Editor) -> bool { !e.state.view_mode_enabled && !e.is_linking() }
+
+fn describe_toolbar(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let is_compact = p.device.is_compact()
+    let at = p.regions.toolbar
+    let is_zen = e.state.zen_mode_enabled
+    let look = widget.Style { base: widget.Look { fill: ui.theme.island_bg }, radii: raster.Radii.all(8.0), shadow: if is_zen { .None } else { .Island } }
+    let island = widget.Box {
+        key: "toolbar", role: .Toolbar, name: p.t("headings.shapes"), style: .Some(look), is_solid: true
+        pin: .Some(widget.Pin { l: at.x1, t: at.y1 }), w: .Px(at.x2 - at.x1), pad: widget.Pad.all(4.0), gap: if is_compact { 2.0 } else { 4.0 }
+    }
+    ui.row(island) { ui =>
+        if !is_compact { pen_button(mut p, mut e, mut ui) }
+        lock_button(mut p, mut e, mut ui)
+        divider(mut ui)
+        tool_button(mut p, mut e, mut ui, .Hand)
+        if is_compact { selection_popover(mut p, mut e, mut ui) } else { tool_button(mut p, mut e, mut ui, e.preferred_selection_tool()) }
+        for tool in FOLDABLE {
+            if p.regions.is_folded(tool) { continue }
+            if is_compact && tool is .Freedraw { drawing_popover(mut p, mut e, mut ui) } else { tool_button(mut p, mut e, mut ui, tool) }
+        }
+        divider(mut ui, .End)
+        more_tools(mut p, mut e, mut ui)
+    }
+}
+
+/// `App-toolbar__divider` with the margin upstream gives it on one side.
+priv fn divider(mut ui: widget.Ui, side: widget.Justify = .Start) {
+    ui.row(w: .Px(5.0), justify: side) { ui => ui.separator(length: .Px(24.0), is_upright: true) }
+}
+
+/// Keeps the tool after drawing with it.
+fn lock_button(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let is_on = e.state.active_tool.locked
+    let name = p.t("toolBar.lock")
+    if ui.button(name, skin: .Tool, icon: .Some(if is_on { widget.Icon.Locked } else { widget.Icon.Unlocked }), is_on: .Some(is_on)) {
+        e.toggle_lock()
+        p.commit(mut e)
+    }
+    ui.tooltip("$name — Q", delay: TITLE_DELAY)
+}
+
+/// Draws only with the pen, so that a hand may rest on the screen. Shown once a pen was used.
+fn pen_button(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    if !e.state.pen_detected { return }
+    let name = p.t("toolBar.penMode")
+    if ui.button(name, skin: .Tool, icon: .Some(widget.Icon.PenMode), is_on: .Some(e.state.pen_mode)) {
+        e.state.pen_mode = !e.state.pen_mode
+        p.commit(mut e)
+    }
+    ui.tooltip(name, delay: TITLE_DELAY)
+}
+
+/// `togglePenMode(true)`, when the first pen touches a tool.
+fn Parts.detect_pen(p: Parts, mut e: editor.Editor) {
+    if !(p.clicked_with is .Some(.Pen)) || e.state.pen_detected { return }
+    e.state.pen_mode = true
+    e.state.pen_detected = true
+}
+
+/// `createToolButton`.
+fn tool_button(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, ty: model.ToolType) {
+    let tool = Tool.of(ty)
+    let is_on = e.state.active_tool.ty == ty
+    let name = p.tool_name(ty)
+    // Selecting with the lasso has the key of the selection tool, which it stands in for.
+    let known_by = if ty is .Lasso { Tool.of(.Selection) } else { Tool.of(ty) }
+    let shows_key = !(ty is .Hand) && p.device.styles_panel is .Full && !e.state.zen_mode_enabled
+    let is_clicked = ui.button(
+        name, skin: .Tool, icon: .Some(tool.icon), is_on: .Some(is_on), fills: tool.is_fillable
+        keybinding: if shows_key { known_by.key() } else { "" }, drags: editor.is_draggable_tool(ty)
+    )
+    let id = ui.last()
+    if editor.is_draggable_tool(ty) { p.start_tool_drag(mut ui, id, ty) }
+    if is_clicked {
+        p.detect_pen(mut e)
+        if ty is .Selection && is_on {
+            // Another click on it with the pointer goes over to the lasso.
+            if p.clicked_with is .Some(_) { p.choose_tool(mut e, .Lasso) }
+        } else if !is_on {
+            p.choose_tool(mut e, ty)
+        }
+    }
+    ui.tooltip(if !p.device.is_phone() || ty is .Hand { "$name — ${p.tool_shortcut(known_by)}" } else { name }, delay: TITLE_DELAY)
+}
+
+/// How long the browser waits before it shows a `title`.
+const TITLE_DELAY: f64 = 500.0
+
+/// Lets the editor follow a press on the button, to drop the tool's element where it ends.
+fn Parts.start_tool_drag(mut p: Parts, mut ui: widget.Ui, id: u64, ty: model.ToolType) {
+    for d in ui.drags(id) { if d.phase is .Down { p.dragged_tool = .Some(ty) } }
+}
+
+/// The arrow and the lasso behind one button. The one chosen stays the one its key chooses.
+fn selection_popover(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let shown = e.preferred_selection_tool()
+    let open = p.toolbar.is_selection_open
+    let picked = tool_popover(mut p, mut e, mut ui, mut open, shown, [.Selection, .Lasso])
+    p.toolbar.is_selection_open = open
+    if picked is .Some(ty) { e.state.preferred_selection_tool = model.PreferredSelectionTool { lasso: ty is .Lasso, initialized: true } }
+}
+
+/// The pen and "draw to shape" behind one button, which shows what was used last.
+fn drawing_popover(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let ty = e.state.active_tool.ty
+    if ty is .Freedraw | .Autoshape { p.toolbar.last_drawing = ty }
+    let open = p.toolbar.is_drawing_open
+    let _ = tool_popover(mut p, mut e, mut ui, mut open, p.toolbar.last_drawing, [.Freedraw, .Autoshape])
+    p.toolbar.is_drawing_open = open
+}
+
+/// `ToolPopover`: a click uses the tool shown and offers those it stands for. Returns what was chosen.
+fn tool_popover(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, mut open: bool, shown: model.ToolType, tools: [model.ToolType]) -> Option<model.ToolType> {
+    let picked: Option<model.ToolType> = .None
+    let active = e.state.active_tool.ty
+    if !tools.any({ x => x == active }) { open = false }
+    let tool = Tool.of(shown)
+    let name = p.tool_name(shown)
+    let first = Tool.of(tools[0]).name
+    if ui.button(name, key: "tools $first", skin: .Tool, icon: .Some(tool.icon), is_on: .Some(active == shown), fills: tool.is_fillable, opens: .Some(open)) {
+        open = !open
+        picked = .Some(shown)
+    }
+    let anchor = ui.last()
+    if !open { ui.tooltip(name, delay: TITLE_DELAY) }
+    let look = widget.Style { base: widget.Look { fill: ui.theme.island_bg }, radii: raster.Radii.all(8.0), shadow: .Island }
+    let island = widget.Box { key: "tools of $first", pad: widget.Pad.all(8.0), style: .Some(look) }
+    open = ui.float(open, widget.Float { anchor, align: .Center, gap: 16.0, margin: 0.0, z: 4, focus: false }, island) { ui =>
+        ui.row(gap: 4.0) { ui =>
+            for ty in tools {
+                let option = Tool.of(ty)
+                if ui.button(p.tool_name(ty), skin: .Tool, icon: .Some(option.icon), is_on: .Some(active == ty), fills: option.is_fillable) && active != ty { picked = .Some(ty) }
+            }
+        }
+    }
+    if picked is .Some(ty) { p.choose_tool(mut e, ty) }
+    picked
+}
+
+/// The rest of the tools, after those the toolbar has no room for.
+priv fn more_tools(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let active = e.state.active_tool.ty
+    let is_full = p.device.styles_panel is .Full
+    let folded = p.regions.folded_tools()
+    let is_shown = match active {
+        .Image | .Frame | .Embeddable | .BucketFill | .Laser => true
+        .Autoshape => is_full
+        .Lasso => is_full && !e.state.preferred_selection_tool.lasso
+        _ => folded.contains(active)
+    }
+    let items: Vec<model.ToolType> = [.Image, .Frame, .Embeddable, .Autoshape, .Laser, .BucketFill]
+    if is_full { items.push(.Lasso) }
+    let menu = MoreTools { icon: if is_shown { .Some(Tool.of(active).icon) } else { .None }, folded, items, side: .Below, align: .End, gap: 14.0 }
+    menu.describe(mut p, mut e, mut ui)
+}
+
+/// The menu at the end of a toolbar and the button it hangs on.
+struct MoreTools {
+    /// The icon of the tool in use when that is one of the menu's.
+    icon: Option<widget.Icon>
+    folded: Vec<model.ToolType> = []
+    items: Vec<model.ToolType>
+    side: widget.Side
+    align: widget.Align
+    gap: f64
+}
+
+/// Unlike the tools beside it, it stays clear under the pointer. On a phone it is lit while its menu is open.
+priv fn MoreTools.trigger(m: MoreTools, mut ui: widget.Ui, name: str, is_open: bool, is_phone: bool) -> bool {
+    let icon = m.icon ?? widget.Icon.Dots
+    if is_phone { return ui.button(name, skin: .Tool, icon: .Some(icon), is_on: .Some(m.icon.is_some() || is_open), opens: .Some(is_open)) }
+    let t = ui.theme
+    let base = if m.icon.is_some() { widget.Look { fill: t.surface_primary_container, ink: t.on_primary_container } } else { widget.Look { ink: t.icon_fill } }
+    let press = widget.Look { fill: if m.icon.is_some() { base.fill } else { t.button_hover_bg }, ring: t.button_active_border, ring_width: -1.0, ..base }
+    let look = widget.Style { base, press: .Some(press), focus: .Some(widget.Look { ring: t.focus_highlight, ring_width: 2.0, ..base }), radii: raster.Radii.all(8.0) }
+    let side = widget.Size.Px(ui.metrics.large_button)
+    let size = ui.metrics.large_icon
+    ui.control(widget.Box { name: name.clone(), w: side, h: side, justify: .Center, style: .Some(look) }, widget.Control { opens: .Some(is_open), checked: .Some(m.icon.is_some()) }) { ui => ui.icon(icon, size: size) }
+}
+
+fn MoreTools.describe(m: MoreTools, mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let active = e.state.active_tool.ty
+    let name = p.t("toolBar.extraTools")
+    if m.trigger(mut ui, name, p.toolbar.is_more_open, p.device.is_phone()) {
+        p.toolbar.is_more_open = !p.toolbar.is_more_open
+        e.state.open_menu = .None
+        e.state.open_popup = .None
+    }
+    let anchor = ui.last()
+    if !p.toolbar.is_more_open { ui.tooltip(name, delay: TITLE_DELAY) }
+    p.toolbar.is_more_open = ui.menu(p.toolbar.is_more_open, anchor, widget.MenuStyle { name, align: m.align, side: m.side, gap: m.gap }) { ui =>
+        for ty in m.folded { tool_item(mut p, mut e, mut ui, ty, active) }
+        if !m.folded.is_empty() { ui.menu_separator() }
+        for ty in m.items { tool_item(mut p, mut e, mut ui, ty, active) }
+        ui.row(pad: widget.Pad.xy(0.0, 6.0)) { ui => ui.text(p.t("app.generate"), size: 14.0, line: 18.0, weight: .SemiBold, role: .Heading) }
+        if ui.menu_item(p.t("toolBar.mermaidToExcalidraw"), icon: .Some(widget.Icon.MermaidLogo)) {
+            e.state.open_dialog = .Some(.Ttd { tab: .Mermaid })
+            p.commit(mut e)
+        }
+    }
+}
+
+priv fn tool_item(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, ty: model.ToolType, active: model.ToolType) {
+    let tool = Tool.of(ty)
+    if ui.menu_item(p.t(tool.name), icon: .Some(tool.icon), shortcut: p.hint_keys(tool.key()), is_selected: active == ty) && active != ty { p.choose_tool(mut e, ty) }
+}
+
+// The toolbar at the bottom of a phone
+
+/// `MobileToolbar`: kinds of shapes and lines share a button, and what else fits comes out of the menu.
+fn describe_phone_tools(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, width: f64) {
+    let active = e.state.active_tool.ty
+    if active is .Rectangle | .Diamond | .Ellipse { p.toolbar.last_shape = active }
+    if active is .Arrow | .Line { p.toolbar.last_line = active }
+    let room = 7.0 * 36.0 + 6.0 * 4.0
+    let has_text = width >= room + 40.0
+    let has_image = width >= room + 80.0
+    let has_frame = width >= room + 120.0
+    let island = widget.Box { key: "toolbar", role: .Toolbar, name: p.t("headings.shapes"), w: .Fill, h: .Px(44.0), pad: widget.Pad.all(4.0) }
+    ui.island(island) { ui =>
+        ui.row(w: .Fill, justify: .Between) { ui =>
+            tool_button(mut p, mut e, mut ui, .Hand)
+            selection_popover(mut p, mut e, mut ui)
+            drawing_popover(mut p, mut e, mut ui)
+            tool_button(mut p, mut e, mut ui, .Eraser)
+            let open = p.toolbar.is_shape_open
+            let _ = tool_popover(mut p, mut e, mut ui, mut open, p.toolbar.last_shape, [.Rectangle, .Diamond, .Ellipse])
+            p.toolbar.is_shape_open = open
+            open = p.toolbar.is_line_open
+            let _ = tool_popover(mut p, mut e, mut ui, mut open, p.toolbar.last_line, [.Arrow, .Line])
+            p.toolbar.is_line_open = open
+            if has_text { tool_button(mut p, mut e, mut ui, .Text) }
+            if has_image { tool_button(mut p, mut e, mut ui, .Image) }
+            if has_frame { tool_button(mut p, mut e, mut ui, .Frame) }
+            let is_shown = match active { .StickyNote | .Embeddable | .Laser | .BucketFill => true, .Text => !has_text, .Frame => !has_frame, _ => false }
+            let items: Vec<model.ToolType> = []
+            if !has_text { items.push(.Text) }
+            if !has_image { items.push(.Image) }
+            items.push(.StickyNote)
+            if !has_frame { items.push(.Frame) }
+            for ty in LAST_ITEMS { items.push(ty) }
+            let menu = MoreTools { icon: if is_shown { .Some(Tool.of(active).icon) } else { .None }, items, side: .Above, align: .Start, gap: 8.0 }
+            menu.describe(mut p, mut e, mut ui)
+        }
+    }
+}
+
+priv const LAST_ITEMS: [model.ToolType; 4] = [.Embeddable, .Autoshape, .Laser, .BucketFill]

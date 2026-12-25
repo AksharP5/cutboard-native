@@ -1,0 +1,205 @@
+/// Writing SVG text. Port of Pele's `svg/builder.ts`, `svg/root.ts` and `svg/title.ts`.
+namespace mermaid
+
+/// How the whole diagram is drawn.
+struct Look {
+    kind: DiagramType
+    face: Face
+    size: f64
+    palette: Palette
+    now: f64
+}
+
+/// A finished drawing: SVG text and its size in pixels.
+pub struct Drawing { pub svg: str, pub width: f64, pub height: f64 }
+
+/// Whether XML takes the character; the rest, and DEL, are dropped.
+@inline
+priv fn is_dropped(c: u8) -> bool { c < 32 && c != 9 && c != 10 && c != 13 || c == 127 }
+
+priv fn has_invalid_xml(text: str) -> bool {
+    let b: [u8] = text
+    for i in 0..b.len() { if is_dropped(b[i]) || b[i] == 0xef && b[i + 1] == 0xbf && b[i + 2] >= 0xbe { return true } }
+    false
+}
+
+/// Escapes text for XML.
+pub fn esc(text: str) -> str {
+    let out = ""
+    push_esc(mut out, text)
+    out
+}
+
+pub fn push_esc(mut out: str, text: str) {
+    let b: [u8] = text
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let len: u64 = 1
+        let with = ""
+        if c == '&' {
+            with = "&amp;"
+        } else if c == '<' {
+            with = "&lt;"
+        } else if c == '>' {
+            with = "&gt;"
+        } else if c == '"' {
+            with = "&quot;"
+        } else if c == 0xef && b[i + 1] == 0xbf && b[i + 2] >= 0xbe {
+            len = 3
+        } else if !is_dropped(c) {
+            i += 1
+            continue
+        }
+        out.push(text[last..i])
+        out.push(with)
+        i += len
+        last = i
+    }
+    out.push(text[last..])
+}
+
+/// Escapes text that is only ever read as text, with its entity codes turned into characters first.
+pub fn esc_text(text: str) -> str { esc(decode_entities(text)) }
+
+/// A coordinate, to two decimals.
+pub fn num(value: f64) -> str {
+    let out = ""
+    push_num(mut out, value)
+    out
+}
+
+pub fn push_num(mut out: str, value: f64) {
+    let n = geo.js.round(value * 100.0)
+    if n == 0.0 {
+        out.push("0")
+        return
+    }
+    if !(n > -1e11 && n < 1e11) {
+        out.push(number_text(n / 100.0))
+        return
+    }
+    if n < 0.0 { out.push("-") }
+    let m = n.abs().to_u64()
+    out.push("${m / 100}")
+    let f = m % 100
+    if f == 0 { return }
+    out.push(if f < 10 { ".0" } else { "." })
+    out.push("${if f % 10 == 0 { f / 10 } else { f }}")
+}
+
+/// Writes a measured label as SVG text centered on `cx`, `cy`.
+pub fn label_svg(label: Label, cx: f64, cy: f64, attrs: str) -> str {
+    if label.lines.is_empty() { return "" }
+    let lh = label.line_height
+    let shift = label.size * 0.35
+    let top = cy - label.height / 2.0
+    if label.lines.len() == 1 && label.lines[0].len() == 1 && label.lines[0][0].style == 0 {
+        return "<text$attrs x=\"${num(cx)}\" y=\"${num(top + lh / 2.0 + shift)}\" text-anchor=\"middle\">${esc(label.lines[0][0].text)}</text>"
+    }
+    let shared = shared_style(label)
+    let out = "<text${text_style(attrs, shared)} text-anchor=\"middle\" xml:space=\"preserve\">"
+    for line in label.lines {
+        let y = top + lh / 2.0 + shift
+        for j in 0..line.len() {
+            out.push("<tspan")
+            if j == 0 { out.push(" x=\"${num(cx)}\" y=\"${num(y)}\"") }
+            out.push(span_style(line[j].style & (255 - shared)))
+            out.push(">")
+            push_esc(mut out, line[j].text)
+            out.push("</tspan>")
+        }
+        if line.is_empty() { out.push("<tspan x=\"${num(cx)}\" y=\"${num(y)}\"> </tspan>") }
+        top += lh
+    }
+    out.push("</text>")
+    out
+}
+
+priv fn span_style(style: u8) -> str {
+    let out = ""
+    if style & STYLE_BOLD != 0 { out.push(" font-weight=\"var(--_w)\"") }
+    if style & STYLE_ITALIC != 0 { out.push(" font-style=\"italic\"") }
+    if style & STYLE_MONO != 0 { out.push(" font-family=\"var(--_fm)\"") }
+    if style & STYLE_UNDERLINE != 0 { out.push(" text-decoration=\"underline\"") }
+    if style & STYLE_SUB != 0 {
+        out.push(" baseline-shift=\"sub\" font-size=\"smaller\"")
+    } else if style & STYLE_SUP != 0 {
+        out.push(" baseline-shift=\"super\" font-size=\"smaller\"")
+    }
+    out
+}
+
+/// The emphasis every span of a label has, which is written once, on the text element.
+priv fn shared_style(label: Label) -> u8 {
+    let shared = STYLE_BOLD | STYLE_ITALIC | STYLE_MONO
+    let any = false
+    for line in label.lines {
+        for span in line {
+            if span.text.is_empty() { continue }
+            shared &= span.style
+            any = true
+        }
+    }
+    if any { shared } else { 0 }
+}
+
+/// Adds that emphasis to a text element's attributes, unless they give their own.
+priv fn text_style(attrs: str, shared: u8) -> str {
+    let out = attrs.clone()
+    if shared & STYLE_BOLD != 0 && !attrs.contains(" font-weight=\"") { out.push(" font-weight=\"var(--_w)\"") }
+    if shared & STYLE_ITALIC != 0 && !attrs.contains(" font-style=\"") { out.push(" font-style=\"italic\"") }
+    if shared & STYLE_MONO != 0 && !attrs.contains(" font-family=\"") { out.push(" font-family=\"var(--_fm)\"") }
+    out
+}
+
+const ROOT_STYLE: str = "--_bg:var(--pele-bg,#fff);--_fg:var(--pele-fg,#1f1f1f);--_m:var(--pele-muted,#6e6e6e);--_l:var(--pele-line,#1f1f1f);--_s:var(--pele-surface,#f3f3f3);--_a:var(--pele-surface-alt,#e6e6e6);--_b:var(--pele-border,#8a8a8a);--_c:var(--pele-accent,#5b7bd5);color:var(--_fg)"
+
+/// Titles and descriptions for screen readers.
+pub struct Accessible { pub title: str = "", pub descr: str = "" }
+
+/// The whole document around a diagram's content.
+priv fn svg_document(kind: str, width: f64, height: f64, look: Look, acc: Accessible, content: str) -> Drawing {
+    let w = number_text(width)
+    let h = number_text(height)
+    let head = ""
+    let aria = ""
+    if !acc.title.is_empty() {
+        head.push("<title id=\"pele-title\">${esc_text(acc.title)}</title>")
+        aria.push(" aria-labelledby=\"pele-title\"")
+    }
+    if !acc.descr.is_empty() {
+        head.push("<desc id=\"pele-desc\">${esc_text(acc.descr)}</desc>")
+        aria.push(" aria-describedby=\"pele-desc\"")
+    }
+    let weights = if content.contains("var(--_r)") { ";--_r:var(--pele-radius,4px)" } else { "" }
+    if content.contains("var(--_tw)") { weights.push(";--_tw:var(--pele-title-weight,bold)") }
+    if content.contains("var(--_hw)") { weights.push(";--_hw:var(--pele-heading-weight,bold)") }
+    if content.contains("var(--_w)") { weights.push(";--_w:var(--pele-bold-weight,bold)") }
+    let family = if look.face is .Excalifont { "Excalifont, Xiaolai, sans-serif, Segoe UI Emoji" } else { "sans-serif" }
+    let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" class=\"pele pele-$kind\" viewBox=\"0 0 $w $h\" width=\"$w\" height=\"$h\" style=\"$ROOT_STYLE$weights"
+    out.push(";--_fm:var(--pele-font-mono,monospace);font:${number_text(look.size)}px sans-serif;letter-spacing:normal;word-spacing:normal;text-transform:none;direction:ltr;font-family:var(--pele-font,$family)")
+    out.push(look.palette.style)
+    out.push("\" fill=\"var(--_fg)\" role=\"graphics-document document\" aria-roledescription=\"$kind\"$aria>$head")
+    out.push(content)
+    out.push("</svg>")
+    Drawing { svg: move out, width, height }
+}
+
+priv fn title_label(title: str, face: Face, size: f64, max_width: f64) -> Label needs { Widths } {
+    layout_label(title, false, face, size, max_width, STYLE_BOLD)
+}
+
+struct Titled { width: f64, height: f64, content: str }
+
+/// Puts a diagram title above content that was laid out without one.
+priv fn with_title(title: str, look: Look, size: f64, pad: f64, width: f64, height: f64, move content: str) -> Titled needs { Widths } {
+    let label = title_label(title, look.face, size, 4000.0)
+    if label.height == 0.0 { return Titled { width, height, content } }
+    let shift = label.height + 12.0
+    let full = geo.js.max(width, std.f64.ceil(label.width + 2.0 * pad))
+    let out = label_svg(label, full / 2.0, pad + label.height / 2.0, " class=\"pele-title\" font-weight=\"var(--_tw)\"")
+    out.push("<g transform=\"translate(${num((full - width) / 2.0)},${num(shift)})\">$content</g>")
+    Titled { width: full, height: std.f64.ceil(height + shift), content: move out }
+}

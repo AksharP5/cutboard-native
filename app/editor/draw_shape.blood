@@ -1,0 +1,125 @@
+/// The tool that turns a sketch into a shape. Port of `App.drawshape.ts` and `drawShapeTrail.ts`. The sketch is
+/// committed by `draw_shape_finalize`, which only `Finalize` calls, so it is resolved once whatever ends it.
+namespace editor
+
+pub struct DrawShape {
+    /// `hasPendingGesture`.
+    pub is_drawing: bool = false
+    /// What the sketch looks like so far. It is not in the scene; `state.new_element` has its id. `render` draws it.
+    pub preview: Option<model.Element> = .None
+    /// The outline of the sketch at the last tick, in the window. Filled with a fifth of black, or white when dark.
+    pub path: geo.Path = geo.Path {}
+    priv trail: sketch.AnimatedTrail = sketch.AnimatedTrail.new(sketch.LaserOptions { simplify: 0.0, streamline: 0.4, size: 1.0 })
+}
+
+pub fn draw_shape_pointer_down(mut e: Editor, mut p: Press) {
+    // The release of the last sketch never came.
+    if e.draw_shape.is_drawing { let _ = perform(mut e, .Finalize(FinalizeInput {}), .Api) }
+    e.draw_shape.is_drawing = true
+    e.draw_shape.trail.options.size_mapping = trail_size(e)
+    e.draw_shape.trail.start_path(p.last_coords.x, p.last_coords.y, e.now)
+}
+
+/// `true` when the move belongs to a sketch.
+pub fn draw_shape_pointer_move(mut e: Editor, pointer: geo.Point, event: Pointer) -> bool {
+    if !(e.state.active_tool.ty is .Autoshape) { return false }
+    if event.samples.is_empty() { e.draw_shape.trail.add_point(pointer.x, pointer.y, e.now) }
+    for s in event.samples {
+        let at = e.state.to_scene(s.x, s.y)
+        e.draw_shape.trail.add_point(at.x, at.y, e.now)
+    }
+    let points = sketched_points(e)
+    let env = std.mem.replace(mut e.scene.env, model.Env.new(0, 0.0))
+    let next = shape.preview_draw_shape(points, e.state, e.scene, e.draw_shape.preview, mut env)
+    e.scene.env = move env
+    match move next {
+        .Unchanged => {}
+        .Cleared => {
+            e.draw_shape.preview = .None
+            e.state.new_element = .None
+        }
+        .Shown(next) => {
+            e.state.new_element = .Some(next.id.clone())
+            e.draw_shape.preview = .Some(move next)
+        }
+    }
+    true
+}
+
+priv fn sketched_points(e: Editor) -> Vec<geo.Point> {
+    if e.draw_shape.trail.current is .Some(trail) { [geo.pt(p.x, p.y) for p in trail.original_points] } else { [] }
+}
+
+priv fn trail_size(e: Editor) -> sketch.SizeMapping {
+    let width = model.get_stroke_width_by_key(.Line, e.state.current_item_stroke_width_key) * 0.65 * e.state.zoom
+    .Fixed(geo.clamp(width, 1.25, 4.0))
+}
+
+/// Traces the sketch anew, on every frame.
+priv fn animate_draw_shape(mut e: Editor) {
+    e.draw_shape.path.segs.clear()
+    let s = e.state
+    let view = sketch.TrailView { zoom: s.zoom, scroll_x: s.scroll_x, scroll_y: s.scroll_y, offset_left: s.offset_left, offset_top: s.offset_top }
+    let _ = e.draw_shape.trail.frame(view, e.now, mut e.draw_shape.path)
+}
+
+/// `finalize`: puts what was recognized into the scene, if anything was, and clears the sketch.
+priv fn draw_shape_finalize(mut e: Editor) {
+    let points = if e.draw_shape.is_drawing { sketched_points(e) } else { [] }
+    e.draw_shape.is_drawing = false
+    e.draw_shape.trail.clear()
+    let preview = std.mem.take(mut e.draw_shape.preview)
+    if points.len() < 3 { return }
+    if preview.is_none() {
+        let env = std.mem.replace(mut e.scene.env, model.Env.new(0, 0.0))
+        preview = shape.convert_to_shape(points, e.state, e.scene, .None, mut env)
+        e.scene.env = move env
+    }
+    let .Some(x) = move preview else { return }
+    x.seed = e.scene.env.random_integer()
+    x.opacity = e.state.current_item_opacity
+    if e.state.is_binding_enabled && x.ty is .Line { x = line_or_connector(mut e, move x) }
+    let id = x.id.clone()
+    let binds = e.state.is_binding_enabled && x.ty is .Arrow
+    e.insert_new_element(move x)
+    if binds { if e.scene.position(id) is .Some(i) { bind_recognized_arrow(mut e, i) } }
+}
+
+/// `maybeUpgradeLineToArrow`: a line from a shape to something else was meant as a connector. One that touches no shape,
+/// or that stays in one, is only a line.
+priv fn line_or_connector(mut e: Editor, move line: model.Element) -> model.Element {
+    let start = shape.get_hovered_element_for_binding(shape.get_point_at_index_global_coordinates(line, 0), e.scene, e.state.zoom)
+    let end = shape.get_hovered_element_for_binding(shape.get_point_at_index_global_coordinates(line, -1), e.scene, e.state.zoom)
+    if start == end { return line }
+    line.id = ""
+    line.created = .None
+    line.roundness = .None
+    line.start_arrowhead = .None
+    line.end_arrowhead = e.state.current_item_end_arrowhead
+    model.new_arrow_element(move line, mut e.scene.env)
+}
+
+/// `bindRecognizedArrow`: binds both ends to what they are over. They stop at its outline even when the sketch went on
+/// inside; only an arrow within one shape stays as it was drawn.
+priv fn bind_recognized_arrow(mut e: Editor, arrow: u64) {
+    let zoom = e.state.zoom
+    let at = (shape.get_point_at_index_global_coordinates(e.scene.elements[arrow], 0), shape.get_point_at_index_global_coordinates(e.scene.elements[arrow], -1))
+    let targets = (shape.get_hovered_element_for_binding(at.0, e.scene, zoom), shape.get_hovered_element_for_binding(at.1, e.scene, zoom))
+    let is_inside = targets.0.is_some() && targets.0 == targets.1
+    let mode: model.BindMode = if is_inside { .Inside } else { .Orbit }
+    let snaps = e.state.is_midpoint_snapping_enabled && !e.state.grid_mode_enabled
+    if targets.0 is .Some(t) { shape.bind_binding_element(mut e.scene, arrow, t, mode, .Start, zoom, .Some(at.0), snaps) }
+    if targets.1 is .Some(t) { shape.bind_binding_element(mut e.scene, arrow, t, mode, .End, zoom, .Some(at.1), snaps) }
+    if is_inside { return }
+
+    // Only now, with both ends bound, is the line between what they aim at known.
+    let x = e.scene.elements[arrow]
+    let moves: Vec<shape.PointMove> = []
+    if targets.0 is .Some(t) {
+        if shape.update_bound_point(x, .Start, x.start_binding, e.scene.elements[t], e.scene) is .Some(p) { moves.push(shape.PointMove { index: 0, point: p }) }
+    }
+    if targets.1 is .Some(t) {
+        if shape.update_bound_point(x, .End, x.end_binding, e.scene.elements[t], e.scene) is .Some(p) { moves.push(shape.PointMove { index: x.points.len() - 1, point: p }) }
+    }
+    if moves.len() > 0 { let _ = shape.move_points(mut e.scene, arrow, moves) }
+}

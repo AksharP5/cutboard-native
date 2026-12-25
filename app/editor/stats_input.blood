@@ -1,0 +1,259 @@
+/// Typing and dragging in the stats panel. Port of `components/Stats/DragInput.tsx`; `stats_edit.blood` and
+/// `stats_edit_many.blood` make the changes.
+namespace editor
+
+pub enum StatsInput {
+    /// A section was folded or unfolded.
+    Toggle(StatsSection)
+    /// A field got the keyboard: what is selected now is what it changes, also if the selection is another by the time
+    /// the field is left.
+    Focus(StatsProperty)
+    /// Enter, or the field was left, is gone, or is about something else now. Only to be sent if the text was edited
+    /// since the last time.
+    Commit { property: StatsProperty, text: str, by_enter: bool }
+    /// A press on the label of a field.
+    DragStart(StatsProperty)
+    /// The pointer moved to `x` on screen during that press. With `shift` the value moves in larger steps.
+    Drag { x: f64, shift: bool }
+    /// The release. Without any drag, this switches the arc fields between percent and degrees.
+    DragEnd
+}
+
+pub struct Stats {
+    priv scene_size: geo.Size = geo.Size { width: 0.0, height: 0.0 }
+    priv measured_at: Option<u64> = .None
+    priv focused: Option<StatsTarget> = .None
+    priv drag: Option<StatsDrag> = .None
+}
+
+/// A change by a field that is still going on.
+struct StatsEdit {
+    target: StatsTarget
+    /// What the change concerns as it was when it began: the elements, their labels, and what is in the frames among
+    /// them, in scene order.
+    before: model.Scene
+    originals: shape.Originals
+    arc: ArcChange
+}
+
+/// How to change a value.
+@derive(Copy)
+struct StatsChange {
+    /// The number typed.
+    typed: Option<f64> = .None
+    /// How far the value was dragged in all and since the last move.
+    total: f64 = 0.0
+    step: f64 = 0.0
+    /// Goes by the steps of the property.
+    is_stepped: bool = false
+}
+
+priv struct StatsDrag {
+    edit: StatsEdit
+    last_x: Option<f64>
+    /// The part that wasn't enough for a step yet.
+    rest: f64
+    total: f64
+    has_dragged: bool
+}
+
+/// How many pixels change the value by one.
+priv fn sensitivity(property: StatsProperty) -> f64 { if property is .GridStep { 8.0 } else { 1.0 } }
+
+/// The smallest change that typing makes.
+priv const SMALLEST_DELTA: f64 = 0.01
+
+pub fn on_stats(mut e: Editor, move input: StatsInput) {
+    match move input {
+        .Toggle(section) => {
+            let bit = match section {
+                .General => model.STATS_PANEL_GENERAL
+                .Element => model.STATS_PANEL_ELEMENT_PROPERTIES
+            }
+            e.state.stats = model.Stats { open: true, panels: e.state.stats.panels ^ bit }
+        }
+        .Focus(property) => { e.stats.focused = stats_target(mut e, property) }
+        .Commit { property, text, by_enter } => commit_stats(mut e, property, text, by_enter)
+        .DragStart(property) => {
+            let target = stats_target(mut e, property) ?? return
+            let edit = begin_edit(e, move target)
+            e.stats.drag = .Some(StatsDrag { edit: move edit, last_x: .None, rest: 0.0, total: 0.0, has_dragged: false })
+        }
+        .Drag { x, shift } => drag_stats(mut e, x, shift)
+        .DragEnd => end_stats_drag(mut e)
+    }
+}
+
+priv fn commit_stats(mut e: Editor, property: StatsProperty, text: str, by_enter: bool) {
+    let focused = std.mem.take(mut e.stats.focused)
+    let shown = stats_target(mut e, property)
+    if !by_enter {
+        if text == "" { return }
+        // The field stayed and is about another element by now, whose value took the place of the text.
+        if shown is .Some(now) && focused is .Some(was) { if now.is_single == was.is_single && now.elements != was.elements { return } }
+    }
+    let target = if by_enter { move shown } else { move focused } ?? return
+    if target.property != property { return }
+    // An emptied sweep stands for the whole ellipse.
+    let blank = if property is .ArcSweep { arc_full_turn(e) } else { 0.0 }
+    let number = if model.js_trim(text) == "" { blank } else { js_number(text) }
+    if !number.is_finite() { return }
+    let value = model.js_parse_number(geo.js.to_fixed(number, 2))
+    if stats_value(e, target) is .Some(shown) { if (value - shown).abs() < SMALLEST_DELTA { return } }
+    let edit = begin_edit(e, move target)
+    change_stats(mut e, mut edit, StatsChange { typed: .Some(value) })
+    e.store.schedule_capture()
+}
+
+priv fn drag_stats(mut e: Editor, x: f64, shift: bool) {
+    let .Some(taken) = std.mem.take(mut e.stats.drag) else { return }
+    let drag = move taken
+    if drag.last_x is .Some(last) { drag.rest += x - last }
+    drag.last_x = .Some(x)
+    let unit = sensitivity(drag.edit.target.property)
+    if drag.rest != 0.0 && drag.rest.abs() >= unit {
+        let step = (if drag.rest < 0.0 { -1.0 } else { 1.0 }) * std.f64.floor(drag.rest.abs() / unit)
+        drag.rest = 0.0
+        drag.total += step
+        drag.has_dragged = true
+        change_stats(mut e, mut drag.edit, StatsChange { total: drag.total, step, is_stepped: shift })
+    }
+    e.stats.drag = .Some(move drag)
+}
+
+priv fn end_stats_drag(mut e: Editor) {
+    let .Some(drag) = std.mem.take(mut e.stats.drag) else { return }
+    e.store.schedule_capture()
+    let target = drag.edit.target
+    if target.property is .Width | .Height {
+        if first_found(e, target) is .Some(i) && e.scene.elements[i].is_frame_like() {
+            refill_frame(mut e, i)
+            e.state.elements_to_highlight = .None
+        }
+    }
+    if !drag.has_dragged && target.property is .ArcSweep | .ArcStart { switch_arc_unit(mut e) }
+}
+
+priv fn begin_edit(e: Editor, move target: StatsTarget) -> StatsEdit {
+    let wanted: Set<str> = Set.new()
+    let frames: Set<str> = Set.new()
+    let elements = found(e, target.elements)
+    for i in elements {
+        let x = e.scene.elements[i]
+        wanted.insert(x.id.clone())
+        if x.is_frame_like() { frames.insert(x.id.clone()) }
+        if x.container_id is .Some(id) { wanted.insert(id.clone()) }
+        if model.get_bound_text_element_id(x) is .Some(id) { wanted.insert(id.to_owned()) }
+    }
+    let copies: Vec<model.Element> = []
+    if wanted.len() > 0 {
+        for x in e.scene.elements {
+            if x.is_deleted { continue }
+            let is_child = if x.frame_id is .Some(id) { frames.contains(id) } else { false }
+            if is_child || wanted.contains(x.id) { copies.push(x.clone()) }
+        }
+    }
+    let arc = ArcChange {}
+    if target.property is .ArcSweep | .ArcStart {
+        for i in elements {
+            for b in e.scene.elements[i].bound_elements ?? [] {
+                if e.scene.get(b.id) is .Some(bound) { arc.originals.push(bound.to_owned()) }
+            }
+        }
+    }
+    StatsEdit { target: move target, before: model.Scene.new(move copies), originals: shape.Originals.of(e.scene, elements), arc: move arc }
+}
+
+priv fn change_stats(mut e: Editor, mut edit: StatsEdit, change: StatsChange) {
+    if edit.target.property is .GridStep { return change_grid_step(mut e, change) }
+    if edit.target.is_single { change_one(mut e, mut edit, change) } else { change_many(mut e, edit, change) }
+    e.scene.trigger_update()
+}
+
+priv const GRID_STEP: f64 = 5.0
+
+/// `CanvasGrid`
+priv fn change_grid_step(mut e: Editor, change: StatsChange) {
+    let now = e.state.grid_step
+    let next = change.typed ?? 0.0
+    if next == 0.0 && change.step != 0.0 {
+        next = if change.is_stepped { step_sized(now + (if change.step < 0.0 { -GRID_STEP } else { GRID_STEP }), GRID_STEP) } else { now + change.step }
+    }
+    if next != 0.0 { e.state.grid_step = model.get_normalized_grid_step(next) }
+}
+
+/// `getStepSizedValue`: the multiple of the step closest to the value, the larger of two.
+fn step_sized(value: f64, step: f64) -> f64 { std.f64.floor((value + step / 2.0) / step) * step }
+
+/// JavaScript's `Number(text)`.
+priv fn js_number(text: str) -> f64 {
+    let t = model.js_trim(text)
+    if t == "" { return 0.0 }
+    let bytes = std.bytes.of_str(t)
+    if bytes.len() > 2 && bytes[0] == '0' {
+        let base: Option<f64> = match bytes[1] {
+            'x' | 'X' => .Some(16.0)
+            'o' | 'O' => .Some(8.0)
+            'b' | 'B' => .Some(2.0)
+            _ => .None
+        }
+        if base is .Some(b) {
+            let value = 0.0
+            for c in bytes[2..] {
+                let digit = digit_value(c)
+                if digit >= b { return std.f64.NAN }
+                value = value * b + digit
+            }
+            return value
+        }
+    }
+    // Everything `parseFloat` reads, but nothing after it.
+    let is_number = if t.ends_with("Infinity") {
+        t == "Infinity" || t == "+Infinity" || t == "-Infinity"
+    } else {
+        is_decimal(bytes)
+    }
+    if is_number { model.js_parse_float(t) } else { std.f64.NAN }
+}
+
+priv fn digit_value(c: u8) -> f64 {
+    if std.text.is_ascii_digit(c) { return (c - '0').to_f64() }
+    let lower = c | 0x20
+    if lower >= 'a' && lower <= 'f' { (lower - 'a').to_f64() + 10.0 } else { 255.0 }
+}
+
+/// Whether this is a decimal number as JavaScript writes them, and nothing else.
+priv fn is_decimal(b: [u8]) -> bool {
+    let at: u64 = 0
+    let n = b.len()
+    if at < n && (b[at] == '-' || b[at] == '+') { at += 1 }
+    let digits = count_digits(b, at)
+    at += digits
+    if at < n && b[at] == '.' {
+        let more = count_digits(b, at + 1)
+        at += 1 + more
+        digits += more
+    }
+    if digits == 0 { return false }
+    if at < n && (b[at] == 'e' || b[at] == 'E') {
+        at += 1
+        if at < n && (b[at] == '-' || b[at] == '+') { at += 1 }
+        let power = count_digits(b, at)
+        if power == 0 { return false }
+        at += power
+    }
+    at == n
+}
+
+priv fn count_digits(b: [u8], from: u64) -> u64 {
+    let at = from
+    while at < b.len() && std.text.is_ascii_digit(b[at]) { at += 1 }
+    at - from
+}
+
+test "typed numbers are read as JavaScript reads them" {
+    assert js_number(" 12.5 ") == 12.5 && js_number("-.5") == -0.5 && js_number("5.") == 5.0 && js_number("1e3") == 1000.0
+    assert js_number("0x1F") == 31.0 && js_number("0b101") == 5.0 && js_number("0o17") == 15.0 && js_number("+7") == 7.0
+    for text in ["12px", "1 2", ".", "e3", "1e", "--1", "0b2", "-0x10", "Mixed", "1,5"] { assert js_number(text).is_nan() }
+    assert !js_number("Infinity").is_finite() && !js_number("1e999").is_finite()
+}

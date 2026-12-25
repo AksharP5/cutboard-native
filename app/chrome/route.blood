@@ -1,0 +1,174 @@
+/// Who gets an event: the interface, the canvas, or both.
+namespace chrome
+
+priv fn phase_of(p: editor.Phase) -> widget.Phase {
+    match p { .Down => .Down, .Move => .Move, .Up => .Up, .Cancel => .Cancel }
+}
+
+priv fn mods_of(m: editor.Mods) -> widget.Mods { widget.Mods { shift: m.shift, ctrl: m.ctrl, alt: m.alt, meta: m.meta } }
+
+priv fn pointer_of(p: editor.Pointer) -> widget.Pointer {
+    widget.Pointer {
+        phase: phase_of(p.phase)
+        x: p.x
+        y: p.y
+        button: match p.button { .Left => .Left, .Middle => .Middle, .Right => .Right, _ => .Other }
+        clicks: if p.clicks == 0 { 1 } else { p.clicks }
+        mods: mods_of(p.mods)
+        id: p.id
+        is_touch: p.device is .Touch
+    }
+}
+
+/// The event as `widget` spells it, for those it has a use for.
+priv fn widget_event(event: editor.Event) -> Option<widget.Event> {
+    match event {
+        .Pointer(p) => .Some(.Pointer(pointer_of(p)))
+        .PointerLeave => .Some(.Leave)
+        .Wheel(w) => .Some(.Wheel(widget.Wheel { x: w.x, y: w.y, dx: w.dx, dy: w.dy, is_precise: true, mods: mods_of(w.mods) }))
+        .Key(k) => if k.composing { .None } else {
+            .Some(.Key(widget.Key { key: k.key.clone(), code: k.code.clone(), is_down: k.down, is_repeat: k.repeat, mods: mods_of(k.mods) }))
+        }
+        .Text { text } => .Some(.Text(text.clone()))
+        .Compose(c) => .Some(.Compose { text: c.text.clone(), cursor: c.cursor, selected: c.selected })
+        .Focus { gained } => if gained { .None } else { .Some(.Blur) }
+        _ => .None
+    }
+}
+
+/// Keys with Ctrl or Cmd that a text field keeps to itself. Others, such as saving, work from within a field too.
+priv fn is_editing_key(key: str) -> bool {
+    if key.len() > 1 { return true }
+    match std.text.lower(key) { "a" | "c" | "v" | "x" | "y" | "z" => true, _ => false }
+}
+
+/// Gives an event to whoever it is for, and has the interface follow at once when it was a part of it. The rest of
+/// what changed shows with the next `frame`.
+pub fn Chrome.handle(mut c: Chrome, mut e: editor.Editor, move event: editor.Event, now: f64) -> Vec<editor.Request> {
+    c.parts.now = now
+    if c.take_reply(mut e, event) { return std.mem.take(mut c.parts.requests) }
+    c.parts.watch_reply(event)
+    if event is .Key(k) && editor.is_command_palette_shortcut(k) {
+        if k.down { c.toggle_palette(mut e) }
+        return std.mem.take(mut c.parts.requests)
+    }
+    let is_typing = c.ui.is_typing()
+    if event is .Pointer(x) {
+        c.parts.clicked_with = .Some(x.device)
+        c.parts.pointer = geo.pt(x.x, x.y)
+    }
+    if event is .Key(_) { c.parts.clicked_with = .None }
+    if c.sidebar_event(mut e, event) {
+        c.is_behind = true
+        return std.mem.take(mut c.parts.requests)
+    }
+    if c.element_link_key(mut e, event) || c.mermaid_key(mut e, event) || c.parts.eye_dropper_event(mut e, event) || c.parts.popup_key(mut e, event, is_typing) {
+        c.is_behind = true
+        return std.mem.take(mut c.parts.requests)
+    }
+    if event is .Key(k) && k.down && k.key == "Escape" && is_typing && c.leaves_field(mut e) {
+        c.is_behind = true
+        return std.mem.take(mut c.parts.requests)
+    }
+    if event is .Wheel(w) {
+        if c.parts.minimap_wheel(mut e, c.ui, w) {
+            c.is_behind = true
+            return std.mem.take(mut c.parts.requests)
+        }
+    }
+    let route = if widget_event(event) is .Some(w) { c.ui.event(w, now) } else { widget.Route.Canvas }
+    // What the interface makes of it comes first: a field left by a press must still find its element selected.
+    if c.ui.is_stale() { c.describe(mut e) }
+    let passes = route is .Canvas
+    if event is .Key(k) {
+        let target: editor.Target = if c.ui.has_modal() { .Dialog } else if is_typing { .Field } else if c.ui.has_focus() { .Chrome } else { .Canvas }
+        if !passes { passes = (is_typing || target is .Dialog) && k.mods.command() && !is_editing_key(k.key) }
+        if passes { event = .Key(editor.Key { target, ..k.clone() }) }
+    }
+    if event is .Pointer(x) { c.follow_tool_drag(mut e, x, mut passes) }
+    if event is .Pointer(x) && c.parts.hint_pointer(x.phase) { c.is_behind = true }
+    let before: Option<ToolBefore> = if event is .Key(k) && passes { tool_before(e, k) } else { .None }
+    if passes {
+        let asked = e.handle(move event, now)
+        c.is_behind = true
+        c.keep(move asked)
+        if before is .Some(b) { c.parts.hint_tool(e, b) }
+    }
+    std.mem.take(mut c.parts.requests)
+}
+
+/// Escape in the fields over the canvas keeps what they have.
+priv fn Chrome.leaves_field(mut c: Chrome, mut e: editor.Editor) -> bool {
+    if e.state.editing_frame.is_none() { return c.parts.link_key(mut e) }
+    c.parts.finish_naming(mut e, mut c.ui)
+    true
+}
+
+/// The popups of the styles that have the keys while they are open.
+priv fn Parts.popup_key(mut p: Parts, mut e: editor.Editor, event: editor.Event, is_typing: bool) -> bool {
+    let .Key(k) = event else { return false }
+    if !k.down || k.composing { return false }
+    p.arrowhead_key(mut e, k) || p.font_key(mut e, k) || p.picker_key(mut e, k, is_typing)
+}
+
+/// The clipboard's text for the field that asked for it.
+priv fn Chrome.take_reply(mut c: Chrome, mut e: editor.Editor, event: editor.Event) -> bool {
+    let .Reply(.Clipboard { id, content }) = event else { return false }
+    if c.parts.pasting != .Some(id) { return false }
+    c.parts.pasting = .None
+    let _ = c.ui.event(.Paste(content.text.clone()), c.parts.now)
+    if c.ui.is_stale() { c.describe(mut e) }
+    true
+}
+
+/// Requests that the interface answers itself are answered; the window gets the rest.
+fn Chrome.keep(mut c: Chrome, move asked: Vec<editor.Request>) {
+    for r in move asked {
+        if r is .FocusCanvas {
+            c.ui.set_focus(0, false)
+            continue
+        }
+        if r is .Show(.FocusSearch) {
+            c.focus_search()
+            continue
+        }
+        c.parts.watch_request(r)
+        // The eye dropper is a part of the interface here.
+        if r is .PickColor { .. } { continue }
+        c.parts.requests.push(move r)
+    }
+}
+
+/// What the text fields want of the clipboard, as requests of the editor.
+fn Chrome.keep_widget_requests(mut c: Chrome, mut e: editor.Editor) {
+    for r in c.ui.take_requests() {
+        let id = e.next_id()
+        match r {
+            .Copy(text) => c.parts.requests.push(.WriteClipboard { id, content: editor.ClipboardContent { text: text.clone() } })
+            .Paste => {
+                c.parts.pasting = .Some(id)
+                c.parts.requests.push(.ReadClipboard { id })
+            }
+            .PastePrimary => {
+                c.parts.pasting = .Some(id)
+                c.parts.requests.push(.ReadPrimary { id })
+            }
+        }
+    }
+}
+
+/// A tool's button that is held may end up as an element on the canvas: the editor follows the pointer from there.
+priv fn Chrome.follow_tool_drag(mut c: Chrome, mut e: editor.Editor, x: editor.Pointer, mut passes: bool) {
+    let .Some(tool) = c.parts.dragged_tool else { return }
+    if x.phase is .Down {
+        let asked = e.handle(.DragTool { tool, pointer: x.clone() }, c.parts.now)
+        c.keep(move asked)
+        return
+    }
+    let over = editor.Pointer { target: if c.ui.covers(x.x, x.y) { .Chrome } else { .Canvas }, ..x.clone() }
+    let asked = e.handle(.Pointer(move over), c.parts.now)
+    c.keep(move asked)
+    c.is_behind = true
+    passes = false
+    if x.phase is .Up | .Cancel { c.parts.dragged_tool = .None }
+}

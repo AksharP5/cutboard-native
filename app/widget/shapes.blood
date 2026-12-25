@@ -1,0 +1,303 @@
+/// Text set in lines, kept from one frame to the next by a hash of what it says and how it is set.
+namespace widget
+
+/// A `Type` with nothing left open.
+@derive(Copy, Eq)
+struct Setting { family: u32, size: f64, weight: typeface.Weight, line: f64, spacing: f64, bold: Span = Span {}, slant: bool = false }
+
+struct SetLine {
+    /// The bytes of the text it shows.
+    from: u64
+    to: u64
+    layout: typeface.LineLayout
+    /// How far the spaces it breaks after stick out, for a caret behind them.
+    rest: f64 = 0.0
+}
+
+struct Block { lines: Vec<SetLine>, setting: Setting, width: f64, key: u64, used: u32 }
+
+struct Shapes { blocks: Vec<Block> = [], ids: Ids = Ids {}, frame: u32 = 1 }
+
+priv const MOST_BLOCKS: u64 = 4096
+
+/// Ascent, descent and line gap of a family, in ems, as its font file gives them.
+priv fn line_metrics(family: u32) -> (f64, f64, f64) {
+    match family {
+        2 | 9 => (0.905273, 0.211914, 0.032715)
+        10 => (1.021, 0.287, 0.0)
+        _ => {
+            let m = typeface.font_metrics(family)
+            (m.ascender / m.units_per_em, -m.descender / m.units_per_em, 0.0)
+        }
+    }
+}
+
+/// `line-height: normal`, which browsers round part by part.
+priv fn normal_line(family: u32, size: f64) -> f64 {
+    let (up, down, gap) = line_metrics(family)
+    round(up * size) + round(down * size) + round(gap * size)
+}
+
+@inline
+priv fn round(x: f64) -> f64 { (x + 0.5).floor() }
+
+/// How far below the top of a line its baseline is. Blink rounds the half of what is left over down.
+priv fn baseline(s: Setting) -> f64 {
+    let (up, down, _) = line_metrics(s.family)
+    let up = round(up * s.size)
+    let down = round(down * s.size)
+    ((s.line - up - down) / 2.0).floor() + up
+}
+
+fn Ui.set_font(ui: Ui, t: Type) -> Setting {
+    let family = if t.family == 0 { ui.font } else { t.family }
+    let line = if t.line > 0.0 { t.line } else { normal_line(family, t.size) }
+    Setting { family, size: t.size, weight: t.weight, line, spacing: t.spacing, bold: t.bold, slant: t.slant }
+}
+
+fn Shapes.clear(mut s: Shapes) {
+    s.blocks.clear()
+    s.ids.clear()
+}
+
+/// Forgets what the last layout did not use, once there is much of it. Every index is void afterwards.
+fn Shapes.sweep(mut s: Shapes) {
+    s.frame += 1
+    if s.blocks.len() < MOST_BLOCKS { return }
+    let frame = s.frame
+    s.blocks.retain { b => b.used + 1 >= frame }
+    s.ids.clear()
+    for i in 0..s.blocks.len() { s.ids.set(s.blocks[i].key, i.to_u32()) }
+}
+
+priv fn block_key(text: str, set: Setting, kind: u64, width: f64) -> u64 {
+    let bits = std.f64.to_bits(set.size) ^ std.f64.to_bits(set.spacing).wrapping_mul(31) ^ std.f64.to_bits(set.line).wrapping_mul(1021)
+    let look = (set.family.to_u64() << 8) | (match set.weight { .Regular => 0, .Medium => 1, .SemiBold => 2, .Bold => 3 })
+    let bold = (set.bold.from.to_u64() << 32) | set.bold.to.to_u64()
+    let rest = std.hash.mix64(bits ^ (look << 20) ^ (if set.slant { 1 << 40 } else { 0 }) ^ kind) ^ std.hash.mix64(std.f64.to_bits(width).wrapping_add(kind)) ^ (if bold == 0 { 0 } else { std.hash.mix64(bold) })
+    let key = std.hash.wyhash(text, rest)
+    if key == 0 { 1 } else { key }
+}
+
+fn Shapes.find(mut s: Shapes, key: u64) -> Option<u32> {
+    let at = s.ids.get(key)?
+    s.blocks[at.to_u64()].used = s.frame
+    .Some(at)
+}
+
+fn Shapes.add(mut s: Shapes, key: u64, setting: Setting, move lines: Vec<SetLine>) -> u32 {
+    let width: f64 = 0.0
+    for line in lines { width = std.num.max(width, line.layout.width) }
+    let at = s.blocks.len().to_u32()
+    s.blocks.push(Block { lines: move lines, setting, width, key, used: s.frame })
+    s.ids.set(key, at)
+    at
+}
+
+/// A line of which a stretch is bold: its parts next to each other.
+priv fn lay_marked(mut fonts: typeface.Fonts, text: str, from: u64, to: u64, set: Setting) -> typeface.LineLayout {
+    let low = std.num.min(std.num.max(set.bold.from.to_u64(), from), to)
+    let high = std.num.min(std.num.max(set.bold.to.to_u64(), low), to)
+    let is_rtl = typeface.is_rtl(text[from..to])
+    let whole = typeface.LineLayout { width: 0.0, runs: [], graphemes: [] }
+    let edges: [(u64, u64, bool); 3] = [(from, low, false), (low, high, true), (high, to, false)]
+    for k in 0..3 {
+        let (start, end, is_bold) = edges[if is_rtl { 2 - k } else { k }]
+        if start == end { continue }
+        let font = typeface.Font { family: set.family, size: set.size, weight: if is_bold { .Bold } else { set.weight } }
+        let part = typeface.layout_line(mut fonts, text[start..end], font, is_rtl)
+        for run in mut part.runs { for g in mut run.glyphs { g.x += whole.width } }
+        for g in mut part.graphemes {
+            g.start += start - from
+            g.end += start - from
+            g.left += whole.width
+            g.right += whole.width
+        }
+        whole.width += part.width
+        whole.runs.append_move(move part.runs)
+        if is_rtl {
+            part.graphemes.append_move(std.mem.take(mut whole.graphemes))
+            whole.graphemes = move part.graphemes
+        } else {
+            whole.graphemes.append_move(move part.graphemes)
+        }
+    }
+    whole
+}
+
+/// One line, with letter spacing.
+priv fn set_line(mut fonts: typeface.Fonts, text: str, from: u64, to: u64, set: Setting) -> SetLine {
+    let words = text[from..to]
+    let is_marked = set.bold.from < set.bold.to && set.bold.from.to_u64() < to && set.bold.to.to_u64() > from
+    let layout = if is_marked { lay_marked(mut fonts, text, from, to, set) } else { typeface.layout_line(mut fonts, words, typeface.Font { family: set.family, size: set.size, weight: set.weight }, typeface.is_rtl(words)) }
+    if set.spacing != 0.0 {
+        let gone: f64 = 0.0
+        for g in mut layout.graphemes {
+            g.left += gone
+            gone += set.spacing
+            g.right += gone
+        }
+        let shift: f64 = 0.0
+        for run in mut layout.runs {
+            for g in mut run.glyphs {
+                g.x += shift
+                shift += set.spacing
+            }
+        }
+        layout.width += gone
+    }
+    if words.contains("\t") {
+        let font = typeface.Font { family: set.family, size: set.size, weight: set.weight }
+        let stop = typeface.layout_line(mut fonts, " ", font, false).width * 8.0
+        set_tabs(mut layout, words, stop, typeface.layout_line(mut fonts, "0", font, false).width / 2.0)
+    }
+    SetLine { from, to, layout: move layout }
+}
+
+/// Moves what follows a tab to the next multiple of `stop` that is at least `least` away. Only where the text runs from left to right.
+priv fn set_tabs(mut layout: typeface.LineLayout, words: str, stop: f64, least: f64) {
+    if stop <= 0.0 || layout.graphemes.any({ g => g.is_rtl }) { return }
+    let shifts: Vec<(f64, f64)> = []
+    let shift: f64 = 0.0
+    for g in mut layout.graphemes {
+        let end = g.right
+        g.left += shift
+        if words[g.start..g.end] == "\t" {
+            shift = (((g.left + least) / stop + 0.001).floor() + 1.0) * stop - end
+            shifts.push((end, shift))
+        }
+        g.right = end + shift
+    }
+    for run in mut layout.runs {
+        for g in mut run.glyphs {
+            let by: f64 = 0.0
+            for (from, shift) in shifts { if g.x >= from - 0.001 { by = shift } }
+            g.x += by
+        }
+    }
+    layout.width += shift
+}
+
+/// The text on the lines it has itself.
+fn Shapes.plain(mut s: Shapes, mut fonts: typeface.Fonts, text: str, set: Setting) -> u32 {
+    let key = block_key(text, set, 0, 0.0)
+    if s.find(key) is .Some(at) { return at }
+    let lines: Vec<SetLine> = []
+    let from: u64 = 0
+    let bytes: [u8] = text
+    for i in 0..text.len() + 1 {
+        if i < text.len() && bytes[i] != '\n' { continue }
+        lines.push(set_line(mut fonts, text, from, i, set))
+        from = i + 1
+    }
+    s.add(key, set, move lines)
+}
+
+fn Shapes.widest(mut s: Shapes, mut fonts: typeface.Fonts, text: str, set: Setting) -> f64 {
+    let at = s.plain(mut fonts, text, set)
+    s.blocks[at.to_u64()].width
+}
+
+/// Tolerance for a text in a box that was sized for it.
+priv const SLACK: f64 = 0.01
+
+@inline
+fn Shapes.is_wider(s: Shapes, block: u32, width: f64) -> bool { s.blocks[block.to_u64()].width > width + SLACK }
+
+/// The text of block `plain` broken or shortened to a width.
+fn Shapes.fit(mut s: Shapes, mut fonts: typeface.Fonts, text: str, plain: u32, overflow: Overflow, width: f64) -> u32 {
+    let set = s.blocks[plain.to_u64()].setting
+    let key = block_key(text, set, match overflow { .Wrap => 1, .WrapAnywhere => 5, _ => 2 }, width)
+    if s.find(key) is .Some(at) { return at }
+    let lines: Vec<SetLine> = []
+    if overflow is .Wrap {
+        return s.add(key, set, wrap_lines(mut fonts, text, set, width))
+    }
+    if overflow is .WrapAnywhere { return s.add(key, set, fill_lines(mut fonts, text, set, width)) }
+    let mark = set_line(mut fonts, "\u{2026}", 0, 3, set).layout.width
+    for i in 0..s.blocks[plain.to_u64()].lines.len() {
+        let whole = s.blocks[plain.to_u64()].lines[i]
+        if whole.layout.width <= width + SLACK {
+            lines.push(whole.clone())
+            continue
+        }
+        let to = whole.from
+        let used: f64 = 0.0
+        for g in whole.layout.graphemes {
+            used += g.right - g.left
+            if used + mark > width { break }
+            to = whole.from + g.end
+        }
+        let cut = "${text[whole.from..to]}\u{2026}"
+        let line = set_line(mut fonts, cut, 0, cut.len(), set)
+        lines.push(SetLine { from: whole.from, to, layout: move line.layout })
+    }
+    s.add(key, set, move lines)
+}
+
+/// The lines a text takes in a width.
+priv fn wrap_lines(mut fonts: typeface.Fonts, text: str, set: Setting, width: f64) -> Vec<SetLine> {
+    if text.contains("\t") { return wrap_tabbed(mut fonts, text, set, width) }
+    let lines: Vec<SetLine> = []
+    let font = typeface.Font { family: set.family, size: set.size, weight: set.weight }
+    for line in typeface.get_wrapped_text_lines(mut fonts, text, font, std.num.max(width, 1.0)) {
+        lines.push(set_line(mut fonts, text, line.start, line.end, set))
+    }
+    if lines.is_empty() { lines.push(set_line(mut fonts, text, 0, 0, set)) }
+    lines
+}
+
+/// Lines that each take what fits, as `word-break: break-all`. Spaces at the end of a line stick out.
+priv fn fill_lines(mut fonts: typeface.Fonts, text: str, set: Setting, width: f64) -> Vec<SetLine> {
+    let whole = set_line(mut fonts, text, 0, text.len(), set)
+    let lines: Vec<SetLine> = []
+    let from: u64 = 0
+    let used: f64 = 0.0
+    for g in whole.layout.graphemes {
+        let w = g.right - g.left
+        if used + w > width + SLACK && used > 0.0 && text[g.start..g.end] != " " {
+            lines.push(set_line(mut fonts, text, from, g.start, set))
+            from = g.start
+            used = 0.0
+        }
+        used += w
+    }
+    lines.push(set_line(mut fonts, text, from, text.len(), set))
+    lines
+}
+
+/// The same for a text with tabs, whose width depends on where they are: breaks after spaces, or anywhere in a word
+/// that is too long.
+priv fn wrap_tabbed(mut fonts: typeface.Fonts, text: str, set: Setting, width: f64) -> Vec<SetLine> {
+    let lines: Vec<SetLine> = []
+    let from: u64 = 0
+    let bytes: [u8] = text
+    loop {
+        let end = from
+        while end < bytes.len() && bytes[end] != '\n' { end += 1 }
+        let line = set_line(mut fonts, text, from, end, set)
+        let next = end + 1
+        let after_space: Option<(u64, u64)> = .None
+        let words_end: u64 = 0
+        for g in line.layout.graphemes {
+            let is_blank = bytes[from + g.start] == ' ' || bytes[from + g.start] == '\t'
+            if !is_blank && words_end < g.start && g.start > 0 { after_space = .Some((words_end, g.start)) }
+            if !is_blank && g.right > width + SLACK && g.start > 0 {
+                let (to, start) = after_space ?? (g.start, g.start)
+                end = from + to
+                next = from + start
+                break
+            }
+            if !is_blank { words_end = g.end }
+        }
+        if next <= text.len() && next == end + 1 && (end == text.len() || bytes[end] == '\n') || end == text.len() { lines.push(move line) } else { lines.push(set_line(mut fonts, text, from, end, set)) }
+        if end >= text.len() { return lines }
+        from = next
+    }
+}
+
+@inline
+fn Shapes.height(s: Shapes, block: u32) -> f64 {
+    let b = s.blocks[block.to_u64()]
+    b.lines.len().to_f64() * b.setting.line
+}

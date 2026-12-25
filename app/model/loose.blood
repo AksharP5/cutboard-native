@@ -1,0 +1,256 @@
+/// Properties as a document may really hold them: missing, null, or of the wrong type. `restore_element.blood` decides
+/// what becomes of them with the same tests upstream's JavaScript makes.
+namespace model
+
+/// What `element.key` is to JavaScript.
+@derive(Copy, Eq)
+priv enum Given { Missing, Null, Falsy, Truthy }
+
+/// When a property falls back to its default: `??` or `||`.
+@derive(Copy, Eq)
+priv enum Fallback { Nullish, Falsy }
+
+/// The properties the element's document had, one bit per `KEY_*`. A constructed element has all of them.
+priv fn present_keys(e: Element) -> u64 {
+    let bits: u64 = 0
+    if e.keys.is_empty() {
+        for i in 0..KEY_COUNT {
+            if e.has_key(i.to_u8()) { bits = bits | 1 << i }
+        }
+        return bits
+    }
+    for key in e.keys {
+        if key != KEY_EXTRA { bits = bits | 1 << key.to_u64() }
+    }
+    bits
+}
+
+@inline priv fn of_number(x: f64) -> Given { if x == 0.0 || std.f64.is_nan(x) { .Falsy } else { .Truthy } }
+@inline priv fn of_text(s: str) -> Given { if s == "" { .Falsy } else { .Truthy } }
+@inline priv fn of_bool(b: bool) -> Given { if b { .Truthy } else { .Falsy } }
+@inline priv fn of_option<T>(v: Option<T>) -> Given { if v.is_some() { .Truthy } else { .Null } }
+priv fn of_opt_text(v: Option<str>) -> Given { if v is .Some(s) { of_text(s) } else { .Null } }
+
+priv fn of_opt_number(v: Option<f64>) -> Given {
+    match v {
+        .Some(x) => of_number(x)
+        .None => .Null
+    }
+}
+
+priv fn given(e: Element, present: u64, key: u8) -> Given {
+    if present >> key.to_u64() & 1 == 0 { return .Missing }
+    if e.raw_fields.len() > 0 {
+        if e.raw_field(key) is .Some(value) {
+            return if value.is_null() { .Null } else if is_falsy(value) { .Falsy } else { .Truthy }
+        }
+    }
+    match key {
+        KEY_ID => of_text(e.id)
+        KEY_X => of_number(e.x)
+        KEY_Y => of_number(e.y)
+        KEY_WIDTH => of_number(e.width)
+        KEY_HEIGHT => of_number(e.height)
+        KEY_ANGLE => of_number(e.angle)
+        KEY_STROKE_COLOR => of_text(e.stroke_color)
+        KEY_BACKGROUND_COLOR => of_text(e.background_color)
+        KEY_STROKE_WIDTH => of_number(e.stroke_width)
+        KEY_VERSION => of_number(e.version.to_f64())
+        KEY_FRAME_ID => of_opt_text(e.frame_id)
+        KEY_INDEX => of_opt_text(e.index)
+        KEY_ROUNDNESS => of_option(e.roundness)
+        KEY_IS_DELETED => of_bool(e.is_deleted)
+        KEY_BOUND_ELEMENTS => of_option(e.bound_elements)
+        KEY_CREATED => of_opt_number(e.created)
+        KEY_LINK => of_opt_text(e.link)
+        KEY_CUSTOM_DATA => of_option(e.custom_data)
+        KEY_BASE_HEIGHT => of_number(e.base_height)
+        KEY_ARC => of_option(e.arc)
+        KEY_FILE_ID => of_opt_text(e.file_id)
+        KEY_CROP => of_option(e.crop)
+        KEY_NAME => of_opt_text(e.name)
+        KEY_TEXT => of_text(e.text)
+        KEY_ORIGINAL_TEXT => of_text(e.original_text)
+        KEY_FONT_SIZE => of_number(e.font_size)
+        KEY_BASE_FONT_SIZE => of_opt_number(e.base_font_size)
+        KEY_CONTAINER_ID => of_opt_text(e.container_id)
+        KEY_LINE_HEIGHT => of_number(e.line_height)
+        KEY_LABEL_POSITION => of_opt_number(e.label_position)
+        KEY_START_BINDING => of_option(e.start_binding)
+        KEY_END_BINDING => of_option(e.end_binding)
+        KEY_START_ARROWHEAD => of_option(e.start_arrowhead)
+        KEY_END_ARROWHEAD => of_option(e.end_arrowhead)
+        KEY_POLYGON => of_bool(e.polygon)
+        KEY_ELBOWED => of_bool(e.elbowed)
+        KEY_FIXED_SEGMENTS => of_option(e.fixed_segments)
+        _ => .Truthy
+    }
+}
+
+/// Forgets the document's own JSON for `key`.
+priv fn drop_raw(mut e: Element, key: u8) {
+    if e.raw_fields.len() > 0 { e.raw_fields.retain { raw => raw.key != key } }
+}
+
+/// Gives the element the property if its document lacked it, after all others.
+priv fn add_key(mut e: Element, key: u8) {
+    if e.keys.len() > 0 && !e.keys.contains(key) { e.keys.push(key) }
+}
+
+/// Whether the property needs its default. It then has a place in the document and only the typed field counts.
+priv fn lacks(mut e: Element, present: u64, key: u8, rule: Fallback) -> bool {
+    let needs = match given(e, present, key) {
+        .Missing => {
+            add_key(mut e, key)
+            true
+        }
+        .Null => true
+        .Falsy => rule is .Falsy
+        .Truthy => false
+    }
+    if needs { drop_raw(mut e, key) }
+    needs
+}
+
+/// Removes an unknown property, returning its value.
+priv fn take_extra(mut e: Element, name: str) -> Option<std.json.Value> {
+    for at in 0..e.extra.len() {
+        if e.extra[at].key != name { continue }
+        let nth: u64 = 0
+        for i in 0..e.keys.len() {
+            if e.keys[i] != KEY_EXTRA { continue }
+            if nth == at {
+                let _ = e.keys.remove(i) ?? KEY_EXTRA
+                break
+            }
+            nth += 1
+        }
+        let removed = e.extra.remove(at) ?? { return .None }
+        return .Some(removed.value.clone())
+    }
+    .None
+}
+
+priv fn extra_value(e: Element, name: str) -> Option<view std.json.Value> {
+    for i in 0..e.extra.len() {
+        if e.extra[i].key == name { return .Some(e.extra[i].value) }
+    }
+    .None
+}
+
+/// `isFiniteNumber`.
+priv fn finite_number(v: Option<view std.json.Value>) -> Option<f64> {
+    if v is .Some(value) {
+        if value is .Number { value: digits } {
+            let x = js_parse_number(digits.text)
+            if std.f64.is_finite(x) { return .Some(x) }
+        }
+    }
+    .None
+}
+
+/// `isValidPoint`: exactly two finite numbers.
+priv fn point_value(v: Option<view std.json.Value>) -> Option<geo.Point> {
+    let .Some(value) = v else { return .None }
+    if !value.is_array() || value.len() != 2 { return .None }
+    let .Some(x) = finite_number(value.at_view(0)) else { return .None }
+    let .Some(y) = finite_number(value.at_view(1)) else { return .None }
+    .Some(geo.Point { x, y })
+}
+
+priv fn text_value(v: Option<view std.json.Value>) -> Option<str> {
+    if v is .Some(value) { value.as_str() } else { .None }
+}
+
+/// What the typed field can make of JSON that `ElementReader` does not take as it stands: the same properties in
+/// another order, or with unknown ones among them, and JavaScript's idea of truth. The JSON itself stays in `raw_fields`.
+priv fn interpret_raw(mut e: Element, key: u8, v: std.json.Value) {
+    match key {
+        KEY_IS_DELETED => { e.is_deleted = !is_falsy(v) }
+        KEY_LOCKED => { e.locked = !is_falsy(v) }
+        KEY_AUTO_RESIZE => { e.auto_resize = !is_falsy(v) }
+        KEY_POLYGON => { e.polygon = !is_falsy(v) }
+        KEY_ELBOWED => { e.elbowed = !is_falsy(v) }
+        KEY_SIMULATE_PRESSURE => { e.simulate_pressure = !is_falsy(v) }
+        KEY_START_BINDING => { e.start_binding = binding_value(v) }
+        KEY_END_BINDING => { e.end_binding = binding_value(v) }
+        KEY_BOUND_ELEMENTS if v.is_array() => {
+            let items: Vec<BoundElement> = []
+            for i in 0..v.len() {
+                let .Some(entry) = v.at_view(i) else { continue }
+                let .Some(id) = text_value(entry.get_view("id")) else { continue }
+                let .Some(ty) = BoundType.parse(text_value(entry.get_view("type")) ?? "") else { continue }
+                items.push(BoundElement { id: move id, ty })
+            }
+            e.bound_elements = .Some(move items)
+        }
+        KEY_FIXED_SEGMENTS if v.is_array() => {
+            let items: Vec<FixedSegment> = []
+            for i in 0..v.len() {
+                let .Some(entry) = v.at_view(i) else { return }
+                let .Some(start) = point_value(entry.get_view("start")) else { return }
+                let .Some(end) = point_value(entry.get_view("end")) else { return }
+                let .Some(index) = entry.get_view("index") else { return }
+                items.push(FixedSegment { start, end, index: index.as_u64() ?? { return } })
+            }
+            e.fixed_segments = .Some(move items)
+        }
+        KEY_ROUNDNESS => {
+            let ty = finite_number(v.get_view("type")) ?? 0.0
+            if ty == 1.0 || ty == 2.0 || ty == 3.0 {
+                e.roundness = .Some(Roundness { ty: ty.to_u8(), value: finite_number(v.get_view("value")) })
+            }
+        }
+        KEY_ARC => {
+            let .Some(start) = finite_number(v.get_view("start")) else { return }
+            let .Some(sweep) = finite_number(v.get_view("sweep")) else { return }
+            e.arc = .Some(EllipseArc { start, sweep })
+        }
+        KEY_CROP => {
+            e.crop = .Some(ImageCrop {
+                x: finite_number(v.get_view("x")) ?? { return },
+                y: finite_number(v.get_view("y")) ?? { return },
+                width: finite_number(v.get_view("width")) ?? { return },
+                height: finite_number(v.get_view("height")) ?? { return },
+                natural_width: finite_number(v.get_view("naturalWidth")) ?? { return },
+                natural_height: finite_number(v.get_view("naturalHeight")) ?? { return },
+            })
+        }
+        KEY_STROKE_OPTIONS => {
+            e.stroke_variability = StrokeVariability.parse(text_value(v.get_view("variability")) ?? "") ?? .Variable
+            e.streamline = finite_number(v.get_view("streamline")) ?? DEFAULT_STROKE_STREAMLINE
+        }
+        _ => {}
+    }
+}
+
+/// A binding that has all of today's properties, whatever else it has.
+priv fn binding_value(v: std.json.Value) -> Option<Binding> {
+    let .Some(element_id) = text_value(v.get_view("elementId")) else { return .None }
+    let .Some(fixed_point) = point_value(v.get_view("fixedPoint")) else { return .None }
+    let .Some(mode) = BindMode.parse(text_value(v.get_view("mode")) ?? "") else { return .None }
+    .Some(Binding { element_id: move element_id, fixed_point, mode })
+}
+
+/// Makes `value` the property's JSON, and the typed field what it can of it.
+priv fn set_raw(mut e: Element, key: u8, move value: std.json.Value) {
+    drop_raw(mut e, key)
+    if !value.is_null() { interpret_raw(mut e, key, value) }
+    let typed = e.field_json(key)
+    e.raw_fields.push(RawField { key, value: move value, typed: move typed })
+}
+
+test "nested properties are read in any order and written back as they were" {
+    let text = "{\n  \"type\": \"image\",\n  \"crop\": {\n    \"width\": 3,\n    \"height\": 4,\n    \"x\": 1,\n    \"y\": 2,\n    \"naturalWidth\": 5,\n    \"naturalHeight\": 6,\n    \"note\": \"kept\"\n  }\n}"
+    let e = read_element(text)?
+    assert e.crop is .Some(_)
+    assert (e.crop ?? { return }).width == 3.0
+    let out = std.bytes.Bytes.new()
+    let w = ElementWriter.new()
+    w.push(mut out, e, 0)
+    assert out.to_str()? == text
+    e.crop = .None
+    out.clear()
+    w.push(mut out, e, 0)
+    assert !out.to_str()?.contains("note")
+}

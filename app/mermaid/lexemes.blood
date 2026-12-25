@@ -1,0 +1,235 @@
+/// The tokenizer and reader of the diagram types that Mermaid defines with Langium grammars. Port of Pele's `diagrams/common/tokens.ts`.
+namespace mermaid
+
+/// A type of token. Types are tried in order and the first that matches wins.
+struct Terminal {
+    name: str
+    /// A regular expression, or the text itself when `literal`.
+    pattern: str
+    literal: bool = false
+    /// Read and dropped.
+    hidden: bool = false
+    /// Every ASCII character a match can start with, empty when that isn't known. The type isn't tried at any other.
+    first: str = ""
+    /// The start of a construct that needs a closer. When this matches but the whole pattern doesn't, nothing further on closes it.
+    opener: str = ""
+    /// The names of later types, of which the first that matches more text takes the token.
+    longer: str = ""
+    /// What matches instead right after a token of the type `after`.
+    after: str = ""
+    after_pattern: str = ""
+}
+
+const RE_ACC_DESCR: str = "[\\t ]*accDescr(?:[\\t ]*:([^\\n\\r]*?(?=%%)|[^\\n\\r]*)|\\s*\\{([^}]*)\\})"
+
+priv fn terminal(name: str, pattern: str, first: str = "") -> Terminal { Terminal { name: name[..].clone(), pattern: pattern[..].clone(), first: first[..].clone() } }
+
+priv fn hidden_terminal(name: str, pattern: str, first: str, opener: str = "") -> Terminal {
+    Terminal { name: name[..].clone(), pattern: pattern[..].clone(), first: first[..].clone(), hidden: true, opener: opener[..].clone() }
+}
+
+/// Punctuation, or a word that another word may start with.
+priv fn literal_terminal(text: str, longer: str = "") -> Terminal {
+    Terminal { name: text[..].clone(), pattern: text[..].clone(), literal: true, longer: longer[..].clone() }
+}
+
+/// A keyword, which ends only at white space, a comment or the end of the text.
+priv fn keyword_terminal(word: str, longer: str = "") -> Terminal {
+    Terminal { name: word[..].clone(), pattern: "$word(?:(?=%%)|(?!\\S))", first: word[..1].clone(), longer: longer[..].clone() }
+}
+
+/// `name_rest` is what goes on with a name, so that `title` doesn't split longer names.
+priv fn title_terminal(name_rest: str = "") -> Terminal {
+    terminal("TITLE", "[\\t ]*title(?:[\\t ][^\\n\\r]*?(?=%%)|[\\t ][^\\n\\r]*|${if name_rest.is_empty() { "" } else { "(?!$name_rest)" }})", "\t t")
+}
+
+priv fn acc_terminals(descr: str = "ACC_DESCR") -> Vec<Terminal> {
+    [terminal(descr, RE_ACC_DESCR, "\t a"), terminal("ACC_TITLE", "[\\t ]*accTitle[\\t ]*:(?:[^\\n\\r]*?(?=%%)|[^\\n\\r]*)", "\t a")]
+}
+
+priv fn string_terminal() -> Terminal { terminal("STRING", "\"([^\"\\\\]|\\\\.)*\"|'([^'\\\\]|\\\\.)*'", "\"'") }
+priv fn newline_terminal() -> Terminal { terminal("NEWLINE", "\\r?\\n", "\r\n") }
+
+/// White space, front matter, directives and comments.
+priv fn hidden_terminals() -> Vec<Terminal> {
+    [
+        hidden_terminal("WHITESPACE", "[\\t ]+", "\t "), hidden_terminal("YAML", "---[\\t ]*\\r?\\n(?:[\\S\\s]*?\\r?\\n)?---(?:\\r?\\n|(?!\\S))", "-", "---[\\t ]*\\r?\\n")
+        hidden_terminal("DIRECTIVE", "[\\t ]*%%\\{[\\S\\s]*?\\}%%(?:\\r?\\n|(?!\\S))", "\t %", "[\\t ]*%%\\{"), hidden_terminal("SINGLE_LINE_COMMENT", "[\\t ]*%%[^\\n\\r]*", "\t %")
+    ]
+}
+
+struct Lexeme { name: str, start: u64, end: u64 }
+
+/// The terminals of a grammar with their patterns compiled.
+struct Lexer { terminals: Vec<Terminal>, patterns: Vec<Rx> = [], after: Vec<Rx> = [], openers: Vec<Rx> = [], longer: Vec<Vec<u64>> = [], dead: Vec<bool> = [] }
+
+fn Lexer.of(move terminals: Vec<Terminal>) -> Lexer {
+    let l = Lexer { terminals }
+    for t in l.terminals.clone() {
+        l.patterns.push(rx(if t.literal { "" } else { t.pattern[..] }))
+        l.after.push(rx(t.after_pattern))
+        l.openers.push(rx(t.opener))
+        l.dead.push(false)
+        let longer: Vec<u64> = []
+        if !t.longer.is_empty() { for name in split(t.longer, " ") { for k in 0..l.terminals.len() { if l.terminals[k].name == name { longer.push(k) } } } }
+        l.longer.push(longer)
+    }
+    l
+}
+
+/// Where a match of terminal `k` at `p` ends, or `p` without one.
+fn Lexer.end(mut l: Lexer, k: u64, src: str, p: u64, previous: str) -> u64 {
+    if l.dead[k] { return p }
+    let t = l.terminals[k]
+    if t.literal { return if starts_at(src, t.pattern, p) { p + t.pattern.len() } else { p } }
+    let e = if !t.after.is_empty() && t.after == previous { l.after[k].end_at(src, p) } else { l.patterns[k].end_at(src, p) }
+    if e >= 0 { return e.to_u64() }
+    if !t.opener.is_empty() && l.openers[k].end_at(src, p) >= 0 { l.dead[k] = true }
+    p
+}
+
+/// The token at `p`, or none when no terminal matches there.
+fn Lexer.next(mut l: Lexer, src: str, p: u64, previous: str) -> Option<(u64, u64)> {
+    let c = at(src, p)
+    for k in 0..l.terminals.len() {
+        if c < 128 && !l.terminals[k].first.is_empty() && !has_byte(l.terminals[k].first, c) { continue }
+        let end = l.end(k, src, p, previous)
+        if end <= p { continue }
+        for longer in l.longer[k].clone() {
+            let further = l.end(longer, src, p, previous)
+            if further > end { return .Some((longer, further)) }
+        }
+        return .Some((k, end))
+    }
+    .None
+}
+
+/// Reads tokens for a parser written by hand, with Langium's messages. The last token, of no name, is the end of the text.
+struct Lexemes { src: str, list: Vec<Lexeme>, i: u64 = 0 }
+
+priv fn read_lexemes(src: str, move terminals: Vec<Terminal>) -> Lexemes fails { Fault } {
+    let l = Lexer.of(move terminals)
+    let out: Vec<Lexeme> = []
+    let p: u64 = 0
+    let previous = ""
+    while p < src.len() {
+        let found = l.next(src, p, previous)
+        let .Some((k, end)) = found else { fail lexical_fault(p) }
+        if !l.terminals[k].hidden {
+            previous = l.terminals[k].name.clone()
+            out.push(Lexeme { name: previous.clone(), start: p, end })
+        }
+        p = end
+    }
+    out.push(Lexeme { name: "", start: src.len(), end: src.len() })
+    Lexemes { src: src[..].clone(), list: out }
+}
+
+fn Lexemes.name(r: Lexemes, ahead: u64 = 0) -> str { if r.i + ahead < r.list.len() { r.list[r.i + ahead].name.clone() } else { "" } }
+
+fn Lexemes.sees(r: Lexemes, name: str) -> bool { r.list[r.i].name == name }
+
+fn Lexemes.done(r: Lexemes) -> bool { r.i + 1 >= r.list.len() }
+
+fn Lexemes.text(r: Lexemes) -> str { r.src[r.list[r.i].start..r.list[r.i].end].clone() }
+
+fn Lexemes.take(mut r: Lexemes) -> str {
+    r.i += 1
+    r.src[r.list[r.i - 1].start..r.list[r.i - 1].end].clone()
+}
+
+fn Lexemes.eat(mut r: Lexemes, name: str) -> bool {
+    if !r.sees(name) { return false }
+    r.i += 1
+    true
+}
+
+fn Lexemes.expect(mut r: Lexemes, name: str) -> str fails { Fault } {
+    if !r.sees(name) { fail r.wrong("token of type '$name'") }
+    r.take()
+}
+
+fn Lexemes.wrong(r: Lexemes, expected: str) -> Fault {
+    let place = r.list[r.i].start
+    if !r.done() { return syntax_fault(place, "Expecting $expected but found `${r.text()}`.") }
+    // An error at the end is put after the last token, before line breaks.
+    let k = r.i
+    while k > 0 && is_blank_text(r.src[r.list[k - 1].start..r.list[k - 1].end]) { k -= 1 }
+    if k > 0 { place = r.list[k - 1].end }
+    syntax_fault(place, "Expecting $expected but found end of input.")
+}
+
+fn Lexemes.newlines(mut r: Lexemes) { while r.sees("NEWLINE") { r.i += 1 } }
+
+fn Lexemes.end_of_line(mut r: Lexemes) fails { Fault } {
+    if r.done() { return }
+    if !r.sees("NEWLINE") { fail r.wrong("a line break or the end of input") }
+    r.newlines()
+}
+
+/// A title and texts for screen readers.
+@derive(Default)
+struct Heading { title: str = "", acc: Accessible = Accessible {} }
+
+/// The title in the text or else the one of the front matter.
+fn Heading.or(h: Heading, title: str) -> Heading { Heading { title: color_or(h.title, title), acc: h.acc.clone() } }
+
+/// Takes a title or a text for screen readers, without the line break after it; false when neither is here.
+fn Lexemes.heading(mut r: Lexemes, mut h: Heading) -> bool {
+    match r.name() {
+        "TITLE" => h.title = title_value(r.take())
+        "ACC_TITLE" => h.acc.title = trim_start(acc_title_value(r.take()))
+        "ACC_DESCR" => {
+            let text = acc_descr_value(r.take())
+            set_accessible_descr(mut h.acc, text)
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Trims a text and makes one space of several.
+priv fn single_spaced(text: str) -> str { rx("[\\t ]{2,}").replace_all(trim(text), " ") }
+
+priv fn first_group(pattern: str, text: str) -> str { if rx(pattern).find(text) is .Some(m) { m.text(text, 1) } else { "" } }
+
+priv fn title_value(text: str) -> str { single_spaced(first_group("title([\\t ][^\\n\\r]*|)", text)) }
+
+priv fn acc_title_value(text: str) -> str { single_spaced(first_group("accTitle[\\t ]*:([^\\n\\r]*)", text)) }
+
+priv fn acc_descr_value(text: str) -> str {
+    let found = rx("accDescr(?:[\\t ]*:([^\\n\\r]*)|\\s*\\{([^}]*)\\})").find(text)
+    let .Some(m) = found else { return "" }
+    if m.has(1) { return single_spaced(m.text(text, 1)) }
+    let out = rx("^\\s*", "m").replace_all(m.text(text, 2), "")
+    out = rx("\\s+$$", "m").replace_all(out, "")
+    rx("[\\n\\r]{2,}").replace_all(rx("[\\t ]{2,}").replace_all(out, " "), "\n")
+}
+
+/// A quoted text without its quotes and backslashes.
+priv fn string_value(text: str) -> str {
+    let inner = text[1..text.len() - 1]
+    if !inner.contains("\\") { return inner.clone() }
+    let out: Vec<u8> = []
+    let b: [u8] = inner
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' && i + 1 < b.len() {
+            i += 1
+            c = match b[i] {
+                'b' => 8
+                'f' => 12
+                'n' => 10
+                'r' => 13
+                't' => 9
+                'v' => 11
+                '0' => 0
+                _ => b[i]
+            }
+        }
+        out.push(c)
+        i += 1
+    }
+    std.bytes.to_str(out) ?? ""
+}

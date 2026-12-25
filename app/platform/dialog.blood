@@ -1,0 +1,183 @@
+/// The system's file dialogs and message boxes.
+namespace platform
+
+/// A file type to offer: `name` is shown, `extensions` have no dot. `*` alone accepts everything.
+pub struct Filter { pub name: str, pub extensions: Vec<str> }
+
+pub struct FileDialog {
+    pub title: str = ""
+    pub filters: Vec<Filter> = []
+    /// The folder to start in, or for a save the full path to propose.
+    pub location: str = ""
+    /// Open several files at once.
+    pub many: bool = false
+}
+
+/// Asks for files to open. The answer comes later as `Event.Dialog` with this id.
+pub fn App.open_files(mut app: App, window: Window, dialog: FileDialog) -> u32 needs { Sdl } { show_dialog(mut app, 0, window, dialog) }
+
+/// Asks where to save. The system asks before replacing a file.
+pub fn App.save_file(mut app: App, window: Window, dialog: FileDialog) -> u32 needs { Sdl } { show_dialog(mut app, 1, window, dialog) }
+
+pub fn App.pick_folder(mut app: App, window: Window, dialog: FileDialog) -> u32 needs { Sdl } { show_dialog(mut app, 2, window, dialog) }
+
+priv fn show_dialog(mut app: App, kind: i32, window: Window, dialog: FileDialog) -> u32 needs { Sdl } {
+    let id = app.next_dialog
+    app.next_dialog += 1
+    app.open_dialogs += 1
+    // The filters outlive this call: SDL reads them until the dialog closes. The reply frees them.
+    let filters = pack_filters(dialog.filters)
+    let props = Sdl.create_properties()
+    let _ = Sdl.set_pointer_property(props, c"SDL.filedialog.window", window.handle)
+    let _ = Sdl.set_boolean_property(props, c"SDL.filedialog.many", dialog.many)
+    if !dialog.filters.is_empty() {
+        let _ = Sdl.set_pointer_property(props, c"SDL.filedialog.filters", filters + DIALOG_HEAD)
+        let _ = Sdl.set_number_property(props, c"SDL.filedialog.nfilters", dialog.filters.len().to_i64())
+    }
+    provide { std.mem.Arena } {
+        if !dialog.title.is_empty() { let _ = Sdl.set_string_property(props, c"SDL.filedialog.title", c_str(dialog.title)) }
+        if !dialog.location.is_empty() { let _ = Sdl.set_string_property(props, c"SDL.filedialog.location", c_str(start_location(kind, dialog.location))) }
+    }
+    let head = std.bytes.Bytes.new()
+    head.push_u32_le(app.user_event + DIALOG_DONE)
+    head.push_u32_le(id)
+    let _ = Sdl.write_mem(filters, head, std.ffi.CSize.from_u64(DIALOG_HEAD))
+    Sdl.show_file_dialog(kind, Sdl.dialog_done_hook(), filters, props)
+    Sdl.destroy_properties(props)
+    id
+}
+
+/// SDL takes a location without a final separator for a file, and would start an open dialog in the folder above.
+priv fn start_location(kind: i32, location: str) -> str {
+    if kind != 0 || location.ends_with("/") || location.ends_with("\\") { location.clone() } else { "$location/" }
+}
+
+/// Event type and dialog id, before the filter table.
+priv const DIALOG_HEAD: u64 = 8
+
+/// One SDL allocation: the head, `SDL_DialogFileFilter { name, pattern }` pairs, then their strings.
+priv fn pack_filters(filters: [Filter]) -> u64 needs { Sdl } {
+    let strings = std.bytes.Bytes.new()
+    let offsets: Vec<u64> = []
+    for f in filters {
+        offsets.push(strings.len())
+        strings.push_str(f.name)
+        strings.push_byte(0)
+        offsets.push(strings.len())
+        strings.push_str(std.text.join(f.extensions, ";"))
+        strings.push_byte(0)
+    }
+    let table = offsets.len() * 8
+    let at = Sdl.malloc(std.ffi.CSize.from_u64(DIALOG_HEAD + table + strings.len()))
+    let pointers = std.bytes.Bytes.new()
+    for o in offsets { pointers.push_u64_le(at + DIALOG_HEAD + table + o) }
+    let _ = Sdl.write_mem(at + DIALOG_HEAD, pointers, std.ffi.CSize.from_u64(table))
+    let _ = Sdl.write_mem(at + DIALOG_HEAD + table, strings, std.ffi.CSize.from_u64(strings.len()))
+    at
+}
+
+/// SDL's reply, on whichever thread it used. Copies the paths into one SDL allocation and queues it, without touching Blood's heap.
+/// The event carries: `code` the filter, `data1` NUL-ended paths or an error message, `data2` their length, `reserved` 1 for an error.
+@c_fn("platform_dialog_done")
+priv fn dialog_done(userdata: u64, files: u64, filter: i32) needs { Sdl } {
+    let head: [u64; 1] = [0]
+    let _ = Sdl.read_words(mut head, userdata, std.ffi.CSize.from_u64(DIALOG_HEAD))
+    let failed = files == 0
+    let total: u64 = 0
+    let source = if failed { Sdl.get_error().as_ptr() } else { 0 }
+    if failed {
+        total = Sdl.strlen(source).to_u64() + 1
+    } else {
+        let i: u64 = 0
+        while c_word(files + i * 8) != 0 {
+            total += Sdl.strlen(c_word(files + i * 8)).to_u64() + 1
+            i += 1
+        }
+    }
+    let blob = Sdl.malloc(std.ffi.CSize.from_u64(total + 1))
+    if failed {
+        let _ = Sdl.copy_mem(blob, source, std.ffi.CSize.from_u64(total))
+    } else {
+        let at = blob
+        let i: u64 = 0
+        while c_word(files + i * 8) != 0 {
+            let path = c_word(files + i * 8)
+            let size = Sdl.strlen(path).to_u64() + 1
+            let _ = Sdl.copy_mem(at, path, std.ffi.CSize.from_u64(size))
+            at += size
+            i += 1
+        }
+    }
+    Sdl.free(userdata)
+    let e: [u64; 16] = [0; 16]
+    e[0] = (head[0] & 0xffff_ffff) | (if failed { 1u64 << 32 } else { 0 })
+    e[2] = head[0] >> 32 | filter.to_u32().to_u64() << 32
+    e[3] = blob
+    e[4] = total
+    let _ = Sdl.push_event(e)
+}
+
+priv fn c_word(at: u64) -> u64 needs { Sdl } {
+    let word: [u64; 1] = [0]
+    let _ = Sdl.read_words(mut word, at, std.ffi.CSize.from_u64(8))
+    word[0]
+}
+
+priv fn take_dialog(raw: [u64]) -> DialogResult needs { Sdl } {
+    let id = raw_u32(raw, 16)
+    let filter = raw_i32(raw, 20)
+    let failed = raw_u32(raw, 4) == 1
+    let bytes = read_bytes(raw[3], raw[4])
+    Sdl.free(raw[3])
+    let texts: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] != 0 { continue }
+        if i > start { texts.push(std.text.from_utf8_lossy(bytes.view_of()[start..i])) }
+        start = i + 1
+    }
+    if failed {
+        return DialogResult { id, paths: [], filter: .None, error: .Some(if texts.is_empty() { "unknown error" } else { texts[0].clone() }) }
+    }
+    DialogResult { id, paths: texts, filter: if filter < 0 { .None } else { .Some(filter.to_u64()) }, error: .None }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Severity { Info, Warning, Error }
+
+/// Shows a message and waits for an answer. `buttons` run left to right; Enter picks the first and Escape the last.
+/// Returns the index of the chosen button, or `None` when the box was closed.
+pub fn message_box(window: Option<view Window>, severity: Severity, title: str, message: str, buttons: [str]) -> Option<u64> needs { Sdl } fails { Error } {
+    assert !buttons.is_empty()
+    let parent = match window {
+        .Some(w) => w.handle
+        .None => 0
+    }
+    let level: u64 = match severity {
+        .Error => 0x10
+        .Warning => 0x20
+        .Info => 0x40
+    }
+    let left_to_right: u64 = 0x80
+    provide { std.mem.Arena } {
+        // SDL_MessageBoxButtonData: flags, buttonID, text.
+        let rows: Vec<u64> = []
+        for i in 0..buttons.len() {
+            let enter: u64 = if i == 0 { 1 } else { 0 }
+            let escape: u64 = if i == buttons.len() - 1 { 2 } else { 0 }
+            rows.push(enter | escape | i << 32)
+            rows.push(c_str(buttons[i]).as_ptr())
+        }
+        let size = rows.len() * 8
+        let table = Sdl.malloc(std.ffi.CSize.from_u64(size))
+        defer Sdl.free(table)
+        let bytes = std.bytes.Bytes.new()
+        for word in rows { bytes.push_u64_le(word) }
+        let _ = Sdl.write_mem(table, bytes, std.ffi.CSize.from_u64(size))
+        // SDL_MessageBoxData: flags, window, title, message, numbuttons, buttons, colorScheme.
+        let data: [u64; 7] = [level | left_to_right, parent, c_str(title).as_ptr(), c_str(message).as_ptr(), buttons.len(), table, 0]
+        let chosen: i32 = -1
+        if !Sdl.show_message_box(data, mut chosen) { fail sdl_error("show a message") }
+        if chosen < 0 { .None } else { .Some(chosen.to_u64()) }
+    }
+}

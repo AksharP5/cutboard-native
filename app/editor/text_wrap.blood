@@ -1,0 +1,223 @@
+/// Wrapping the selection in what fits it, and taking that back. Port of `components/App.wrap.ts`.
+namespace editor
+
+/// What the last toggle did, to take it back while the selection it left stands.
+priv struct WrapMemory {
+    selected: Set<str>
+    /// The containers it wrapped texts in, or brought back.
+    created: Set<str> = Set.new()
+    unwrapped: Vec<UnwrappedContainer> = []
+}
+
+/// `UnwrappedContainer`: how a text sat in the container it was freed from.
+priv struct UnwrappedContainer {
+    container: str
+    text: str
+    /// The container was deleted, since wrapping had made it.
+    is_removed: bool
+    base_font_size: Option<f64>
+    label_position: Option<f64>
+    auto_resize: bool
+    /// The text as it was freed, to tell where it went since and whether its size changed.
+    at: geo.Point
+    font_size: f64
+    /// The arrows bound to a deleted container, as they were bound.
+    arrows: Vec<UnwrappedArrow>
+}
+
+priv struct UnwrappedArrow { id: str, start: Option<model.Binding>, end: Option<model.Binding> }
+
+/// The selection changed since the last toggle, so there is nothing to take back.
+priv fn forget_wrap(mut e: Editor) {
+    if e.text_editor.last_wrap is .Some(last) {
+        if last.selected != e.state.selected_element_ids { e.text_editor.last_wrap = .None }
+    }
+}
+
+/// `toggle`. In this order: a text and a container without a label are bound to each other, free texts get containers,
+/// labels are freed, a frame is removed, and anything else gets a frame around it.
+priv fn toggle_wrap(mut e: Editor) -> ActionResult {
+    forget_wrap(mut e)
+    let created: Set<str> = Set.new()
+    if std.mem.take(mut e.text_editor.last_wrap) is .Some(last) {
+        if last.unwrapped.len() > 0 && rewrap(mut e, last.unwrapped) { return .Done(.Immediately) }
+        created = move last.created
+    }
+    let selected = [i for i in e.selection() if !e.scene.elements[i].is_bound_to_container()]
+    let texts = [i for i in selected if e.scene.elements[i].ty is .Text]
+    let labelled = [i for i in selected if has_label(e.scene.elements[i])]
+
+    if selected.len() == 2 && texts.len() == 1 {
+        let container = if selected[0] == texts[0] { selected[1] } else { selected[0] }
+        if e.scene.elements[container].is_text_bindable_container() && !has_label(e.scene.elements[container]) {
+            bind_text_to_container(mut e, texts[0], container)
+            return .Done(.Immediately)
+        }
+    }
+    if texts.len() > 0 && texts.len() + labelled.len() == selected.len() {
+        let ids = [e.scene.elements[i].id.clone() for i in labelled]
+        let made = wrap_texts_in_containers(mut e, texts)
+        e.state.selected_element_ids = made.clone()
+        for id in move ids { e.state.selected_element_ids.insert(move id) }
+        e.text_editor.last_wrap = .Some(WrapMemory { selected: e.state.selected_element_ids.clone(), created: move made })
+        return .Done(.Immediately)
+    }
+    if labelled.len() == selected.len() {
+        unwrap_containers(mut e, labelled, created)
+        return .Done(.Immediately)
+    }
+    let frames = [i for i in selected if e.scene.elements[i].is_frame_like()]
+    if frames.len() > 0 {
+        let id = e.scene.elements[frames[0]].id
+        let is_whole = frames.len() == 1 && selected.all({ i => i == frames[0] || is_id(e.scene.elements[i].frame_id, id) })
+        if !is_whole { return .Nothing }
+    }
+    action_group(mut e, .Do(.WrapSelectionInFrame))
+}
+
+/// `hasBoundTextElement`.
+/// `unwrap`: frees the labels. The containers stay selected along with them, except for the `created` ones: those are
+/// deleted, and their arrows go to the text.
+priv fn unwrap_containers(mut e: Editor, containers: [u64], created: Set<str>) {
+    let freed: Vec<u64> = []
+    let removed: Vec<u64> = []
+    let unwrapped: Vec<UnwrappedContainer> = []
+    for c in containers {
+        let .Some(t) = e.label_position(c) else { continue }
+        let is_removed = created.contains(e.scene.elements[c].id)
+        let arrows: Vec<UnwrappedArrow> = []
+        if is_removed && e.scene.elements[c].bound_elements is .Some(bound) {
+            for b in bound {
+                let .Some(a) = e.find(.Some(b.id.clone())) else { continue }
+                let x = e.scene.elements[a]
+                if x.ty is .Arrow { arrows.push(UnwrappedArrow { id: x.id.clone(), start: x.start_binding.clone(), end: x.end_binding.clone() }) }
+            }
+        }
+        let text = e.scene.elements[t]
+        let entry = UnwrappedContainer {
+            container: e.scene.elements[c].id.clone()
+            text: text.id.clone()
+            is_removed
+            base_font_size: text.base_font_size
+            label_position: text.label_position
+            auto_resize: text.auto_resize
+            at: geo.Point.ZERO
+            font_size: text.font_size
+            arrows: move arrows
+        }
+        unbind_text_from_container(mut e, c, t)
+        entry.at = geo.pt(e.scene.elements[t].x, e.scene.elements[t].y)
+        if is_removed {
+            remove_container(mut e, c, t, entry)
+            removed.push(c)
+        } else {
+            freed.push(c)
+        }
+        freed.push(t)
+        unwrapped.push(move entry)
+    }
+    shape.fix_bindings_after_deletion(mut e.scene, removed)
+    show_selected(mut e, freed)
+    e.text_editor.last_wrap = .Some(WrapMemory { selected: e.state.selected_element_ids.clone(), unwrapped: move unwrapped })
+}
+
+/// Deletes a container that wrapping made. What pointed to it points to the text then.
+priv fn remove_container(mut e: Editor, container: u64, text: u64, entry: UnwrappedContainer) {
+    if entry.arrows.len() > 0 {
+        let bound = e.scene.elements[text].bound_elements.clone() ?? []
+        for arrow in entry.arrows {
+            let .Some(a) = e.scene.position(arrow.id) else { continue }
+            let start = moved_binding(arrow.start, entry.container, entry.text)
+            let end = moved_binding(arrow.end, entry.container, entry.text)
+            let _ = e.scene.mutate(a, model.ElementUpdate { start_binding: .Some(move start), end_binding: .Some(move end) })
+            bound.push(model.BoundElement { ty: .Arrow, id: arrow.id.clone() })
+        }
+        let _ = e.scene.mutate(text, model.ElementUpdate { bound_elements: .Some(.Some(move bound)) })
+    }
+    let update = model.ElementUpdate { is_deleted: .Some(true) }
+    if e.scene.elements[container].bound_elements is .Some(bound) {
+        update.bound_elements = .Some(.Some([b.clone() for b in bound if !entry.arrows.any({ a => a.id == b.id })]))
+    }
+    let _ = e.scene.mutate(container, move update)
+    follow_bound_arrows(mut e, text)
+}
+
+/// `rewrap`: puts the freed texts back as they were, with the deleted containers and their arrows. `false` when any of
+/// them is gone or taken.
+priv fn rewrap(mut e: Editor, unwrapped: [UnwrappedContainer]) -> bool {
+    for entry in unwrapped {
+        let .Some(c) = e.scene.position(entry.container) else { return false }
+        let .Some(t) = e.find(.Some(entry.text.clone())) else { return false }
+        let container = e.scene.elements[c]
+        if container.is_deleted != entry.is_removed || !container.is_text_bindable_container() || has_label(container) { return false }
+        let text = e.scene.elements[t]
+        if !(text.ty is .Text) || (text.container_id ?? "") != "" { return false }
+    }
+    for entry in unwrapped {
+        if !entry.is_removed { continue }
+        if e.scene.position(entry.container) is .Some(c) { let _ = e.scene.mutate(c, model.ElementUpdate { is_deleted: .Some(false) }) }
+    }
+    let containers: Vec<str> = []
+    let created: Set<str> = Set.new()
+    for entry in unwrapped {
+        put_back(mut e, entry)
+        containers.push(entry.container.clone())
+        if entry.is_removed { created.insert(entry.container.clone()) }
+    }
+    let to_select: Vec<u64> = []
+    for id in containers { if e.scene.position(id) is .Some(i) { to_select.push(i) } }
+    show_selected(mut e, to_select)
+    e.text_editor.last_wrap = .Some(WrapMemory { selected: e.state.selected_element_ids.clone(), created: move created })
+    true
+}
+
+priv fn put_back(mut e: Editor, entry: UnwrappedContainer) {
+    let .Some(c) = e.scene.position(entry.container) else { return }
+    let .Some(t) = e.scene.position(entry.text) else { return }
+    let bound = e.scene.elements[c].bound_elements.clone() ?? []
+    bound.push(model.BoundElement { ty: .Text, id: entry.text.clone() })
+    if entry.is_removed {
+        // The container comes back wherever its text went in the meantime.
+        let text = e.scene.elements[t]
+        let container = e.scene.elements[c]
+        let _ = e.scene.mutate(c, model.ElementUpdate {
+            frame_id: .Some(text.frame_id.clone())
+            x: .Some(container.x + text.x - entry.at.x)
+            y: .Some(container.y + text.y - entry.at.y)
+            angle: .Some(text.angle)
+        })
+        for arrow in entry.arrows {
+            let .Some(a) = e.find(.Some(arrow.id.clone())) else { continue }
+            let x = e.scene.elements[a]
+            if !(x.ty is .Arrow) { continue }
+            let start_is_on_text = is_bound_at(x.start_binding, entry.text)
+            let end_is_on_text = is_bound_at(x.end_binding, entry.text)
+            if !start_is_on_text && !end_is_on_text { continue }
+            let start = if start_is_on_text { arrow.start.clone() } else { x.start_binding.clone() }
+            let end = if end_is_on_text { arrow.end.clone() } else { x.end_binding.clone() }
+            let _ = e.scene.mutate(a, model.ElementUpdate { start_binding: .Some(move start), end_binding: .Some(move end) })
+            bound.push(model.BoundElement { ty: .Arrow, id: arrow.id.clone() })
+        }
+    }
+    let text = e.scene.elements[t]
+    let container = e.scene.elements[c]
+    let ink = sticky_note_ink(text, container)
+    // The label of a note keeps a size that was picked while it was free.
+    let was_resized = entry.base_font_size.is_some() && text.font_size != entry.font_size
+    let update = model.ElementUpdate {
+        container_id: .Some(.Some(entry.container.clone()))
+        base_font_size: .Some(if was_resized { .Some(model.normalize_sticky_note_font_size(text.font_size)) } else { entry.base_font_size })
+        label_position: .Some(entry.label_position)
+        auto_resize: .Some(entry.auto_resize)
+        bound_elements: .Some(.None)
+        angle: .Some(if container.ty is .Arrow { 0.0 } else { container.angle })
+        stroke_color: ink.clone()
+    }
+    let _ = e.scene.mutate(c, model.ElementUpdate { bound_elements: .Some(.Some(move bound)), stroke_color: move ink })
+    let _ = e.scene.mutate(t, move update)
+    let height = e.scene.elements[c].height
+    let _ = shape.redraw_text_bounding_box(mut e.scene, t, .Some(c), mut e.fonts)
+    e.text_editor.heights.insert(entry.container.clone(), height)
+    follow_bound_arrows(mut e, c)
+    if entry.is_removed { push_container_below_text(mut e.scene, entry.container, entry.text) } else { push_text_above_container(mut e.scene, entry.container, entry.text) }
+}

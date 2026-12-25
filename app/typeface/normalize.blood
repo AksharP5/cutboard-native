@@ -1,0 +1,358 @@
+/// Canonical composition and decomposition: `String.normalize("NFC")` for wrapping, and HarfBuzz's per-font
+/// normalization, which prefers whatever form the font has glyphs for.
+namespace typeface
+
+priv const HANGUL_L: u32 = 0x1100
+priv const HANGUL_V: u32 = 0x1161
+priv const HANGUL_T: u32 = 0x11A7
+priv const HANGUL_S: u32 = 0xAC00
+
+/// The two characters `cp` decomposes to, the second 0 when there is one; `.None` when it doesn't.
+priv fn decompose_pair(cp: u32) -> Option<(u32, u32)> {
+    if cp < 0xC0 { return .None }
+    if cp >= HANGUL_S && cp < HANGUL_S + 11172 {
+        let index = cp - HANGUL_S
+        let trailing = index % 28
+        if trailing != 0 { return .Some((cp - trailing, HANGUL_T + trailing)) }
+        return .Some((HANGUL_L + index / 588, HANGUL_V + index % 588 / 28))
+    }
+    match position_u32(DECOMPOSED, cp) {
+        .Some(i) => .Some((DECOMPOSED_FIRST[i], DECOMPOSED_SECOND[i]))
+        .None => .None
+    }
+}
+
+/// What `a` and `b` compose to, 0 when they don't.
+priv fn compose_pair(a: u32, b: u32) -> u32 {
+    if a >= HANGUL_L && a < HANGUL_L + 19 && b >= HANGUL_V && b < HANGUL_V + 21 {
+        return HANGUL_S + ((a - HANGUL_L) * 21 + (b - HANGUL_V)) * 28
+    }
+    if a >= HANGUL_S && a < HANGUL_S + 11172 && (a - HANGUL_S) % 28 == 0 && b > HANGUL_T && b < HANGUL_T + 28 {
+        return a + (b - HANGUL_T)
+    }
+    let wanted = (a.to_u64() << 32) | b.to_u64()
+    let low: u64 = 0
+    let high = COMPOSED_PAIRS.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if COMPOSED_PAIRS[middle] == wanted { return COMPOSED[middle] }
+        if COMPOSED_PAIRS[middle] < wanted { low = middle + 1 } else { high = middle }
+    }
+    0
+}
+
+priv fn push_decomposed(mut out: Vec<u32>, cp: u32) {
+    match decompose_pair(cp) {
+        .Some((first, second)) => {
+            push_decomposed(mut out, first)
+            if second != 0 { out.push(second) }
+        }
+        .None => out.push(cp)
+    }
+}
+
+/// `text.normalize("NFC")`; `.None` when the text already is in that form.
+pub fn nfc(text: str) -> Option<str> {
+    let bytes: [u8] = text
+    if !bytes.any({ b => b >= 0xCC }) { return .None }
+    let chars: Vec<u32> = []
+    for c in text.chars() { push_decomposed(mut chars, c) }
+    let classes: Vec<u32> = [props(c).ccc() for c in chars]
+    sort_marks(mut chars, mut classes)
+    let kept: u64 = 0
+    let starter: Option<u64> = .None
+    let last_class: u32 = 0
+    for i in 0..chars.len() {
+        let class = classes[i]
+        if starter is .Some(s) {
+            if last_class < class || last_class == 0 && s + 1 == kept {
+                let composed = compose_pair(chars[s], chars[i])
+                if composed != 0 {
+                    chars[s] = composed
+                    continue
+                }
+            }
+        }
+        if class == 0 { starter = .Some(kept) }
+        last_class = class
+        chars[kept] = chars[i]
+        kept += 1
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..kept { push_char(mut out, chars[i]) }
+    let result = out.to_str() ?? text.clone()
+    if result == text { .None } else { .Some(result) }
+}
+
+/// Puts each run of combining marks in the order of their classes.
+priv fn sort_marks(mut chars: Vec<u32>, mut classes: Vec<u32>) {
+    for i in 1..chars.len() {
+        let j = i
+        while j > 0 && classes[j] != 0 && classes[j - 1] > classes[j] {
+            chars.swap(j - 1, j)
+            classes.swap(j - 1, j)
+            j -= 1
+        }
+    }
+}
+
+priv fn push_char(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 63)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (cp & 63)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 63)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (cp & 63)).to_u8())
+    }
+}
+
+/// Space characters a font may lack: how wide they are in fractions of an em, or how else to size them.
+priv const SPACE_PLAIN: u32 = 1
+priv const SPACE_FIGURE: u32 = 100
+priv const SPACE_PUNCTUATION: u32 = 101
+priv const SPACE_NARROW: u32 = 102
+priv const SPACE_4_18: u32 = 103
+/// Added to a divisor of the em.
+priv const SPACE_EM: u32 = 200
+
+priv fn space_kind(cp: u32) -> u32 {
+    match cp {
+        0x20 | 0xA0 | 0x2028 | 0x2029 => SPACE_PLAIN
+        0x2000 | 0x2002 => SPACE_EM + 2
+        0x2001 | 0x2003 | 0x3000 => SPACE_EM + 1
+        0x2004 => SPACE_EM + 3
+        0x2005 => SPACE_EM + 4
+        0x2006 => SPACE_EM + 6
+        0x2007 => SPACE_FIGURE
+        0x2008 => SPACE_PUNCTUATION
+        0x2009 => SPACE_EM + 5
+        0x200A => SPACE_EM + 16
+        0x202F => SPACE_NARROW
+        0x205F => SPACE_4_18
+        _ => 0
+    }
+}
+
+/// HarfBuzz's own order for marks, which differs from Unicode's for Hebrew, Arabic, Thai and Tibetan.
+priv fn mark_order(cp: u32, class: u32) -> u32 {
+    // Tai Tham and Tibetan marks whose classes would misplace them.
+    if cp == 0x1A60 { return 254 }
+    if cp == 0x0FC6 { return 254 }
+    if cp == 0x0F39 { return 127 }
+    match class {
+        10 => 22
+        11 => 15
+        12 => 16
+        13 => 17
+        14 => 23
+        15 => 18
+        16 => 19
+        17 => 20
+        18 => 21
+        19 => 14
+        20 => 24
+        21 => 12
+        22 => 25
+        23 => 13
+        24 => 10
+        25 => 11
+        27 => 28
+        28 => 29
+        29 => 30
+        30 => 31
+        31 => 32
+        32 => 33
+        33 => 27
+        84 => 4
+        91 => 5
+        103 => 3
+        130 => 132
+        132 => 131
+        _ => class
+    }
+}
+
+/// Glyphs for the characters of a run in the form the font supports best.
+priv fn normalize_run(d: [u8], mut f: Face, mut b: Buffer, plan: Plan, mut scratch: Vec<Glyph>) {
+    let has_marks = b.glyphs.any({ g => g.has(IS_UNICODE_MARK) })
+    if !has_marks && b.glyphs.all({ g => g.cp < LATIN_CACHED }) {
+        let has_all = true
+        for g in mut b.glyphs {
+            g.id = f.cached_glyph(d, g.cp)
+            has_all = has_all && g.id != 0
+        }
+        if has_all { return }
+    }
+    scratch.clear()
+    let at: u64 = 0
+    while at < b.glyphs.len() {
+        let end = at + 1
+        while end < b.glyphs.len() && b.glyphs[end].has(IS_UNICODE_MARK) { end += 1 }
+        // Scripts that reorder always want the parts, to compose what they can afterwards.
+        let is_simple = end == at + 1 && !(plan.shaper is .Indic | .Khmer | .Myanmar | .Universal)
+        while at < end {
+            if at + 1 < end && is_variation_selector(b.glyphs[at + 1].cp) {
+                if f.variant_glyph(d, b.glyphs[at].cp, b.glyphs[at + 1].cp) is .Some(id) {
+                    scratch.push(Glyph { id, ..b.glyphs[at] })
+                    at += 2
+                    continue
+                }
+            }
+            decompose_glyph(d, mut f, b.glyphs[at], plan.shaper, is_simple, mut scratch)
+            at += 1
+        }
+    }
+    std.mem.swap(mut b.glyphs, mut scratch)
+    if !has_marks && plan.shaper != .Hangul { return }
+    sort_glyph_marks(mut b, plan)
+    recompose(d, mut f, mut b, plan)
+}
+
+priv fn is_variation_selector(cp: u32) -> bool {
+    cp >= 0xFE00 && cp <= 0xFE0F || cp >= 0xE0100 && cp <= 0xE01EF || cp >= 0x180B && cp <= 0x180D || cp == 0x180F
+}
+
+priv fn decompose_glyph(d: [u8], mut f: Face, g: Glyph, shaper: Shaper, shortest: bool, mut out: Vec<Glyph>) {
+    let own = f.cached_glyph(d, g.cp)
+    if shortest && own != 0 {
+        out.push(Glyph { id: own, ..g })
+        return
+    }
+    if push_parts(d, mut f, g, g.cp, shaper, shortest, mut out) { return }
+    if own != 0 {
+        out.push(Glyph { id: own, ..g })
+        return
+    }
+    let space = space_kind(g.cp)
+    if space != 0 {
+        let id = f.cached_glyph(d, 0x20)
+        if id != 0 {
+            out.push(Glyph { id, space, ..g })
+            return
+        }
+    }
+    out.push(Glyph { id: if g.cp == 0x2011 { f.cached_glyph(d, 0x2010) } else { 0 }, ..g })
+}
+
+/// Pushes the parts `cp` decomposes to if the font can draw them all.
+priv fn push_parts(d: [u8], mut f: Face, g: Glyph, cp: u32, shaper: Shaper, shortest: bool, mut out: Vec<Glyph>) -> bool {
+    let .Some((first, second)) = shaper_decompose(shaper, cp) else { return false }
+    let second_id = if second != 0 { f.cached_glyph(d, second) } else { 0 }
+    if second != 0 && second_id == 0 { return false }
+    let first_id = f.cached_glyph(d, first)
+    if !(shortest && first_id != 0) && push_parts(d, mut f, g, first, shaper, shortest, mut out) {
+        if second != 0 { out.push(make_part(g, second, second_id)) }
+        return true
+    }
+    if first_id == 0 { return false }
+    out.push(make_part(g, first, first_id))
+    if second != 0 { out.push(make_part(g, second, second_id)) }
+    true
+}
+
+priv fn make_part(g: Glyph, cp: u32, id: u32) -> Glyph { Glyph { id, ..make_glyph(cp, g.cluster) } }
+
+/// A glyph for a character, with the properties shaping needs and no glyph id yet.
+priv fn make_glyph(cp: u32, cluster: u32) -> Glyph {
+    if cp < 0x300 && cp != 0xAD { return Glyph { id: 0, cp, cluster } }
+    let p = props(cp)
+    let flags: u32 = 0
+    if p.is_mark() { flags = flags | IS_UNICODE_MARK }
+    // Hangul fillers are drawn, unlike everything else Unicode says to ignore.
+    if p.is_ignorable() && cp != 0x115F && cp != 0x1160 && cp != 0x3164 && cp != 0xFFA0 {
+        flags = flags | IS_IGNORABLE
+        if cp == 0x200D {
+            flags = flags | IS_ZWJ
+        } else if cp == 0x200C {
+            flags = flags | IS_ZWNJ
+        } else if cp == 0x034F || cp >= 0x180B && cp <= 0x180F || cp >= 0xE0020 && cp <= 0xE007F {
+            flags = flags | IS_HIDDEN
+        }
+    }
+    Glyph { id: 0, cp, cluster, flags, ccc: mark_order(cp, p.ccc()) }
+}
+
+priv fn sort_glyph_marks(mut b: Buffer, plan: Plan) {
+    let i: u64 = 0
+    while i < b.glyphs.len() {
+        if b.glyphs[i].ccc == 0 {
+            i += 1
+            continue
+        }
+        let end = i + 1
+        while end < b.glyphs.len() && b.glyphs[end].ccc != 0 { end += 1 }
+        for j in i + 1..end {
+            let at = j
+            while at > i && b.glyphs[at - 1].ccc > b.glyphs[j].ccc { at -= 1 }
+            if at < j {
+                b.merge_clusters(at, j + 1)
+                b.shift(j, at)
+            }
+        }
+        if plan.shaper == .Arabic { reorder_arabic_marks(mut b, i, end) }
+        if plan.shaper == .Hebrew { reorder_hebrew_marks(mut b, i, end) }
+        i = end
+    }
+}
+
+priv fn recompose(d: [u8], mut f: Face, mut b: Buffer, plan: Plan) {
+    if b.glyphs.is_empty() { return }
+    let starter: u64 = 0
+    let kept: u64 = 1
+    for i in 1..b.glyphs.len() {
+        let g = b.glyphs[i]
+        if g.has(IS_UNICODE_MARK) && (starter == kept - 1 || b.glyphs[kept - 1].ccc < g.ccc) {
+            let composed = shaper_compose(plan, b.glyphs[starter].cp, g.cp)
+            if composed != 0 {
+                let id = f.cached_glyph(d, composed)
+                if id != 0 {
+                    let own = b.glyphs[starter].cluster
+                    let cluster = std.num.min(own, g.cluster)
+                    b.glyphs[starter] = Glyph { id, mask: b.glyphs[starter].mask, ..make_glyph(composed, cluster) }
+                    for j in starter + 1..kept { b.glyphs[j].cluster = cluster }
+                    // The rest of either character's cluster comes along.
+                    let j = i + 1
+                    while g.cluster != cluster && j < b.glyphs.len() && b.glyphs[j].cluster == g.cluster {
+                        b.glyphs[j].cluster = cluster
+                        j += 1
+                    }
+                    j = starter
+                    while own != cluster && j > 0 && b.glyphs[j - 1].cluster == own {
+                        j -= 1
+                        b.glyphs[j].cluster = cluster
+                    }
+                    continue
+                }
+            }
+        }
+        b.glyphs[kept] = g
+        if g.ccc == 0 { starter = kept }
+        kept += 1
+    }
+    b.glyphs.truncate(kept)
+}
+
+priv fn shaper_decompose(shaper: Shaper, cp: u32) -> Option<(u32, u32)> {
+    match shaper {
+        .Indic => indic_decompose(cp)
+        .Khmer => khmer_decompose(cp)
+        _ => decompose_pair(cp)
+    }
+}
+
+priv fn shaper_compose(plan: Plan, a: u32, b: u32) -> u32 {
+    match plan.shaper {
+        .Indic => indic_compose(a, b)
+        .Khmer | .Universal => syllabic_compose(a, b)
+        .Hebrew => hebrew_compose(a, b, plan.has_marks)
+        _ => compose_pair(a, b)
+    }
+}

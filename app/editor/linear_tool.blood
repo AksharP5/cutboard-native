@@ -1,0 +1,286 @@
+/// Drawing arrows and lines, by dragging or click by click. Port of what `App.tsx` does for its two tools. The line is
+/// `state.new_element` from the press on, and `state.multi_element` too while it is drawn click by click; which of its
+/// points follows the pointer is in `state.selected_linear_element`. Editing a finished line is in
+/// `linear_editor.blood`, `Finalize` in `action_shape.blood`.
+namespace editor
+
+/// Where the pointer is in the scene, for `shape`.
+priv fn pointer_input(p: geo.Point, mods: Mods) -> shape.PointerInput {
+    shape.PointerInput { point: p, shift: mods.shift, alt: mods.alt, ctrl_or_cmd: mods.command() }
+}
+
+/// Ends the line at the pointer.
+priv fn finalize_at(mut e: Editor, event: Pointer, at: geo.Point, hit_bound_text: bool = false) {
+    let _ = perform(mut e, .Finalize(FinalizeInput { pointer: .Some(event.clone()), scene_coords: at, hit_bound_text }), .Ui)
+}
+
+/// `handleLinearElementOnPointerDown`: starts a line, or adds a point to the one being drawn.
+pub fn linear_tool_pointer_down(mut e: Editor, mut p: Press, event: Pointer) {
+    if event.mods.ctrl {
+        e.state.is_binding_enabled = !(e.state.binding_preference is .Enabled)
+        e.clear_selection()
+        commit(mut e)
+    }
+    if e.find(e.state.multi_element) is .Some(i) { place_point(mut e, p, i, event) } else { start_line(mut e, p, event) }
+}
+
+/// A click while a line is drawn click by click: its last point stays where it is, or the line is finished.
+priv fn place_point(mut e: Editor, p: Press, i: u64, event: Pointer) {
+    let x = e.scene.elements[i]
+    let n = x.points.len()
+    let last = x.points[n - 1]
+    if x.ty is .Line && shape.is_path_a_loop(x.points, e.state.zoom) {
+        if std.mem.take(mut e.state.selected_linear_element) is .Some(line) {
+            line.last_committed_point = .Some(last)
+            line.initial_state.last_clicked_point = .None
+            e.state.selected_linear_element = .Some(move line)
+        }
+        e.clear_selection()
+        commit(mut e)
+        let _ = perform(mut e, .Finalize(FinalizeInput {}), .Api)
+        return
+    }
+    // An elbow arrow has only a start and an end.
+    if x.is_elbow_arrow() && n > 1 {
+        finalize_at(mut e, event, p.origin)
+        return
+    }
+
+    let committed: Option<geo.Point> = if e.state.selected_linear_element is .Some(line) { line.last_committed_point } else { .None }
+    let ends = if x.ty is .Arrow && e.state.is_binding_enabled {
+        let moves = [shape.PointMove { index: n - 1, point: last }]
+        let options = shape.StrategyOptions { new_arrow: e.state.new_element.is_some() }
+        shape.get_binding_strategy_for_dragging_binding_element_endpoints(x, moves, p.origin, e.scene, e.state, options)
+    } else {
+        shape.BindingStrategies {}
+    }
+    let ends_here = false
+    if ends.end is .Bind { mode, element, focus } {
+        let id = e.scene.elements[element].id
+        let is_from_elsewhere = if x.start_binding is .Some(b) { b.element_id != id } else { true }
+        // Both ends in one shape, with the last on its outline rather than inside.
+        let is_out_of_same = ends.start.element() == .Some(element) && !shape.is_point_in_element(focus, e.scene.elements[element], e.scene)
+        ends_here = (mode is .Orbit && is_from_elsewhere) || is_out_of_same
+    }
+    if committed is .Some(c) {
+        if n > 1 && geo.point_distance(geo.pt(p.origin.x - x.x, p.origin.y - x.y), c) < model.LINE_CONFIRM_THRESHOLD { ends_here = true }
+    }
+    if ends_here {
+        finalize_at(mut e, event, p.origin)
+        return
+    }
+    let id = x.id.clone()
+    e.clear_selection()
+    e.state.selected_element_ids.insert(move id)
+    e.set_cursor(.Pointer)
+}
+
+priv fn start_line(mut e: Editor, p: Press, event: Pointer) {
+    let is_arrow = e.state.active_tool.ty is .Arrow
+    let at = e.grid_point(p.origin, event.mods)
+    let arrow_type = e.state.current_item_arrow_type
+    let is_round = if is_arrow { arrow_type is .Round } else { e.state.current_item_roundness is .Round }
+    let x = e.styled_element(if is_arrow { .Arrow } else { .Line }, at)
+    x.roundness = if is_round { .Some(model.Roundness { ty: model.ROUNDNESS_PROPORTIONAL_RADIUS }) } else { .None }
+    if e.get_top_layer_frame_at(at) is .Some(f) { x.frame_id = .Some(e.scene.elements[f].id.clone()) }
+    if is_arrow {
+        x.start_arrowhead = e.state.current_item_start_arrowhead
+        x.end_arrowhead = e.state.current_item_end_arrowhead
+        x.elbowed = arrow_type is .Elbow
+    }
+    let made = if is_arrow { model.new_arrow_element(move x, mut e.scene.env) } else { model.new_linear_element(move x, mut e.scene.env) }
+    let id = made.id.clone()
+    let target: Option<str> = .None
+    if e.state.is_binding_enabled {
+        if shape.get_hovered_element_for_binding(p.origin, e.scene, e.state.zoom) is .Some(t) { target = .Some(e.scene.elements[t].id.clone()) }
+    }
+    let _ = model.mutate_element(mut made, model.ElementUpdate { points: .Some([geo.Point.ZERO, geo.Point.ZERO]) }, mut e.scene.env)
+    e.insert_new_element(move made)
+    let .Some(i) = e.scene.position(id) else { return }
+    if is_arrow {
+        // The start is bound first, so that where the end goes can depend on it.
+        let options = shape.StrategyOptions { new_arrow: true, alt_key: event.mods.alt, initial_binding: true, angle_locked: event.mods.shift }
+        let _ = shape.bind_or_unbind_binding_element(mut e.scene, i, [shape.PointMove { index: 0, point: geo.Point.ZERO }], p.origin, e.state, options)
+    }
+
+    let made_line = e.scene.elements[i]
+    let is_elbow = made_line.is_elbow_arrow()
+    let line = model.LinearElementEditor.new(made_line)
+    let end = made_line.points.len() - 1
+    line.selected_points_indices = .Some([end])
+    line.initial_state.arrow_start_is_inside = event.mods.alt
+    line.initial_state.last_clicked_point = .Some(end)
+    line.initial_state.origin = .Some(p.origin)
+    if is_elbow {
+        let around = shape.get_elbow_drag_enclosing(at, made_line.start_binding, e.scene, e.state.zoom)
+        if around.len() > 0 { line.initial_state.elbow_drag_enclosing_ids = .Some([e.scene.elements[k].id.clone() for k in around]) }
+    }
+    // An elbow arrow that starts inside of a shape has no midpoints to snap to.
+    let is_inside = false
+    if is_elbow { if made_line.start_binding is .Some(b) { is_inside = b.mode is .Inside } }
+    let suggested: Option<model.SuggestedBinding> = .None
+    if is_arrow { if e.find(target) is .Some(t) { suggested = .Some(suggest(e, t, p.origin, is_elbow, is_inside)) } }
+
+    e.state.bind_mode = .Orbit
+    e.state.suggested_binding = move suggested
+    if !e.is_tool_locked() {
+        e.state.selected_element_ids.clear()
+        e.state.selected_element_ids.insert(id.clone())
+    }
+    e.state.new_element = .Some(move id)
+    e.state.selected_linear_element = .Some(move line)
+}
+
+priv fn suggest(e: Editor, target: u64, at: geo.Point, is_elbow: bool, is_inside: bool) -> model.SuggestedBinding {
+    let x = e.scene.elements[target]
+    model.SuggestedBinding {
+        element_id: x.id.clone()
+        inside: is_inside
+        mid_point: if is_inside { .None } else { shape.get_snap_outline_mid_point(at, x, e.scene, e.state.zoom, is_elbow) }
+    }
+}
+
+/// A move while drawing click by click, while editing points, or while hovering with the arrow tool (the middle of
+/// `handleCanvasPointerMove`). `true` when nothing else should look at the move.
+pub fn linear_hover(mut e: Editor, pointer: geo.Point, event: Pointer) -> bool {
+    if e.state.selected_linear_element is .Some(line) {
+        if line.is_editing && !line.is_dragging && e.state.new_element.is_none() {
+            shape.handle_pointer_move_in_edit_mode(mut e.scene, mut e.state, pointer_input(pointer, event.mods))
+        }
+    }
+    let is_idle_arrow = e.state.active_tool.ty is .Arrow && e.state.new_element.is_none()
+    if is_idle_arrow && e.state.is_binding_enabled { suggest_start(mut e, pointer, event.mods) }
+    if e.state.selected_linear_element.is_some() && e.find(e.state.multi_element) is .Some(i) {
+        preview_next_point(mut e, i, pointer, event)
+        return true
+    }
+    if is_idle_arrow && !e.state.is_binding_enabled {
+        if shape.get_hovered_element_for_binding(pointer, e.scene, e.state.zoom) is .Some(t) {
+            if !shape.is_point_in_element(pointer, e.scene.elements[t], e.scene) {
+                e.state.suggested_binding = .Some(suggest(e, t, pointer, e.state.current_item_arrow_type is .Elbow, false))
+            }
+        }
+    }
+    false
+}
+
+/// Shows what an arrow started here would bind to.
+priv fn suggest_start(mut e: Editor, pointer: geo.Point, mods: Mods) {
+    let .Some(t) = shape.get_hovered_element_for_binding(pointer, e.scene, e.state.zoom) else {
+        e.state.suggested_binding = .None
+        return
+    }
+    let is_elbow = e.state.current_item_arrow_type is .Elbow
+    // With Alt an elbow arrow starts inside.
+    let is_inside = is_elbow && mods.alt && shape.is_point_in_element(pointer, e.scene.elements[t], e.scene)
+    e.state.suggested_binding = .Some(suggest(e, t, pointer, is_elbow, is_inside))
+}
+
+/// The point after the last click follows the pointer. There is none while the pointer is close to that click, where the
+/// next one ends the line.
+priv fn preview_next_point(mut e: Editor, i: u64, pointer: geo.Point, event: Pointer) {
+    apply_tool_cursor(mut e, e.state.active_tool.ty)
+    let committed: Option<geo.Point> = if e.state.selected_linear_element is .Some(line) { line.last_committed_point } else { .None }
+    let x = e.scene.elements[i]
+    let n = x.points.len()
+    let last = x.points[n - 1]
+    let at = geo.pt(pointer.x - x.x, pointer.y - x.y)
+    if committed == .Some(last) {
+        if geo.point_distance(at, last) < model.LINE_CONFIRM_THRESHOLD {
+            e.set_cursor(.Pointer)
+            return
+        }
+        e.store.schedule_capture()
+        follow_with_point(mut e, .Some([n]), n, last)
+        // One step of undo goes back to the click, without the point that follows the pointer.
+        commit(mut e)
+        let points = e.scene.elements[i].points.clone()
+        points.push(at)
+        let _ = shape.mutate_element(mut e.scene, i, model.ElementUpdate { points: .Some(move points) })
+        return
+    }
+    if n > 2 && committed is .Some(c) {
+        if geo.point_distance(at, c) < model.LINE_CONFIRM_THRESHOLD {
+            e.set_cursor(.Pointer)
+            let _ = shape.mutate_element(mut e.scene, i, model.ElementUpdate { points: .Some(x.points[..n - 1].to_vec()) })
+            let end = e.scene.elements[i].points.len() - 1
+            let selected: Option<Vec<u64>> = .None
+            if e.state.selected_linear_element is .Some(line) {
+                if line.selected_points_indices is .Some(indices) {
+                    let kept: Vec<u64> = []
+                    for k in indices {
+                        let index = if k < end { k } else { end }
+                        if !kept.contains(index) { kept.push(index) }
+                    }
+                    selected = .Some(move kept)
+                }
+            }
+            follow_with_point(mut e, move selected, end, e.scene.elements[i].points[end])
+            return
+        }
+    }
+    if shape.is_path_a_loop(x.points, e.state.zoom) { e.set_cursor(.Pointer) }
+    let _ = shape.handle_pointer_move(mut e.scene, mut e.state, pointer_input(pointer, event.mods))
+}
+
+/// The point at `clicked` is the one that moves, and `committed` the last one that stays.
+priv fn follow_with_point(mut e: Editor, move selected: Option<Vec<u64>>, clicked: u64, committed: geo.Point) {
+    let .Some(line) = std.mem.take(mut e.state.selected_linear_element) else { return }
+    line.last_committed_point = .Some(committed)
+    line.selected_points_indices = move selected
+    line.initial_state.last_clicked_point = .Some(clicked)
+    e.state.selected_linear_element = .Some(move line)
+}
+
+/// The line being drawn follows the pointer.
+pub fn drag_new_linear_element(mut e: Editor, mut p: Press, new_element: u64, pointer: geo.Point, event: Pointer) {
+    let x = e.scene.elements[new_element]
+    let n = x.points.len()
+    let line = std.mem.take(mut e.state.selected_linear_element) ?? model.LinearElementEditor.new(x)
+    if line.element_id != x.id { line = model.LinearElementEditor.new(x) }
+    if (line.initial_state.last_clicked_point ?? n) >= n {
+        line.selected_points_indices = .Some([n - 1])
+        line.initial_state.prev_selected_points_indices = .None
+        line.initial_state.last_clicked_point = .Some(n - 1)
+        line.hover_point_index = .Some(n - 1)
+    }
+    e.state.selected_linear_element = .Some(move line)
+    let labels: Vec<u64> = []
+    let at = e.grid_point(pointer, event.mods)
+    let _ = shape.handle_point_dragging(mut e.scene, mut e.state, pointer_input(at, event.mods), mut labels)
+    shape.wrap_arrow_labels(mut e.scene, labels, mut e.fonts)
+}
+
+/// The release of a line that was being drawn: one that was dragged out is finished, and after a click it goes on with
+/// the next. A finger has no hover to go on with, so a tap makes a short line instead. `true` when the
+/// line was finished.
+pub fn finish_new_linear_element(mut e: Editor, mut p: Press, new_element: u64, was_multi_element: bool, event: Pointer) -> bool {
+    if was_multi_element { return false }
+    let at = e.state.to_scene(event.x, event.y)
+    let x = e.scene.elements[new_element]
+    let id = x.id.clone()
+    let distance = geo.point_distance(at, p.origin) * e.state.zoom
+    if !p.drag.has_occurred || distance < model.MINIMUM_ARROW_SIZE {
+        if !e.ui.is_touch_screen {
+            e.state.multi_element = .Some(move id)
+            return false
+        }
+        let width = geo.js.min(e.state.width * 0.7 / e.state.zoom, 100.0)
+        let update = model.ElementUpdate { x: .Some(x.x - width / 2.0), points: .Some([geo.Point.ZERO, geo.pt(width, 0.0)]) }
+        let _ = shape.mutate_element(mut e.scene, new_element, move update)
+        let _ = perform(mut e, .Finalize(FinalizeInput {}), .Api)
+        return true
+    }
+    e.store.schedule_capture()
+    finalize_at(mut e, event, at)
+    e.state.suggested_binding = .None
+    e.state.new_element = .None
+    if !e.is_tool_locked() {
+        e.state.active_tool = model.update_active_tool(e.state.active_tool, e.preferred_selection_tool())
+        e.state.selected_element_ids.insert(id.clone())
+        if e.scene.position(id) is .Some(i) { e.state.selected_linear_element = .Some(model.LinearElementEditor.new(e.scene.elements[i])) }
+        e.reset_cursor()
+    }
+    e.scene.trigger_update()
+    true
+}
