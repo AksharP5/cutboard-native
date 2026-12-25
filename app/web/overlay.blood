@@ -1,0 +1,231 @@
+/// The system's own web views, on macOS and Windows: they run in processes of the system's and draw over the canvas by themselves.
+/// This is what both have in common. `Views` gives the orders, as it does to the process of `serve.blood` on Linux.
+namespace web
+
+/// What a callback of the system saw. It may run while `Overlay` is busy, so it only leaves this. `key` is a leaf's.
+priv enum Call {
+    /// The page's document said something.
+    Said { key: u64, words: str }
+    Crashed(u64)
+    Link(str)
+    /// The pointer or the system gave the page the keyboard.
+    Pressed(u64)
+    Escaped(u64)
+    /// Windows made an environment, for key 0, or a page's controller.
+    Made { key: u64, object: u64 }
+    /// There can be no pages.
+    Failed(str)
+    /// The process behind every page is gone.
+    Gone
+}
+
+/// Where a page takes the pointer, for the system to ask at any time.
+struct Gate {
+    holder: u64
+    view: u64
+    put: Put
+    /// Device pixels in a unit of the window, and how tall the window is in those units.
+    density: f64
+    height: f64
+}
+
+struct Post {
+    waker: platform.Waker
+    calls: Vec<Call> = []
+    gates: Vec<Gate> = []
+    /// The views are gone. A late callback finds this instead of nothing.
+    is_closed: bool = false
+}
+
+/// One page's view.
+struct Leaf {
+    page: u32
+    key: u64
+    /// The system's window or view around the web view, which is cut where the interface is.
+    holder: u64
+    view: u64 = 0
+    controller: u64 = 0
+    waiting: Vec<str> = []
+    is_ready: bool = false
+    is_shown: bool = false
+    put: Option<Put> = .None
+}
+
+struct Overlay {
+    /// A box of `Post`. It is small and stays, because the system may call back after the end.
+    post: u64
+    /// The app's window: an `NSWindow` or a `HWND`.
+    window: u64
+    origin: str
+    muted: bool
+    leaves: Vec<Leaf> = []
+    reports: Vec<Report> = []
+    job: Option<Job> = .None
+    /// Why there can be no pages.
+    trouble: Option<str> = .None
+    is_gone: bool = false
+    /// macOS: a `WKWebViewConfiguration`, and Windows: an `ICoreWebView2Environment`.
+    maker: u64 = 0
+    /// macOS: the `WKContentWorld` of our script, and the object that hears about all pages.
+    world: u64 = 0
+    delegate: u64 = 0
+}
+
+/// What `overlay_work` is to do.
+priv enum Job {
+    Start { data: str }
+    Tell(Order)
+    Put { page: u32, put: Put, density: f64, height: f64 }
+    /// Turns what the callbacks left into reports.
+    Receive
+    End
+}
+
+/// A box of `Overlay`, or why there can be none.
+fn open_overlay(waker: platform.Waker, window: platform.Window, options: Options) -> u64 needs { Native, platform.Sdl } fails { NoViews } {
+    let raw = std.hot.box_new(Overlay { post: std.hot.box_new(Post { waker }), window: window.native_handle(), origin: options.origin(), muted: options.muted })
+    overlay_do(raw, .Start { data: options.data.clone() })
+    let trouble = std.hot.with_box<Overlay, Option<str>>(raw) { o => o.trouble.clone() }
+    if trouble is .Some(reason) {
+        close_overlay(raw)
+        fail NoViews { reason }
+    }
+    raw
+}
+
+fn close_overlay(raw: u64) needs { Native } {
+    overlay_do(raw, .End)
+    std.hot.box_drop<Overlay>(raw)
+}
+
+fn overlay_do(raw: u64, move job: Job) needs { Native } {
+    let o = std.hot.box_take<Overlay>(raw)
+    o.job = .Some(move job)
+    std.hot.box_put(raw, move o)
+    Native.overlay_work(raw)
+}
+
+@export("web_overlay_work")
+priv fn overlay_work(raw: u64) {
+    if std.os.target() is .Linux { return }
+    let o = std.hot.box_take<Overlay>(raw)
+    if std.mem.replace(mut o.job, .None) is .Some(job) {
+        provide { std.Unsafe } {
+            provide { Native, Library, MacHook, WinHook, platform.Sdl } {
+                let pool = mac(c"objc_autoreleasePoolPush")
+                o.work(move job)
+                let _ = mac(c"objc_autoreleasePoolPop", pool)
+            }
+        }
+    }
+    std.hot.box_put(raw, move o)
+}
+
+priv fn Overlay.work(mut o: Overlay, move job: Job) needs { Native, Library, MacHook, WinHook, std.Unsafe, platform.Sdl } {
+    match move job {
+        .Start { data } => o.trouble = if std.os.target() is .MacOs { o.mac_start(data) } else { o.win_start(data) }
+        .Tell(order) => o.obey(order)
+        .Put { page, put, density, height } => o.put(page, move put, density, height)
+        .Receive => {
+            let calls: Vec<Call> = []
+            if std.hot.try_box_take<Post>(o.post) is .Some(post) {
+                calls = std.mem.replace(mut post.calls, [])
+                std.hot.box_put(o.post, move post)
+            }
+            for call in move calls { o.hear(move call) }
+        }
+        .End => {
+            let pages = [l.page for l in o.leaves]
+            for page in pages { o.obey(.Close { page }) }
+            std.hot.try_with_box_mut<Post, ()>(o.post) { post =>
+                post.is_closed = true
+                post.calls.clear()
+            }
+            if std.os.target() is .MacOs { mac_end(o) } else { win_end(o) }
+        }
+    }
+}
+
+/// Has `call` read soon.
+priv fn post_call(post: u64, move call: Call) needs { platform.Sdl } {
+    let .Some(box) = std.hot.try_box_take<Post>(post) else { return }
+    let waker = box.waker
+    let is_closed = box.is_closed
+    if !is_closed { box.calls.push(move call) }
+    std.hot.box_put(post, move box)
+    if !is_closed { waker.wake(WAKE) }
+}
+
+fn Overlay.find(o: Overlay, page: u32) -> Option<u64> { o.leaves.find_index({ l => l.page == page }) }
+
+priv fn Overlay.obey(mut o: Overlay, order: Order) needs { Native, Library, MacHook, WinHook, std.Unsafe, platform.Sdl } {
+    let is_mac = std.os.target() is .MacOs
+    match order {
+        .Open { page, .. } => if is_mac { o.mac_open(page) } else { o.win_open(page) }
+        .Run { page, script } => {
+            let .Some(i) = o.find(page) else { return }
+            if o.leaves[i].is_ready { o.run(i, script) } else { o.leaves[i].waiting.push(script.clone()) }
+        }
+        .Show { page, is_shown } => {
+            let .Some(i) = o.find(page) else { return }
+            o.leaves[i].is_shown = is_shown
+            if is_mac { mac_show(o.leaves[i]) } else { win_show(o.leaves[i]) }
+        }
+        .Input { page, input } => {
+            let .Some(i) = o.find(page) else { return }
+            match input {
+                .Focus { is_on } => if is_mac { mac_focus(o.window, o.leaves[i], is_on) } else { win_focus(o.window, o.leaves[i], is_on) }
+                .Key { is_down, symbol, state, .. } => { if is_down && is_mac { mac_edit(symbol, state) } }
+                _ => {}
+            }
+        }
+        .LeaveFullscreen { page } => {
+            let .Some(i) = o.find(page) else { return }
+            o.run(i, "cutboard.leaveFullscreen()")
+        }
+        .Close { page } => {
+            let .Some(i) = o.find(page) else { return }
+            let leaf = o.leaves.swap_remove(i) ?? return
+            std.hot.try_with_box_mut<Post, ()>(o.post) { post => post.gates.retain({ g => g.holder != leaf.holder }) }
+            if is_mac { mac_close(leaf) } else { win_close(leaf) }
+        }
+        _ => {}
+    }
+}
+
+priv fn Overlay.run(o: Overlay, i: u64, script: str) needs { Native, Library, std.Unsafe } { if std.os.target() is .MacOs { mac_run(o.leaves[i], o.world, script) } else { win_run(o.leaves[i], script) } }
+
+/// Moves a page's view. `density` is device pixels in a CSS pixel, `height` the window's in CSS pixels.
+priv fn Overlay.put(mut o: Overlay, page: u32, move put: Put, density: f64, height: f64) needs { Native, Library, std.Unsafe } {
+    let .Some(i) = o.find(page) else { return }
+    if o.leaves[i].put is .Some(last) { if last == put { return } }
+    let gate = Gate { holder: o.leaves[i].holder, view: o.leaves[i].view, put: put.clone(), density, height }
+    std.hot.try_with_box_mut<Post, ()>(o.post) { post =>
+        if (post.gates.find_index({ g => g.holder == gate.holder })) is .Some(k) { post.gates[k] = gate.clone() } else { post.gates.push(gate.clone()) }
+    }
+    if std.os.target() is .MacOs { mac_put(o.leaves[i], put, density, height) } else { win_put(o.leaves[i], put) }
+    o.leaves[i].put = .Some(move put)
+}
+
+priv fn Overlay.hear(mut o: Overlay, move call: Call) needs { Native, Library, MacHook, WinHook, std.Unsafe, platform.Sdl } {
+    match move call {
+        .Said { key, words } => {
+            let .Some(i) = o.leaves.find_index({ l => l.key == key }) else { return }
+            if words == "ready" {
+                o.leaves[i].is_ready = true
+                for script in std.mem.replace(mut o.leaves[i].waiting, []) { o.run(i, script) }
+            }
+            if words == "fullscreen 0" || words == "fullscreen 1" { o.reports.push(.Fullscreen { page: o.leaves[i].page, is_on: words == "fullscreen 1" }) }
+        }
+        .Crashed(key) => { if (o.leaves.find_index({ l => l.key == key })) is .Some(i) { o.reports.push(.Crashed { page: o.leaves[i].page }) } }
+        .Link(url) => o.reports.push(.Link { url })
+        .Pressed(key) => { if (o.leaves.find_index({ l => l.key == key })) is .Some(i) { o.reports.push(.Pressed { page: o.leaves[i].page }) } }
+        .Escaped(key) => { if (o.leaves.find_index({ l => l.key == key })) is .Some(i) { o.reports.push(.Escaped { page: o.leaves[i].page }) } }
+        .Made { key, object } => o.win_made(key, object)
+        .Failed(reason) => o.reports.push(.Unusable { reason })
+        .Gone => o.is_gone = true
+    }
+}
+
+/// Where the outer document may be from: `PAGE_ORIGIN`, or the plain one of a test site.
+priv fn is_ours(url: str) -> bool { url == PAGE_ORIGIN || url == "http://canvas.localhost/" }
