@@ -1,0 +1,163 @@
+/// Reading tree views. Port of Pele's `diagrams/treeview/parser.ts`, `boxDrawing.ts` and `model.ts`.
+namespace mermaid
+
+/// A file or a directory. `icon` is a name as written, `none` to hide it, or empty.
+struct TreeEntry { name: str, level: i64 = 0, dir: bool = false, icon: str = "", class_name: str = "", description: str = "", depth: u64 = 0, children: Vec<u64> = [] }
+
+/// The first entry is the directory that holds the top-level ones. The rest are in the order of the text.
+struct TreeViewDb { heading: Heading = Heading {}, entries: Vec<TreeEntry> }
+
+const RE_BARE_NAME: str = "(?!:::|icon\\(|##)[^ \\t\\n\\r\"'](?:(?![ \\t]+:::[ \\t]*[A-Za-z_]|[ \\t]+icon\\(|[ \\t]+##)[^\\n\\r])*"
+
+priv fn treeview_terminals() -> Vec<Terminal> {
+    let out = [keyword_terminal("treeView-beta", "BARE_NAME")]
+    out.append_move(acc_terminals())
+    out.append_move([
+        title_terminal("(?!%%)[^\\n\\r]"), terminal("CLASS_ANNOTATION", "[ \\t]+:::[ \\t]*[A-Za-z_][\\w-]*"), terminal("ICON_ANNOTATION", "[ \\t]+icon\\([\\w-]*(?::[\\w-]+)?\\)")
+        terminal("DESC_ANNOTATION", "[ \\t]+##[^\\n\\r]*"), terminal("INDENTATION", "[ \\t]{1,}"), terminal("QUOTED_NAME", "\"[^\"]*\"|'[^']*'")
+        hidden_terminal("ML_COMMENT", "%%[^\\n]*", "%"), hidden_terminal("NL", "\\r?\\n", "\r\n"), terminal("BARE_NAME", RE_BARE_NAME)
+    ])
+    out
+}
+
+priv fn read_treeview(text: str) -> TreeViewDb fails { Fault } {
+    let r = read_lexemes(text, treeview_terminals())?
+    let db = TreeViewDb { entries: [TreeEntry { name: "/", level: -1, dir: true }] }
+    r.expect("treeView-beta")?
+    while r.heading(mut db.heading) {}
+    let open: Vec<u64> = [0]
+    while !r.done() {
+        let level: i64 = 0
+        if r.sees("INDENTATION") { level = r.take().len().to_i64() }
+        if !(r.name() is "QUOTED_NAME" | "BARE_NAME") { fail r.wrong("a name") }
+        let quoted = r.sees("QUOTED_NAME")
+        let name = r.take()
+        name = if quoted { name[1..name.len() - 1].clone() } else { rx("[ \\t]+$$").replace_first(name, "") }
+        let entry = TreeEntry { name: name.clone(), level }
+        if name.ends_with("/") {
+            entry.dir = true
+            entry.name = name[..name.len() - 1].clone()
+        }
+        while r.name() is "CLASS_ANNOTATION" | "ICON_ANNOTATION" | "DESC_ANNOTATION" {
+            let kind = r.name()
+            let text = trim(r.take())
+            match kind {
+                "CLASS_ANNOTATION" => entry.class_name = trim(text[3..])
+                "DESC_ANNOTATION" => entry.description = trim(text[2..])
+                _ => entry.icon = if text.len() == 6 { "none" } else { text[5..text.len() - 1].clone() }
+            }
+        }
+        while db.entries[open[open.len() - 1]].level >= level { open.truncate(open.len() - 1) }
+        let n = db.entries.len()
+        db.entries[open[open.len() - 1]].children.push(n)
+        entry.depth = open.len() - 1
+        open.push(n)
+        db.entries.push(entry)
+    }
+    db
+}
+
+/// A line of the rewritten text and where it comes from. `skip` is where the kept text starts in the original line with tabs as four spaces, when
+/// the start was replaced by an indentation.
+struct TreeLine { text: str, line: u64, indent: u64 = 0, skip: u64 = 0 }
+
+const RE_BOX: str = "[─━│┃└┗├┣]"
+const RE_BRANCH: str = "[└┗├┣]"
+
+/// `preprocessBoxDrawing`: lines drawn with `├──`, `└──` and `│` as the indentation that the grammar reads. None for text without them.
+priv fn read_box_drawing(input: str) -> Option<Vec<TreeLine>> fails { Fault } {
+    let box = rx(RE_BOX)
+    if !box.test(input) { return .None }
+    let lines = split(input, "\n")
+    let start = NONE
+    for i in 0..lines.len() { if start == NONE && trim(lines[i]) == "treeView-beta" { start = i } }
+    if start == NONE { return .None }
+    let kept = rx("^\\s*(?:$$|%%|title[\\t ]|accTitle[\\t ]*:|accDescr[\\t ]*[:{])")
+    let trunk = rx("^[\\s│┃]+$$")
+    let branch = rx(RE_BRANCH)
+
+    let drawn = false
+    let width: u64 = 0
+    for i in start + 1..lines.len() {
+        if kept.test(lines[i]) || trunk.test(lines[i]) { continue }
+        let line = lines[i].replace("\t", "    ")
+        if box.test(line) { drawn = true }
+        if width == 0 && branch.find(line) is .Some(m) { width = units(line[..m.start()]) }
+    }
+    if !drawn { return .None }
+    if width == 0 { width = 4 }
+
+    let out: Vec<TreeLine> = []
+    let offset: u64 = 0
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        let from = offset
+        offset += line.len() + 1
+        if i <= start || kept.test(line) {
+            out.push(TreeLine { text: line, line: i })
+            continue
+        }
+        if trunk.test(line) { continue }
+        let plain = line.replace("\t", "    ")
+        if branch.find(plain) is .Some(m) {
+            let depth = geo.js.round(units(plain[..m.start()]).to_f64() / width.to_f64()).to_u64() + 1
+            let skip = rx("[─━]* *").end_at(plain, m.end()).to_u64()
+            let content = trim_end(plain[skip..])
+            if content.is_empty() { fail line_fault(from, "Empty node — expected a filename or directory name after the box-drawing prefix") }
+            out.push(TreeLine { text: "${repeat("    ", depth)}$content", line: i, indent: depth * 4, skip })
+        } else if rx("^[\\s─━│┃└┗├┣]+$$").test(plain) {
+            continue
+        } else if !box.test(plain) && is_space(plain, 0) {
+            fail line_fault(from, "Unexpected indentation without box-drawing characters. In box-drawing format, use ├── or └── prefixes for indented nodes.")
+        } else {
+            // A name that happens to contain a box character, such as "Section ─ A.txt", is a root item.
+            out.push(TreeLine { text: line, line: i })
+        }
+    }
+    .Some(out)
+}
+
+/// Where a place in the rewritten text is in the input.
+priv fn before_box_drawing(input: str, text: str, lines: [TreeLine], offset: u64) -> u64 {
+    let end = trimmed_len(text)
+    let place = if end > 0 && offset > end { end } else { offset }
+    let row: u64 = 0
+    let from: u64 = 0
+    while row + 1 < lines.len() && place > from + lines[row].text.len() {
+        from += lines[row].text.len() + 1
+        row += 1
+    }
+    let start: u64 = 0
+    for _ in 0..lines[row].line { start = index_or_end(input, "\n", start) + 1 }
+    if lines[row].indent == 0 { return start + (place - from) }
+    let wanted = lines[row].skip + (if place - from > lines[row].indent { place - from - lines[row].indent } else { 0 })
+    let line_end = index_or_end(input, "\n", start)
+    let i = start
+    let n: u64 = 0
+    while i < line_end && n < wanted {
+        n += if at(input, i) == '\t' { 4 } else { 1 }
+        i += 1
+    }
+    i
+}
+
+/// Errors name places in the original text.
+fn parse_treeview(source: str, title: str) -> TreeViewDb fails { Fault } {
+    let .Some(lines) = read_box_drawing(source)? else {
+        let db = read_treeview(source)?
+        db.heading = db.heading.or(title)
+        return db
+    }
+    let texts: Vec<str> = []
+    for line in lines { texts.push(line.text.clone()) }
+    let text = join(texts, "\n")
+    let read = try read_treeview(text)
+    match move read {
+        .Ok(tree) => {
+            let db = tree
+            db.heading = db.heading.or(title)
+            db
+        }
+        .Err(e) => fail e.moved(before_box_drawing(source, text, lines, e.at.to_u64()))
+    }
+}

@@ -1,0 +1,158 @@
+/// Draws a kanban board. Port of Pele's `diagrams/kanban/render.ts`.
+namespace mermaid
+
+const KANBAN_GAP: f64 = 12.0
+const KANBAN_PAD: f64 = 8.0
+const KANBAN_CARD_PAD: f64 = 10.0
+const KANBAN_CARD_GAP: f64 = 8.0
+
+/// Mermaid names five priorities and gives Medium no color. The high ones are in the critical color and the low ones in the muted one, the
+/// nearer to Medium the fainter.
+priv fn priority_paint(priority: str) -> str {
+    match priority {
+        "very high" => "stroke=\"$CRITICAL\""
+        "high" => "stroke=\"$CRITICAL\" opacity=\"0.5\""
+        "low" => "stroke=\"var(--_m)\" opacity=\"0.5\""
+        "very low" => "stroke=\"var(--_m)\""
+        _ => ""
+    }
+}
+
+/// Text laid out for a set width. A word too long for a line is broken between characters, because a card cannot grow sideways to hold it.
+priv fn card_label(raw: str, markdown: bool, face: Face, size: f64, max: f64, base: u8 = 0) -> Label needs { Widths } {
+    let label = layout_label(raw, markdown, face, size, max, base)
+    if label.width <= max { return label }
+    let lines: Vec<Vec<Span>> = []
+    let widths: Vec<f64> = []
+    for i in 0..label.lines.len() {
+        if label.widths[i] <= max {
+            lines.push(label.lines[i].clone())
+            widths.push(label.widths[i])
+            continue
+        }
+        let line: Vec<Span> = []
+        let width: f64 = 0.0
+        for span in label.lines[i] {
+            let text = ""
+            let from = width
+            let ends = char_offsets(span.text)
+            for k in 1..ends.len() {
+                let c = span.text[ends[k - 1]..ends[k]].clone()
+                let w = text_width(c, size, span.style, face)
+                if width > 0.0 && width + w > max {
+                    if !text.is_empty() { line.push(Span { text: std.mem.take(mut text), style: span.style, width: width - from }) }
+                    lines.push(std.mem.take(mut line))
+                    widths.push(width)
+                    width = 0.0
+                    from = 0.0
+                }
+                text.push(c)
+                width += w
+            }
+            if !text.is_empty() { line.push(Span { text, style: span.style, width: width - from }) }
+        }
+        lines.push(line)
+        widths.push(width)
+    }
+    let widest: f64 = 0.0
+    for w in widths { widest = geo.js.max(widest, w) }
+    let height = lines.len().to_f64() * label.line_height
+    Label { lines, widths, width: widest, height, size: label.size, line_height: label.line_height }
+}
+
+/// A label with every line starting at `x`, or ending there, and the first line's box starting at `y`.
+priv fn text_block(label: Label, x: f64, y: f64, attrs: str, end: bool = false) -> str {
+    let out = ""
+    for i in 0..label.lines.len() {
+        let line = label.lines[i]
+        let cy = y + label.line_middle(i)
+        if line.len() == 1 && line[0].style & (STYLE_SUB | STYLE_SUP | STYLE_UNDERLINE) == 0 {
+            out.push("<text${text_style(attrs, line[0].style)} x=\"${num(x)}\" y=\"${num(cy + label.size * 0.35)}\"${if end { " text-anchor=\"end\"" } else { "" }}>${esc(line[0].text)}</text>")
+        } else {
+            let width = label.widths[i]
+            out.push(label_svg(label.line(i), x + (if end { -width } else { width }) / 2.0, cy, attrs))
+        }
+    }
+    out
+}
+
+struct CardLayout { card: KanbanCard, label: Label, ticket: Label, assigned: Label, meta: f64, height: f64 }
+
+struct ColumnLayout { title: Label, cards: Vec<CardLayout> = [], height: f64 = 0.0 }
+
+struct KanbanBoard { look: Look, small: f64, card_w: f64, ticket_url: str }
+
+/// The ticket and the one it is assigned to share a row under the text when there is room.
+fn KanbanBoard.measure(k: KanbanBoard, column: KanbanColumn) -> ColumnLayout needs { Widths } {
+    let face = k.look.face
+    let text_w = k.card_w - 2.0 * KANBAN_CARD_PAD
+    let count_w = text_width("${column.cards.len()}", k.small, 0, face)
+    let out = ColumnLayout { title: card_label(column.head.label, true, face, k.look.size, k.card_w - 8.0 - (count_w + 12.0), STYLE_BOLD) }
+    for card in column.cards {
+        let label = card_label(card.label, true, face, k.small, text_w)
+        let ticket = card_label(card.ticket, false, face, k.small, text_w)
+        let assigned = card_label(card.assigned, false, face, k.small, text_w)
+        let meta = if ticket.width + assigned.width + 8.0 > text_w { ticket.height + assigned.height } else { geo.js.max(ticket.height, assigned.height) }
+        let height = 2.0 * KANBAN_CARD_PAD + geo.js.max(label.height, geo.js.round(k.small * 1.5)) + (if meta != 0.0 { 4.0 + meta } else { 0.0 })
+        out.cards.push(CardLayout { card: card.clone(), label, ticket, assigned, meta, height })
+        out.height += height + KANBAN_CARD_GAP
+    }
+    out
+}
+
+fn KanbanBoard.card_svg(k: KanbanBoard, c: CardLayout, y: f64) -> str {
+    let priority = std.text.lower(trim(c.card.priority))
+    let paint = priority_paint(priority)
+    let inner = "<rect width=\"${number_text(k.card_w)}\" height=\"${num(c.height)}\" fill=\"var(--_bg)\" stroke=\"var(--_b)\"$ROUNDED/>"
+    if !paint.is_empty() { inner.push("<path class=\"pele-priority\" d=\"M2.5,5V${num(c.height - 5.0)}\" fill=\"none\" $paint stroke-width=\"3\" stroke-linecap=\"round\"/>") }
+    inner.push(text_block(c.label, KANBAN_CARD_PAD, KANBAN_CARD_PAD, " class=\"pele-label\""))
+    let bottom = c.height - KANBAN_CARD_PAD
+    if !c.card.ticket.is_empty() {
+        let href: Option<str> = if k.ticket_url.is_empty() { .None } else { link_url(safe_url(rx("#TICKET#").replace_first(k.ticket_url, c.card.ticket.replace("$$", "$$$$")))) }
+        let block = text_block(c.ticket, KANBAN_CARD_PAD, bottom - c.meta, " class=\"pele-ticket\" fill=\"var(--${if href is .Some(_) { "_c" } else { "_m" }})\"")
+        inner.push(if href is .Some(url) { "<a href=\"${esc(url)}\" target=\"_blank\" rel=\"noopener\">$block</a>" } else { block })
+    }
+    if !c.card.assigned.is_empty() { inner.push(text_block(c.assigned, k.card_w - KANBAN_CARD_PAD, bottom - c.assigned.height, " class=\"pele-assigned\" fill=\"var(--_m)\"", true)) }
+    let mark = if paint.is_empty() { "" } else { " pele-priority-${priority.replace(" ", "-")}" }
+    "<g class=\"pele-node pele-card$mark${class_names(c.card.class_name)}\" data-id=\"${esc_text(c.card.id)}\" transform=\"translate(8,${num(y)})\" font-size=\"${number_text(k.small)}\">$inner</g>"
+}
+
+fn render_kanban(db: KanbanDb, config: Conf, look: Look) -> Drawing needs { Widths } {
+    let conf = config.get("kanban")
+    let own = number_option(conf, "sectionWidth", 0.0)
+    let column_w = if own > 0.0 { geo.js.max(own, 80.0) } else { 200.0 }
+    let k = KanbanBoard { look: look.clone(), small: geo.js.round(look.size * 0.875), card_w: column_w - 2.0 * KANBAN_PAD, ticket_url: conf.get("ticketBaseUrl").text() ?? "" }
+    let line = geo.js.round(look.size * 1.5)
+    let columns: Vec<ColumnLayout> = []
+    let head_h = line
+    let tallest = KANBAN_CARD_GAP
+    for column in db.columns {
+        let layout = k.measure(column)
+        head_h = geo.js.max(head_h, layout.title.height)
+        tallest = geo.js.max(tallest, layout.height)
+        columns.push(layout)
+    }
+    head_h += 2.0 * KANBAN_PAD
+    let board_h = if columns.is_empty() { 0.0 } else { head_h + tallest }
+
+    let title = title_label(db.title, look.face, look.size, 4000.0)
+    let title_h = if title.height > 0.0 { title.height + 16.0 } else { 0.0 }
+    let board_w = geo.js.max(columns.len().to_f64() * (column_w + KANBAN_GAP) - KANBAN_GAP, 0.0)
+    let width = geo.js.max(board_w, title.width)
+    let left = PAD + (width - board_w) / 2.0
+    let out = ""
+    for i in 0..columns.len() {
+        let head = db.columns[i].head
+        let body = "<rect width=\"${number_text(column_w)}\" height=\"${num(board_h)}\" fill=\"var(--_s)\"$ROUNDED/>"
+        body.push(text_block(columns[i].title, KANBAN_PAD + 4.0, KANBAN_PAD, " class=\"pele-cluster-label\" font-weight=\"var(--_hw)\""))
+        body.push("<text class=\"pele-count\" x=\"${number_text(column_w - KANBAN_PAD - 4.0)}\" y=\"${num(KANBAN_PAD + line / 2.0 + k.small * 0.35)}\" text-anchor=\"end\" font-size=\"${number_text(k.small)}\" fill=\"var(--_m)\">${columns[i].cards.len()}</text>")
+        let y = head_h
+        for card in columns[i].cards {
+            body.push(k.card_svg(card, y))
+            y += card.height + KANBAN_CARD_GAP
+        }
+        out.push("<g class=\"pele-cluster pele-column${class_names(head.class_name)}\" data-id=\"${esc_text(head.id)}\" transform=\"translate(${xy(left + i.to_f64() * (column_w + KANBAN_GAP), PAD + title_h)})\">$body</g>")
+    }
+    let total_w = std.f64.ceil(width + 2.0 * PAD)
+    svg_document("kanban", total_w, std.f64.ceil(board_h + title_h + 2.0 * PAD), look, Accessible {}, "${top_title(title, total_w)}$out")
+}
