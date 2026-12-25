@@ -121,17 +121,17 @@ fn Lexemes.rail_heading(mut r: Lexemes, keyword: str, escapes: bool) -> Heading 
 
 /// `railroad-beta`: Mermaid's own notation, one call per node.
 priv fn parse_rail_calls(src: str) -> RailroadDb fails { Fault } {
-    let terminals = rail_terminals("railroad-beta", "ID", [])
-    for word in ["nonterminal", "zeroOrMore", "oneOrMore", "sequence", "optional", "terminal", "special", "choice"] { terminals.push(literal_terminal(word, "ID")) }
+    let terminals = rail_terminals("railroad-beta", "RR_ID", [])
+    for word in ["nonterminal", "zeroOrMore", "oneOrMore", "sequence", "optional", "terminal", "special", "choice"] { terminals.push(literal_terminal(word, "RR_ID")) }
     for sign in ["=", ";", "(", ",", ")"] { terminals.push(literal_terminal(sign)) }
     terminals.append_move(rail_heading_terminals("[\\w-]"))
-    terminals.append_move([terminal("ID", RAIL_IDENTIFIER), terminal("RR_STRING", RAIL_STRING, "\"'")])
+    terminals.append_move([terminal("RR_ID", RAIL_IDENTIFIER), terminal("RR_STRING", RAIL_STRING, "\"'")])
     terminals.append_move(rail_hidden_terminals())
     terminals.push(block_comment_terminal())
     let r = read_lexemes(src, terminals)?
     let db = RailroadDb { heading: r.rail_heading("railroad-beta", true)? }
     while !r.done() {
-        let name = r.expect("ID")?
+        let name = r.expect("RR_ID")?
         r.expect("=")?
         let root = r.rail_call(mut db)?
         r.expect(";")?
@@ -178,17 +178,17 @@ fn Lexemes.rail_call(mut r: Lexemes, mut db: RailroadDb) -> u64 fails { Fault } 
 
 /// `railroad-ebnf-beta`: EBNF in the W3C and ISO 14977 styles.
 priv fn parse_rail_ebnf(src: str) -> RailroadDb fails { Fault } {
-    let terminals = rail_terminals("railroad-ebnf-beta", "ID", ["::=", "=", ";", "|", ","])
+    let terminals = rail_terminals("railroad-ebnf-beta", "EBNF_ID", ["::=", "=", ";", "|", ","])
     terminals.append_move([literal_terminal("(", "ISO_COMMENT"), literal_terminal(")"), literal_terminal("["), literal_terminal("]"), literal_terminal("{"), literal_terminal("}")])
     terminals.append_move([literal_terminal("?", "SPECIAL"), literal_terminal("*"), literal_terminal("+"), literal_terminal("-", "YAML")])
     terminals.append_move(rail_heading_terminals("[\\w-]"))
-    terminals.append_move([terminal("ID", RAIL_IDENTIFIER), terminal("EBNF_STRING", RAIL_STRING, "\"'"), terminal("SPECIAL", "\\?\\s*[^?\\s;][^?;]*\\?", "?")])
+    terminals.append_move([terminal("EBNF_ID", RAIL_IDENTIFIER), terminal("EBNF_STRING", RAIL_STRING, "\"'"), terminal("SPECIAL", "\\?\\s*[^?\\s;][^?;]*\\?", "?")])
     terminals.append_move(rail_hidden_terminals())
     terminals.append_move([block_comment_terminal(), hidden_terminal("ISO_COMMENT", "\\(\\*[\\s\\S]*?\\*\\)", "(", "\\(\\*")])
     let r = read_lexemes(src, terminals)?
     let db = RailroadDb { heading: r.rail_heading("railroad-ebnf-beta", true)? }
     while !r.done() {
-        let name = r.expect("ID")?
+        let name = r.expect("EBNF_ID")?
         if !r.eat("=") { r.expect("::=")? }
         let root = r.ebnf_choice(mut db)?
         r.expect(";")?
@@ -211,7 +211,7 @@ fn Lexemes.ebnf_choice(mut r: Lexemes, mut db: RailroadDb) -> u64 fails { Fault 
         }
         let part = match name {
             "EBNF_STRING" => db.leaf(.Terminal, rail_string(r.take()))
-            "ID" => db.leaf(.NonTerminal, r.take())
+            "EBNF_ID" => db.leaf(.NonTerminal, r.take())
             "SPECIAL" => {
                 let text = r.take()
                 db.leaf(.Special, trim(text[1..text.len() - 1]))
@@ -248,7 +248,7 @@ fn Lexemes.ebnf_choice(mut r: Lexemes, mut db: RailroadDb) -> u64 fails { Fault 
                 r.take()
                 except = next == "-"
                 if next == "|" { stack[top].alternatives.push([]) }
-            } else if !(next is "EBNF_STRING" | "ID" | "SPECIAL" | "(" | "[" | "{") {
+            } else if !(next is "EBNF_STRING" | "EBNF_ID" | "SPECIAL" | "(" | "[" | "{") {
                 if top == 0 { return db.choice_of(stack[0]) }
                 fail r.wrong("token of type '${stack[top].close}'")
             }
@@ -335,15 +335,15 @@ fn Lexemes.abnf_choice(mut r: Lexemes, mut db: RailroadDb) -> u64 fails { Fault 
 
 /// `railroad-peg-beta`: parsing expression grammars.
 priv fn parse_rail_peg(src: str) -> RailroadDb fails { Fault } {
-    let terminals = rail_terminals("railroad-peg-beta", "ID", ["<-", ";", "/", "&", "!", "?", "*", "+", "(", ")", "."])
+    let terminals = rail_terminals("railroad-peg-beta", "PEG_ID", ["<-", ";", "/", "&", "!", "?", "*", "+", "(", ")", "."])
     terminals.append_move(rail_heading_terminals("[\\w-]"))
-    terminals.append_move([terminal("ID", RAIL_IDENTIFIER), terminal("PEG_STRING", RAIL_STRING, "\"'")])
+    terminals.append_move([terminal("PEG_ID", RAIL_IDENTIFIER), terminal("PEG_STRING", RAIL_STRING, "\"'")])
     terminals.append_move(rail_hidden_terminals())
     terminals.push(hidden_terminal("PEG_LINE_COMMENT", "#[^\\n\\r]*", "#"))
     let r = read_lexemes(src, terminals)?
     let db = RailroadDb { heading: r.rail_heading("railroad-peg-beta", true)? }
     while !r.done() {
-        let name = r.expect("ID")?
+        let name = r.expect("PEG_ID")?
         r.expect("<-")?
         let root = r.peg_choice(mut db)?
         r.expect(";")?
@@ -380,7 +380,7 @@ fn Lexemes.peg_choice(mut r: Lexemes, mut db: RailroadDb) -> u64 fails { Fault }
         }
         let part = match r.name() {
             "PEG_STRING" => db.leaf(.Terminal, rail_string(r.take()))
-            "ID" => db.leaf(.NonTerminal, r.take())
+            "PEG_ID" => db.leaf(.NonTerminal, r.take())
             "." => db.leaf(.Special, r.take())
             _ => fail r.wrong("a literal, a name, a dot, or an opening parenthesis")
         }
@@ -397,7 +397,7 @@ fn Lexemes.peg_choice(mut r: Lexemes, mut db: RailroadDb) -> u64 fails { Fault }
             }
             if r.eat("/") {
                 stack[top].alternatives.push([])
-            } else if !(r.name() is "&" | "!" | "PEG_STRING" | "ID" | "." | "(") {
+            } else if !(r.name() is "&" | "!" | "PEG_STRING" | "PEG_ID" | "." | "(") {
                 if top == 0 { return db.choice_of(stack[0]) }
                 fail r.wrong("token of type ')'")
             }
