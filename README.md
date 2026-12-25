@@ -52,6 +52,20 @@ cutboard --file plan.excalidraw export '{"format":"png","path":"plan.png"}'
 - `expectedRevision` refuses an edit when the drawing changed since you read it.
 - `undo` works across calls as long as a window, `serve`, `rpc` or `mcp` has the drawing open.
 
+Agents can also find logos and pictures and put them in the drawing. A person does the same in the Assets tab of the sidebar.
+
+```sh
+cutboard --file plan.excalidraw asset_search '{"query":"Astro","context":"web framework"}'
+cutboard --file plan.excalidraw asset_import @candidate.json   # a result, without its previewDataURL
+cutboard --file plan.excalidraw asset_place '{"id":"8efc20ddd61a99f25b07bbb9b71cc7b4","x":100,"y":100}'
+```
+
+- `asset_search` looks in a list of logos that comes with Cutboard, then on [SVGL](https://svgl.app). `context` tells names apart that several things have. With `"research":true`, or for any picture that is not a logo, it asks the [Codex CLI](https://github.com/openai/codex), which has to be installed and signed in. Codex gets the query and the context, and nothing of the drawing.
+- `asset_import` saves the picture for all drawings, with its source and licence, and places it. `asset_list` names what is saved.
+- `asset_cancel` ends a search by its `jobId`.
+
+Cutboard only goes to the web for this when somebody searches or imports, and never to an address in your own network.
+
 For MCP, add a server to your client that runs over stdio. Use absolute paths:
 
 ```json
