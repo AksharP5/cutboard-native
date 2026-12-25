@@ -110,6 +110,8 @@ pub fn bench_editor_resize_one(mut b: std.perf.Bencher) -> u64 {
 
 pub fn bench_editor_box_select(mut b: std.perf.Bencher) -> u64 {
     let e = crowded()
+    // From beside the elements.
+    e.state.scroll_x = 400.0
     let _ = e.handle(mouse(.Move, 1.0, 900.0), 10000.0)
     let _ = e.handle(mouse(.Down, 1.0, 900.0), 10000.0)
     let step: f64 = 0.0
@@ -129,7 +131,20 @@ priv fn bench_tool(mut b: std.perf.Bencher, tool: model.ToolType) -> u64 {
 
 pub fn bench_editor_draw_rectangle(mut b: std.perf.Bencher) -> u64 { bench_tool(mut b, .Rectangle) }
 pub fn bench_editor_erase(mut b: std.perf.Bencher) -> u64 { bench_tool(mut b, .Eraser) }
-pub fn bench_editor_lasso(mut b: std.perf.Bencher) -> u64 { bench_tool(mut b, .Lasso) }
+/// Going round and round 500 elements.
+pub fn bench_editor_lasso(mut b: std.perf.Bencher) -> u64 {
+    let e = crowded()
+    e.set_active_tool(.Lasso)
+    let n: u64 = 0
+    while b.step() {
+        let now = 10000.0 + n.to_f64() * 8.0
+        let (sin, cos) = geo.js.sin_cos((n % 200).to_f64() / 200.0 * std.f64.TAU)
+        let (x, y) = (600.0 + 330.0 * cos, 400.0 + 250.0 * sin)
+        let _ = e.handle(mouse(match n % 200 { 0 => .Down, 199 => .Up, _ => .Move }, x, y), now)
+        n += 1
+    }
+    done(move e)
+}
 pub fn bench_editor_hand(mut b: std.perf.Bencher) -> u64 { bench_tool(mut b, .Hand) }
 
 pub fn bench_editor_wheel_zoom(mut b: std.perf.Bencher) -> u64 {

@@ -1,0 +1,124 @@
+/// Images from files and from data that a client sent.
+namespace service
+
+/// An image that can be shown, and the file to keep for it.
+priv struct ReadPicture {
+    file_id: str
+    mime: str
+    bytes: Vec<u8>
+    width: f64
+    height: f64
+    decoded: render.DecodedImage
+}
+
+/// How wide an image is that nobody gave a width.
+priv const WIDEST_IMAGE: f64 = 1024.0
+
+/// Reads an image as inserting one does: an SVG gets a size if it has none, and a large photo is made smaller.
+/// `mime` may be empty; the content decides.
+priv fn read_picture(mut e: editor.Editor, name: str, mime: str, bytes: [u8]) -> ReadPicture needs { std.tasks.Tasks } fails { Failure } {
+    let shown = base_name(name)
+    let type_ = data.normalize_file_type(name, mime, bytes)
+    if type_ == "" { type_ = data.get_mime_type(name) }
+    if !data.is_supported_image_file_type(type_) { fail failure("INVALID_IMAGE", "$shown is not an image of a supported type (PNG, JPEG, SVG, GIF, WebP, BMP, ICO, AVIF).") }
+    let content = bytes.to_vec()
+    let most: Option<f64> = .Some(model.DEFAULT_MAX_IMAGE_WIDTH_OR_HEIGHT)
+    if type_ == data.MIME_SVG {
+        let text = shape.normalize_svg(std.text.from_utf8_lossy(bytes)) ?? fail failure("INVALID_IMAGE", "$shown is not a valid SVG.")
+        content = std.bytes.of_str(text)
+        most = .None
+    }
+    // The id is that of the file before it is made smaller, so that the same file is only kept once.
+    let file_id = std.enc.hex_str(std.crypto.sha1(content))
+    let ready = editor.prepare_image(type_, move content, most, mut e.fonts)
+    let editor.PreparedImage { mime_type, bytes: kept, picture } = move ready
+    if kept.len() > model.DEFAULT_MAX_IMAGE_FILE_SIZE_BYTES {
+        fail failure("FILE_TOO_BIG", "$shown is too big. Images may have ${model.DEFAULT_MAX_IMAGE_FILE_SIZE_BYTES / 1024 / 1024} MB at most.")
+    }
+    let .Some(decoded) = move picture else { fail failure("INVALID_IMAGE", "$shown can't be read as an image.") }
+    ReadPicture { file_id, mime: mime_type, bytes: move kept, width: decoded.width, height: decoded.height, decoded: move decoded }
+}
+
+priv fn read_picture_file(mut e: editor.Editor, given: str) -> ReadPicture needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let path = whole_path(given) catch { why => fail failure("UNREADABLE", "$why") }
+    let bytes = read_whole(path)?
+    read_picture(mut e, path, "", bytes)?
+}
+
+/// Where a client wants an image.
+priv struct Placement { x: f64, y: f64, width: Option<f64>, at_cursor: bool }
+
+priv fn placement_of(p: std.json.Value) -> Placement {
+    Placement { x: number_of(p, "x"), y: number_of(p, "y"), width: number_if(p, "width"), at_cursor: text_of_field(p, "positioning") == "cursor" }
+}
+
+/// Puts an image into the drawing and returns the id of its element. It isn't selected yet.
+priv fn insert_picture(mut s: Session, mut e: editor.Editor, move picture: ReadPicture, at: Placement, custom: Option<std.json.Value>, now: f64) -> str {
+    let ReadPicture { file_id, mime, bytes, width, height, decoded } = move picture
+    let w = at.width ?? geo.js.min(width, WIDEST_IMAGE)
+    if at.at_cursor && at.width.is_none() { w = height_in_view(e, height) * (width / height) }
+    let h = w * (height / width)
+    let corner = if at.at_cursor { geo.pt(at.x - w / 2.0, at.y - h / 2.0) } else { geo.pt(at.x, at.y) }
+    let x = e.styled_element(.Image, corner)
+    x.width = w
+    x.height = h
+    x.roundness = .None
+    x.file_id = .Some(file_id.clone())
+    x.status = .Saved
+    let middle = if at.at_cursor { geo.pt(at.x, at.y) } else { geo.pt(at.x + w / 2.0, at.y + h / 2.0) }
+    if e.get_top_layer_frame_at(middle) is .Some(f) { x.frame_id = .Some(e.scene.elements[f].id.clone()) }
+    let made = model.new_image_element(move x, mut e.scene.env)
+    if custom is .Some(fields) { made.custom_data = .Some(fields.clone()) }
+    let id = made.id.clone()
+    e.insert_new_element(move made)
+    e.image_sizes.insert(file_id.clone(), geo.Size { width, height })
+    s.pictures.insert(file_id, move decoded)
+    let files = model.Files.new()
+    files.insert(model.BinaryFileData.new(move file_id, move mime, move bytes, now))
+    editor.add_missing_files(mut e, move files)
+    id
+}
+
+/// `getImageNaturalDimensions`: at most half as high as the view.
+priv fn height_in_view(e: editor.Editor, natural: f64) -> f64 {
+    let least = geo.js.max(e.state.height - 120.0, 160.0)
+    geo.js.min(natural, geo.js.min(least, (e.state.height * 0.5).floor() / e.state.zoom))
+}
+
+/// `add_images`: a grid around the point. Those that can't be read are left out and named.
+priv fn add_images(mut s: Session, mut e: editor.Editor, p: std.json.Value, now: f64, mut w: std.json.Writer) needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let warnings: Vec<str> = []
+    let ids: Vec<str> = []
+    let at = Placement { x: number_of(p, "x"), y: number_of(p, "y"), width: .None, at_cursor: true }
+    for path in texts_if(p, "paths") ?? [] {
+        let read = try read_picture_file(mut e, path)
+        match move read {
+            .Ok(picture) => ids.push(insert_picture(mut s, mut e, move picture, at, .None, now))
+            .Err(why) => warnings.push("$path: ${why.message}")
+        }
+    }
+    let units: Vec<Vec<u64>> = []
+    for id in ids { if e.scene.position(id) is .Some(i) { units.push([i]) } }
+    let places = shape.position_elements_on_grid(e.scene, units, geo.pt(at.x, at.y), 50.0 / e.state.zoom)
+    for k in 0..units.len() {
+        let _ = e.scene.mutate(units[k][0], model.ElementUpdate { x: .Some(places[k].x), y: .Some(places[k].y) })
+    }
+    if !ids.is_empty() { select_new(mut e, ids) }
+    write_ids(mut w, "ids", ids)
+    write_ids(mut w, "warnings", warnings)
+}
+
+/// `add_image` and `paste_image`
+priv fn place_picture(mut s: Session, mut e: editor.Editor, move picture: ReadPicture, p: std.json.Value, now: f64, mut w: std.json.Writer) {
+    let file_id = picture.file_id.clone()
+    let id = insert_picture(mut s, mut e, move picture, placement_of(p), .None, now)
+    select_new(mut e, [id.clone()])
+    write_ids(mut w, "ids", [id])
+    w.field_str("fileId", file_id)
+}
+
+/// Selects what was just inserted and goes back to the selection tool.
+priv fn select_new(mut e: editor.Editor, ids: [str]) {
+    select_ids(mut e, ids)
+    e.set_active_tool(e.preferred_selection_tool(), editor.ToolChoice { keep_selection: true })
+}

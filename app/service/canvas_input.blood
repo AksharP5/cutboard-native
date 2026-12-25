@@ -1,0 +1,123 @@
+/// Pointer, key and scroll input from a client, handled as if a person had made it.
+namespace service
+
+priv fn run_canvas_input(mut s: Session, mut e: editor.Editor, client: u64, p: std.json.Value, now: f64, mut w: std.json.Writer) fails { Failure } {
+    let event = p.get_view("event") ?? fail invalid("canvas_input needs event.")
+    if e.press.is_some() && s.drawing != .Some(client) { fail failure("BUSY", "Somebody else is drawing. Try again when the gesture has ended.") }
+    s.refuse_while_typing(e)?
+    s.end_preview(mut e)
+    match text_of_field(event, "type") {
+        "pointer" => s.send_pointer(mut e, client, event, phase_of(text_of_field(event, "phase")), now)
+        "pointer_moves" => {
+            if let_moves(event) is .Some(moves) { for q in moves { s.send_pointer(mut e, client, q, .Move, now) } }
+        }
+        "key" => {
+            let key = text_of_field(event, "key")
+            let mods = mods_of(event)
+            let down = text_of_field(event, "phase") != "up"
+            s.requests.append_move(e.handle(.Key(editor.Key { down, code: code_of(key), key: key_name(key), mods }), now))
+        }
+        "scroll" => {
+            let view = e.view()
+            if number_if(event, "zoom") is .Some(zoom) { view.zoom = zoom }
+            view.scroll_x -= number_of(event, "deltaX") / e.state.zoom
+            view.scroll_y -= number_of(event, "deltaY") / e.state.zoom
+            let _ = e.translate(.Some(view))
+            s.settle(mut e, now)
+        }
+        _ => {}
+    }
+    w.field_str("tool", tool_name(e.state.active_tool.ty))
+    write_ids(mut w, "selectedIds", e.state.selected_element_ids.items_view())
+}
+
+priv fn let_moves(event: std.json.Value) -> Option<Vec<std.json.Value>> {
+    let .Some(list) = event.get_view("moves") else { return .None }
+    let out: Vec<std.json.Value> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(v) { out.push(v.to_owned()) } }
+    .Some(move out)
+}
+
+priv fn phase_of(name: str) -> editor.Phase {
+    match name {
+        "down" => .Down
+        "up" => .Up
+        "cancel" => .Cancel
+        _ => .Move
+    }
+}
+
+/// `command` is what runs shortcuts on this computer, so that a client need not know which.
+priv fn mods_of(event: std.json.Value) -> editor.Mods {
+    let ctrl = flag_of(event, "ctrl")
+    editor.Mods { shift: flag_of(event, "shift"), alt: flag_of(event, "alt"), ctrl: ctrl && !editor.IS_DARWIN, meta: ctrl && editor.IS_DARWIN }
+}
+
+fn Session.send_pointer(mut s: Session, mut e: editor.Editor, client: u64, event: std.json.Value, phase: editor.Phase, now: f64) {
+    let at = geo.pt(number_of(event, "x"), number_of(event, "y"))
+    if text_of_field(event, "coordinateSpace") != "viewport" { at = e.state.to_viewport(at.x, at.y) }
+    let is_down = phase is .Down || (phase is .Move && e.press.is_some())
+    let button = number_if(event, "button") ?? 0.0
+    let device: model.PointerType = match text_of_field(event, "pointerType") {
+        "pen" => .Pen
+        "touch" => .Touch
+        _ => .Mouse
+    }
+    let pointer = editor.Pointer {
+        phase, device, id: (number_if(event, "pointerId") ?? 1.0).to_u64(), x: at.x, y: at.y
+        button: if button == 1.0 { .Middle } else if button == 2.0 { .Right } else { .Left }
+        buttons: if !is_down { 0 } else if button == 1.0 { 4 } else if button == 2.0 { 2 } else { 1 }
+        clicks: (number_if(event, "clickCount") ?? 1.0).to_u32()
+        pressure: number_if(event, "pressure") ?? (if is_down { 0.5 } else { 0.0 })
+        mods: mods_of(event)
+    }
+    s.requests.append_move(e.handle(.Pointer(move pointer), now))
+    s.drawing = if e.press.is_some() { .Some(client) } else { .None }
+}
+
+/// The names clients may use for keys, as `KeyboardEvent.key` has them.
+priv fn key_name(key: str) -> str {
+    match std.text.lower(key) {
+        "escape" | "esc" => "Escape"
+        "enter" | "return" => "Enter"
+        "tab" => "Tab"
+        "space" => " "
+        "backspace" => "Backspace"
+        "delete" => "Delete"
+        "left" | "arrowleft" => "ArrowLeft"
+        "right" | "arrowright" => "ArrowRight"
+        "up" | "arrowup" => "ArrowUp"
+        "down" | "arrowdown" => "ArrowDown"
+        "home" => "Home"
+        "end" => "End"
+        "pageup" => "PageUp"
+        "pagedown" => "PageDown"
+        "shift" => "Shift"
+        "alt" => "Alt"
+        "ctrl" | "control" => "Control"
+        "meta" | "cmd" | "super" => "Meta"
+        _ => key.clone()
+    }
+}
+
+priv fn code_of(key: str) -> str {
+    let name = key_name(key)
+    if name == " " { return "Space" }
+    if name.len() != 1 { return name }
+    let b = std.text.upper(name).byte(0)
+    if b >= 'A' && b <= 'Z' { "Key${std.text.upper(name)}" } else if b >= '0' && b <= '9' { "Digit$name" } else {
+        match name {
+            "[" => "BracketLeft"
+            "]" => "BracketRight"
+            "'" => "Quote"
+            ";" => "Semicolon"
+            "/" => "Slash"
+            "\\" => "Backslash"
+            "," => "Comma"
+            "." => "Period"
+            "-" => "Minus"
+            "=" | "+" => "Equal"
+            _ => name
+        }
+    }
+}

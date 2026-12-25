@@ -110,6 +110,8 @@ The proof is the real `App`, driven in upstream's own vitest setup, against `Edi
 | `key` | `key`, `code`, `mods`, `up` for the release |
 | `tool` | `tool`, `locked` |
 | `action` | `name` |
+| `viewport` | the options of `setViewport`, with ids for elements; without a `target` it lets the viewport go |
+| `frameName` | `text` typed into the field for the name of a frame, `null` for Enter |
 | `state` | `patch`: state by upstream's names |
 | `set` | `tool`, `elements` and `state`: what a test of upstream changed without an event |
 | `wait` | nothing, only time passes |
@@ -119,7 +121,7 @@ The proof is the real `App`, driven in upstream's own vitest setup, against `Edi
 To record, set `EXCALIDRAW_APP` to a copy of upstream with its dependencies installed.
 
 - **Scripts of our own.** `oracle/editor/suites/<suite>.ts` exports `cases`; `basics.ts` is the shortest and `random.ts` has seeded scenes and moves for long sessions. `bun --tsconfig-override=oracle/tsconfig.json oracle/editor/run.ts <suite>` plays them. `REPLAY_CASE` records only the cases with that in their name. `REPLAY_FROM=1000` and `REPLAY_TIMES=10` try other and more seeds; do not commit what that writes.
-- **Upstream's own tests.** `run.ts --upstream regressionTests move` runs those test files and writes down the events they fire, as `upstream-<name>.json`. A case ends where its test leaves the canvas.
+- **Upstream's own tests.** `run.ts --upstream move element/resize` runs those test files and writes down the events they fire, as `upstream-<name>.json`. A case ends where its test leaves the canvas.
 - **Playing.** Add `test "<suite>" { provide { std.sys.SystemFs } { check_suite("<suite>")? } }` to the file of your part, as `replay_core_tests.blood` does. A case stops, without failing, at a step that needs a tool or an action that `is_tool_supported` or `is_available` says nobody has written, and says so in the output of a failing run. It goes on by itself once that changes.
 - **A new kind of step** is a method that calls `Recorder.step` and an arm in `play` of `replay_tests.blood`. More state to watch is a line in `Recorder.state` and one in `state_json`; state to set, one in `patch_state`.
 
