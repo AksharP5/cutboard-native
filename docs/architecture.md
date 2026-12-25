@@ -105,16 +105,23 @@ The proof is the real `App`, driven in upstream's own vitest setup, against `Edi
 
 | `do` | Fields |
 |---|---|
-| `down`, `move`, `up`, `cancel` | `x`, `y`, `button` (0 to 5), `device` (`mouse`, `pen`, `touch`), `id`, `mods`, `pressure` |
-| `doubleClick`, `contextMenu` | `x`, `y`, `mods` |
-| `wheel` | `x`, `y`, `dx`, `dy`, `mods` |
+| `down`, `move`, `up`, `cancel` | `x`, `y`, `button` (0 to 5), `device` (`mouse`, `pen`, `touch`), `id`, `mods`, `pressure`, `clicks` (2 for the second press of a double click), `buttons` where the presses before do not tell what is held |
+| `wheel` | `x`, `y`, `dx`, `dy`, `mods`, `buttons` |
 | `key` | `key`, `code`, `mods`, `up` for the release |
 | `tool` | `tool`, `locked` |
 | `action` | `name` |
-| `state` | `patch` |
+| `state` | `patch`: state by upstream's names |
+| `set` | `tool`, `elements` and `state`: what a test of upstream changed without an event |
 | `wait` | nothing, only time passes |
 
 `mods` is any of `shift`, `ctrl` and `alt`, separated by spaces.
+
+To record, set `EXCALIDRAW_APP` to a copy of upstream with its dependencies installed.
+
+- **Scripts of our own.** `oracle/editor/suites/<suite>.ts` exports `cases`; `basics.ts` is the shortest and `random.ts` has seeded scenes and moves for long sessions. `bun --tsconfig-override=oracle/tsconfig.json oracle/editor/run.ts <suite>` plays them. `REPLAY_CASE` records only the cases with that in their name. `REPLAY_FROM=1000` and `REPLAY_TIMES=10` try other and more seeds; do not commit what that writes.
+- **Upstream's own tests.** `run.ts --upstream regressionTests move` runs those test files and writes down the events they fire, as `upstream-<name>.json`. A case ends where its test leaves the canvas.
+- **Playing.** Add `test "<suite>" { provide { std.sys.SystemFs } { check_suite("<suite>")? } }` to the file of your part, as `replay_core_tests.blood` does. A case stops, without failing, at a step that needs a tool or an action that `is_tool_supported` or `is_available` says nobody has written, and says so in the output of a failing run. It goes on by itself once that changes.
+- **A new kind of step** is a method that calls `Recorder.step` and an arm in `play` of `replay_tests.blood`. More state to watch is a line in `Recorder.state` and one in `state_json`; state to set, one in `patch_state`.
 
 ## Widget
 
