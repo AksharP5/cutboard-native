@@ -141,8 +141,13 @@ export class Recorder {
     const app = h.app as any;
     const box = s.selectionElement;
     const line = s.selectedLinearElement;
-    return this.rename({
+    const texts = {
       tool: s.activeTool.type,
+      cursor: this.isOverTyping() ? "text" : cursorName(this.canvas.style.cursor),
+      typed: this.typing?.value ?? null,
+      textHover: s.textToolHover ? [s.textToolHover.type, this.named(s.textToolHover.elementId), "anchor" in s.textToolHover ? s.textToolHover.anchor : null] : null,
+    };
+    return { ...this.rename({
       toolLocked: s.activeTool.locked,
       toolBefore: s.activeTool.lastActiveTool?.type ?? null,
       fromSelection: s.activeTool.fromSelection,
@@ -182,10 +187,7 @@ export class Recorder {
       cursorButton: s.cursorButton,
       scrolledOutside: s.scrolledOutside,
       erasing: [...app.elementsPendingErasure].map(this.named).sort(),
-      cursor: this.isOverTyping() ? "text" : cursorName(this.canvas.style.cursor),
-      typed: this.typing?.value,
-      textHover: s.textToolHover ? [s.textToolHover.type, s.textToolHover.elementId, (s.textToolHover as { anchor?: string }).anchor ?? null] : null,
-    }) as Record_;
+    }) as Record_, ...texts };
   }
 
   /** Names what the scene shows for the first time. */

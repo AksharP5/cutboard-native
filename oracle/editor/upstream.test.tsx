@@ -8,10 +8,11 @@ import "./screen";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { TOOL_TYPE } from "@excalidraw/common";
 import { setCustomTextMetricsProvider } from "@excalidraw/element";
+import { flushSync } from "react-dom";
 
 import { CaptureUpdateAction } from "@excalidraw/history";
 
-import { act, fireEvent, GlobalTestState } from "../test-utils";
+import { fireEvent, GlobalTestState } from "../test-utils";
 import { codeOf, Recorder } from "./recorder";
 
 import type { AppState } from "../../types";
@@ -43,13 +44,15 @@ let current: { [key: string]: unknown } | null = null;
 let stateThen: { [key: string]: string } = {};
 let sceneThen = "";
 let undoThen = 0;
-let areaThen: { area?: HTMLTextAreaElement | null; since: number; value: string; from: number; to: number } = { since: 0, value: "", from: 0, to: 0 };
+let areaListening: HTMLTextAreaElement | null = null;
+let areaThen: { area?: HTMLTextAreaElement | null; value: string; from: number; to: number } = { value: "", from: 0, to: 0 };
 let toolThen = "";
 let before = [0, 0];
 /** The test is somewhere a script cannot follow. */
 let isLost = false;
 let nested = 0;
 let isDown = false;
+let performed: { [key: string]: unknown; do: string } | null = null;
 let isRightDown = false;
 
 /** By the clock and by the time that events carry, which some tests set. */
@@ -100,6 +103,7 @@ const catchUp = () => {
     isLost = Boolean(only && !name.includes(only)) || SKIPPED.some(part => name.includes(part)) || !h.app.isInteractionEnabled();
     if (isLost) return;
     recorder = new Recorder();
+    watchActions();
     stateThen = {};
     // What earlier cases tapped is kept in the module.
     (h.app.constructor as unknown as { resetTapTwice(): void }).resetTapTwice();
@@ -133,15 +137,38 @@ const settled = () => {
   toolThen = h.state.activeTool.type;
   undoThen = h.history.undoStack.length;
   const area = recorder?.typing;
-  areaThen = { area, since: area === areaThen.area ? areaThen.since : performance.now(), value: area?.value ?? "", from: area?.selectionStart ?? 0, to: area?.selectionEnd ?? 0 };
+  if (area !== areaThen.area) requestAnimationFrame(() => { areaListening = area ?? null; });
+  areaThen = { area, value: area?.value ?? "", from: area?.selectionStart ?? 0, to: area?.selectionEnd ?? 0 };
   before = clocks();
 };
 
+/** What a button of a panel, or the test itself, makes the action manager do. */
+const watchActions = () => {
+  const { actionManager } = h.app;
+  for (const action of Object.values(actionManager.actions)) {
+    if (!action || "watched" in action.perform) continue;
+    const { perform } = action;
+    const watched = (...args: Parameters<typeof perform>) => {
+      performed ??= { do: "action", name: action.name, ...(args[2] !== null && args[2] !== undefined && { value: args[2] }) };
+      return perform(...args);
+    };
+    action.perform = Object.assign(watched, { watched: true });
+  }
+  if (Object.hasOwn(actionManager, "executeAction")) return;
+  const execute = actionManager.executeAction.bind(actionManager);
+  actionManager.executeAction = ((...args: Parameters<typeof execute>) => {
+    if (nested) return execute(...args);
+    // The test calls it in an `act` of its own, which would hold back what follows from it.
+    played("action", () => { flushSync(() => execute(...args)); });
+  }) as typeof execute;
+};
+
 /** Plays a step with the event the test meant, or lets the event through where there is no step for it. */
-const played = (step: { [key: string]: unknown; do: string } | null, play: () => void) => {
+const played = (given: { [key: string]: unknown; do: string } | "action" | null, play: () => void) => {
   if (nested) return play();
   catchUp();
   const waited = Math.round(Math.max(...clocks().map((now, i) => now - before[i]!)));
+  performed = null;
   nested++;
   try {
     play();
@@ -149,6 +176,7 @@ const played = (step: { [key: string]: unknown; do: string } | null, play: () =>
     nested--;
   }
   if (isLost) return;
+  const step = given === "action" ? performed as { do: string } | null : given;
   if (!step) isLost = true;
   else recorder?.write({ ...step, ...(waited >= 16 && waited < 10_000 && { wait: waited }) });
   settled();
@@ -165,7 +193,7 @@ for (const [name, phase] of [["pointerDown", "down"], ["pointerMove", "move"], [
     if (nested || !isCanvas(target)) return nested ? original[name](target, event) : played(null, () => original[name](target, event));
     const { clientX: x = 0, clientY: y = 0, pointerType, pointerId, button, buttons } = event;
     // The text area listens to presses beside it from the next frame on. Nobody is as quick as that.
-    if (phase === "down" && recorder?.typing && recorder.typing === areaThen.area && performance.now() - areaThen.since < 100) return true;
+    if (phase === "down" && recorder?.typing && recorder.typing !== areaListening) return true;
     if (button === 2) isRightDown = phase === "down";
     if (phase !== "move") isDown = phase === "down";
     const options = {
@@ -220,7 +248,7 @@ fireEvent.click = ((target: Element, event: any) => {
   const button = /^toolbar-(\w+)$/.exec(target?.getAttribute?.("data-testid") ?? "")?.[1];
   const tool = Object.values(TOOL_TYPE).find(type => type.toLowerCase() === button?.toLowerCase());
   const menuItem = target?.closest?.(".context-menu") && target.closest("[data-testid]")?.getAttribute("data-testid");
-  const step = menuItem ? { do: "menu", name: menuItem } : button === "lock" ? { do: "key", key: "q", code: "KeyQ" } : tool ? { do: "tool", tool } : null;
+  const step = menuItem ? { do: "menu", name: menuItem } : button === "lock" ? { do: "key", key: "q", code: "KeyQ" } : tool ? { do: "tool", tool } : "action";
   played(step, () => { original.click(target, event); });
   return true;
 }) as any;
@@ -233,8 +261,14 @@ fireEvent.input = ((target: Element, event: any) => {
 fireEvent.blur = ((target: Element, event: any) => {
   if (nested) return original.blur(target, event);
   // A press beside the text has done this already.
-  if (!isTyping(target) || isDown) return original.blur(target, event);
-  played({ do: "leave" }, () => { original.blur(target, event); });
+  if (target as unknown !== window && !isTyping(target) || isDown) return original.blur(target, event);
+  // The window goes away: the text area stays the active element.
+  played({ do: "away" }, () => { original.blur(target, event); });
+  return true;
+}) as any;
+fireEvent.focus = ((target: Element, event: any) => {
+  if (nested || target as unknown !== window) return original.focus(target, event);
+  played({ do: "back" }, () => { original.focus(target, event); });
   return true;
 }) as any;
 for (const name of ["touchStart", "touchMove", "touchEnd", "drop", "change", "paste"] as const) {
