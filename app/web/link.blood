@@ -31,8 +31,8 @@ priv fn open_link(waker: platform.Waker, program: str) -> Link needs { Native } 
     let pixels_file = Native.memfd_create(c"pages", 1)
     let size = SLOT_BYTES * SLOTS.to_u64()
     let is_sized = pixels_file >= 0 && Native.ftruncate(pixels_file, size.to_i64()) == 0
-    // PROT_READ, MAP_SHARED | MAP_NORESERVE
-    let pixels = if is_sized { Native.mmap(0, size, 1, 0x4001, pixels_file, 0) } else { std.u64.MAX }
+    // PROT_READ
+    let pixels = if is_sized { map_pixels(pixels_file, 1) } else { std.u64.MAX }
     let drained = Native.eventfd(0, 0x80000)
     let link = Link { pid: 0, socket: ends[0], pixels_file, pixels, thread: 0, drained }
     if pixels == std.u64.MAX || drained < 0 || !link.spawn(ends[1], program) {

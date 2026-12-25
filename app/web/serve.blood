@@ -96,6 +96,9 @@ priv fn serve_pages() -> i32 {
 
 priv fn run_host() -> i32 needs { Native, Library, Hook, std.Unsafe } {
     if !(std.os.target() is .Linux) { return 1 }
+    // RLIMIT_CORE, where 1 means no report of a crash, not even to a collector. They would hold what the person had open, and take seconds to write.
+    let limits: [u64; 2] = [1, 1]
+    let _ = Native.setrlimit(4, limits)
     // WebKit draws with the GPU driver but hands over plain memory, the only kind a window without a compositor can show.
     let _ = Native.setenv(c"WEBKIT_DMABUF_RENDERER_FORCE_SHM", c"1", 1)
     // Otherwise a video stops when its page goes fullscreen.
@@ -113,8 +116,8 @@ priv fn run_host() -> i32 needs { Native, Library, Hook, std.Unsafe } {
     // WebKit asks which monitor a window without a compositor is on, and GDK complains each time (G_LOG_LEVEL_CRITICAL).
     let _ = gtk(c"g_log_set_handler", c"Gdk".as_ptr(), 8, Hook.handled().raw(), 0)
     let _ = gtk(c"g_set_prgname", c"Cutboard".as_ptr())
-    // PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE
-    host.pixels = Native.mmap(0, SLOT_BYTES * SLOTS.to_u64(), 3, 0x4001, PIXELS_FD, 0)
+    // PROT_READ | PROT_WRITE
+    host.pixels = map_pixels(PIXELS_FD, 3)
     if host.pixels == std.u64.MAX { return 1 }
     host.register_types()
     let inbox = host.inbox

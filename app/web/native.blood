@@ -36,6 +36,8 @@ pub shareable extern service Native {
     @target(os: "linux")
     fn mmap(at: u64, size: u64, protection: i32, flags: i32, fd: i32, from: i64) -> u64 = "mmap";
     @target(os: "linux")
+    fn madvise(at: u64, size: u64, advice: i32) -> i32 = "madvise";
+    @target(os: "linux")
     fn munmap(at: u64, size: u64) -> i32 = "munmap";
     @target(os: "linux")
     fn spawn_actions(@ptr mut actions: [u64]) -> i32 = "posix_spawn_file_actions_init";
@@ -55,6 +57,8 @@ pub shareable extern service Native {
     fn thread_start(@ptr mut thread: [u64], attributes: u64, body: std.ffi.CFn<fn(u64) -> u64>, context: u64) -> i32 = "pthread_create";
     @target(os: "linux")
     fn thread_join(thread: u64, result: u64) -> i32 = "pthread_join";
+    @target(os: "linux")
+    fn setrlimit(what: i32, @ptr limits: [u64]) -> i32 = "setrlimit";
     @target(os: "linux")
     fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, replace: i32) -> i32 = "setenv";
     fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
@@ -93,4 +97,13 @@ priv fn text_at(at: u64) -> str needs { Native } {
 priv fn c_text(s: str) -> std.ffi.CStr needs { std.mem.Arena } {
     let end = s.find("\0") ?? s.len()
     std.ffi.CStr.from_str(s[0..end]) ?? c""
+}
+
+/// The memory both processes see. Most of it is never touched, but a crash report would walk through all of it, so it is left out of those.
+priv fn map_pixels(file: i32, protection: i32) -> u64 needs { Native } {
+    if !(std.os.target() is .Linux) { return std.u64.MAX }
+    // MAP_SHARED | MAP_NORESERVE, MADV_DONTDUMP
+    let at = Native.mmap(0, SLOT_BYTES * SLOTS.to_u64(), protection, 0x4001, file, 0)
+    if at != std.u64.MAX { let _ = Native.madvise(at, SLOT_BYTES * SLOTS.to_u64(), 16) }
+    at
 }

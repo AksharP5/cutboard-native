@@ -74,6 +74,10 @@ pub linear struct Pages {
     /// Why there are none, once something failed.
     trouble: Option<str>
     died_at: f64
+    /// WebKit keeps its pages in a sandbox of the system, unless that has failed.
+    is_sandboxed: bool
+    /// The web views have shown something since they started.
+    is_proven: bool
     pages: Vec<Page>
     /// Positions in the scene of the elements with pages, for `nonce`.
     embeds: Vec<u64>
@@ -102,7 +106,7 @@ pub linear struct Pages {
 
 pub fn Pages.new(move options: Options) -> Pages {
     Pages {
-        options: move options, views: Views.none(), is_open: false, trouble: .None, died_at: std.f64.NEG_INFINITY, pages: [], embeds: [], nonce: .None, count: 0, spare: []
+        options: move options, views: Views.none(), is_open: false, trouble: .None, died_at: std.f64.NEG_INFINITY, is_sandboxed: true, is_proven: false, pages: [], embeds: [], nonce: .None, count: 0, spare: []
         draws: [], requests: [], covered: [], focus: .None, pressed: .None, under: .None, is_window_focused: true, held_key: .None, held_text: "", is_composing: false
         is_clipboard_stale: true, is_lost: false, metrics: platform.Metrics { width: 0.0, height: 0.0, pixel_width: 0, pixel_height: 0, scale: 1.0 }, idle_since: .None, patch: []
     }
@@ -249,8 +253,9 @@ fn Pages.follow(mut p: Pages, app: platform.App, mut window: platform.Window, e:
 /// Opens the element's web view, and the process with all of them before the first.
 fn Pages.open_page(mut p: Pages, app: platform.App, window: platform.Window, i: u64, now: f64) needs { Native, platform.Sdl } {
     if !p.is_open {
-        p.views = Views.open(app.waker(), window, p.options) catch { NoViews { reason } => return p.give_up(reason) }
+        p.views = Views.open(app.waker(), window, p.options, p.is_sandboxed) catch { NoViews { reason } => return p.give_up(reason) }
         p.is_open = true
+        p.is_proven = false
         p.is_clipboard_stale = true
     }
     let number = p.pages[i].number
@@ -396,6 +401,10 @@ fn Pages.listen(mut p: Pages, mut app: platform.App, mut window: platform.Window
         if !p.is_open { return }
     }
     if is_alive { return }
+    if !p.is_proven && p.is_sandboxed {
+        p.is_sandboxed = false
+        return p.stop()
+    }
     if now - p.died_at < RESTART_MS { return p.give_up(NOT_FOUND) }
     p.died_at = now
     p.stop()
@@ -441,6 +450,7 @@ fn Pages.learn(mut p: Pages, mut app: platform.App, mut window: platform.Window,
 }
 
 fn Pages.take_frame(mut p: Pages, mut window: platform.Window, number: u32, n: u32, width: u32, height: u32, patches: [Patch]) needs { Native, platform.Sdl } fails { platform.Error } {
+    p.is_proven = true
     let .Some(i) = p.find(number) else { return }
     let layer = match p.pages[i].layer {
         .Some(layer) => layer
