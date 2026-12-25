@@ -11,27 +11,40 @@ fn describe_all(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
         sidebar: p.docked
         has_toolbar: p.shows_toolbar(e)
         has_pen_button: e.state.pen_detected
-        has_minimap: e.state.minimap_enabled && !p.device.is_phone()
+        has_minimap: p.shows_minimap(mut e)
     })
+    describe_element_popups(mut p, mut e, mut ui)
     if p.device.is_phone() { describe_phone(mut p, mut e, mut ui) } else { describe_desktop(mut p, mut e, mut ui) }
     let docked = describe_sidebar(mut p, mut e, mut ui)
     // The regions move aside for it at once.
     if docked != p.docked { ui.invalidate() }
     p.docked = docked
+    describe_link_popup(mut p, mut e, mut ui)
+    describe_context_menu(mut p, mut e, mut ui)
+    describe_cursor_hint(mut p, mut ui)
     describe_toast(mut p, mut e, mut ui)
     describe_dialogs(mut p, mut e, mut ui)
     describe_palette(mut p, mut e, mut ui)
     describe_help(mut p, mut e, mut ui)
+    p.follow_eye_dropper(e)
+    describe_eye_dropper(mut p, mut e, mut ui)
 }
 
 priv fn describe_desktop(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
     let r = p.regions
     let is_zen = e.state.zen_mode_enabled
+    describe_welcome(mut p, mut e, mut ui)
     ui.stack(widget.Box { key: "corner", pin: .Some(widget.Pin { l: r.area.x1, t: r.area.y1 }) }) { ui => main_menu(mut p, mut e, mut ui) }
-    let covered = geo.Bounds { x1: 0.0, y1: 0.0, x2: 0.0, y2: 0.0 }
+    p.regions.covered = geo.Bounds { x1: 0.0, y1: 0.0, x2: 0.0, y2: 0.0 }
     if p.shows_toolbar(e) {
         describe_toolbar(mut p, mut e, mut ui)
-        covered.y1 = r.toolbar.y2
+        if !is_zen { describe_hint(mut p, mut e, mut ui) }
+        p.regions.covered.y1 = r.toolbar.y2
+    }
+    if e.shows_style_panel() {
+        if p.zen_fade(mut ui, is_zen) is .Some(look) {
+            if p.device.is_compact() { describe_styles_column(mut p, mut e, mut ui, look) } else { describe_styles_panel(mut p, mut e, mut ui, look) }
+        }
     }
     if p.shows_toolbar(e) {
         if p.zen_fade(mut ui, is_zen) is .Some(look) {
@@ -41,21 +54,41 @@ priv fn describe_desktop(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) 
     }
     let beside = ui.screen().w - r.area.x2 + (if p.docked > 0.0 { 0.0 } else { ui.metrics.large_button + 12.0 })
     ui.row(widget.Box { key: "png jobs", gap: 12.0, pin: .Some(widget.Pin { r: beside, t: r.area.y1 }) }) { ui => describe_png_jobs(mut p, mut ui) }
+    describe_stats(mut p, mut e, mut ui)
+    describe_scroll_back(mut p, mut e, mut ui)
+    if p.shows_minimap(mut e) {
+        if p.zen_fade(mut ui, is_zen) is .Some(look) { describe_minimap(mut p, mut e, mut ui, look) }
+    }
     describe_footer(mut p, mut e, mut ui, is_zen)
-    p.regions.covered = covered
 }
+
+/// How tall the button back to the drawing is there.
+priv const PHONE_SCROLL_BACK: f64 = 40.0
 
 priv fn describe_phone(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
     let screen = ui.screen()
+    describe_welcome(mut p, mut e, mut ui)
     let covered = geo.Bounds { x1: 0.0, y1: 0.0, x2: 0.0, y2: 0.0 }
     if !e.state.view_mode_enabled {
         let w = geo.js.min(screen.w - 28.0, 450.0)
-        ui.column(key: "bottom bar", w: .Px(w), pin: .Some(widget.Pin { l: (screen.w - w) / 2.0, b: 10.0 })) { ui => describe_phone_tools(mut p, mut e, mut ui, w - 8.0) }
+        ui.column(key: "bottom bar", w: .Px(w), pin: .Some(widget.Pin { l: (screen.w - w) / 2.0, b: 10.0 })) { ui =>
+            if e.state.scrolled_outside && e.state.open_menu.is_none() && e.state.open_sidebar.is_none() {
+                ui.row(w: .Fill, justify: .Center, pad: widget.Pad { b: 8.0 }) { ui => scroll_back_button(mut p, mut e, mut ui, .None, PHONE_SCROLL_BACK) }
+            }
+            describe_styles_row(mut p, mut e, mut ui, w)
+            ui.block(h: .Px(4.0))
+            describe_phone_tools(mut p, mut e, mut ui, w - 8.0)
+        }
         covered.y2 = 54.0
+    } else if e.state.scrolled_outside && e.state.open_menu.is_none() {
+        scroll_back_button(mut p, mut e, mut ui, .Some(widget.Pin { l: (screen.w - p.scroll_back_width) / 2.0, b: 30.0 }), PHONE_SCROLL_BACK)
     }
     p.regions.covered = covered
     if e.is_linking() { return }
     let margin = ui.metrics.margin
+    // Smaller than the buttons of the toolbar.
+    let usual = ui.metrics.large_button
+    ui.metrics.large_button = 32.0
     ui.row(key: "top bar", pin: .Some(widget.Pin { l: margin, t: margin, r: margin }), justify: .Between) { ui =>
         main_menu(mut p, mut e, mut ui)
         ui.row(gap: 12.0) { ui =>
@@ -66,6 +99,7 @@ priv fn describe_phone(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
             }
         }
     }
+    ui.metrics.large_button = usual
 }
 
 /// `ExitViewModeButton`.

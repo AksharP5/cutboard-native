@@ -4,14 +4,14 @@
 namespace chrome
 
 pub struct Pictures {
-    priv all: Vec<Drawn> = []
+    priv all: Vec<Entry> = []
     /// Images that the description on screen may still show.
     priv retired: Vec<u32> = []
     priv serial: u64 = 0
 }
 
 /// A picture that a part shows under a name of its own.
-priv struct Drawn {
+priv struct Entry {
     key: str
     /// A hash of what it shows.
     version: u64
@@ -22,6 +22,7 @@ priv struct Drawn {
     since: f64 = 0.0
     /// The interface that is on screen shows it.
     is_used: bool = true
+    keeps: bool = false
 }
 
 /// What to draw, and for which room.
@@ -32,6 +33,8 @@ struct PictureOrder {
     /// It is made to fit in here. Smaller drawings keep their size, unless they are to fill it.
     room: geo.Size
     fills: bool = false
+    /// It stays for a while when nothing shows it.
+    keeps: bool = false
 }
 
 priv struct Work { picture: render.ExportPicture, pixels: raster.Pixels, next_row: u32 = 0, shown: Shown }
@@ -54,7 +57,7 @@ struct Shown {
 /// The picture under this name, or the one before it until it is finished. `make` is called when `version` changes.
 fn Pictures.show(mut s: Pictures, key: str, version: u64, now: f64, make: () -> PictureOrder) -> Option<Shown> {
     let at = s.all.find_index({ x => x.key == key }) ?? {
-        s.all.push(Drawn { key: key.clone(), version: ~version })
+        s.all.push(Entry { key: key.clone(), version: ~version })
         s.all.len() - 1
     }
     s.all[at].is_used = true
@@ -62,12 +65,17 @@ fn Pictures.show(mut s: Pictures, key: str, version: u64, now: f64, make: () -> 
         if !s.all[at].is_busy() { s.all[at].since = now }
         s.all[at].version = version
         s.all[at].work = .None
-        s.all[at].order = .Some(make())
+        let order = make()
+        s.all[at].keeps = order.keeps
+        s.all[at].order = .Some(move order)
     }
     s.all[at].shown
 }
 
-priv fn Drawn.is_busy(d: Drawn) -> bool { d.order.is_some() || d.work.is_some() }
+/// What a finished picture takes, 0 while there is none.
+priv fn Entry.bytes(d: Entry) -> u64 { if d.shown is .Some(s) && !d.is_busy() { (s.pixels.width * s.pixels.height).to_u64() * 4 } else { 0 } }
+
+priv fn Entry.is_busy(d: Entry) -> bool { d.order.is_some() || d.work.is_some() }
 
 /// Since when the picture is out of date, or `.None`.
 fn Pictures.behind_since(s: Pictures, key: str) -> Option<f64> {
@@ -88,20 +96,19 @@ fn Pictures.start_frame(mut s: Pictures) { for x in mut s.all { x.is_used = fals
 
 /// How many pixels are drawn between two frames.
 priv const SLICE: u64 = 1 << 20
+/// What getting an element ready to be drawn costs, in pixels.
+priv const ELEMENT_COST: u64 = 1 << 13
+/// How many bytes of pictures that are not on the screen are kept.
+priv const MOST_SPARE: u64 = 16 << 20
 
 /// Draws the next slice of what the interface shows, into `store`, which is the store that `paint` gets. `cache` has the
 /// pictures of the drawing's files. Call it once before every `paint`; `next_wake` says when there is more to do.
 pub fn Chrome.draw_pictures(mut c: Chrome, mut e: editor.Editor, mut store: raster.ImageStore, mut cache: render.ImageCache) needs { std.tasks.Tasks } {
     let density = c.ui.screen().scale
     for image in std.mem.take(mut c.parts.pictures.retired) { store.remove(image) }
+    c.parts.pictures.drop_unused(mut store)
     let left = SLICE
-    let i: u64 = 0
-    while i < c.parts.pictures.all.len() {
-        if !c.parts.pictures.all[i].is_used {
-            if c.parts.pictures.all[i].shown is .Some(old) { store.remove(old.image) }
-            let _ = try c.parts.pictures.all.swap_remove(i)
-            continue
-        }
+    for i in 0..c.parts.pictures.all.len() {
         if left > 0 && c.parts.pictures.all[i].draw(mut left, density, mut e.scene.env, mut c.fonts, mut cache) is .Some(work) {
             let Work { pixels, shown, .. } = move work
             if c.parts.pictures.all[i].shown is .Some(old) { c.parts.pictures.retired.push(old.image) }
@@ -112,15 +119,34 @@ pub fn Chrome.draw_pictures(mut c: Chrome, mut e: editor.Editor, mut store: rast
             c.parts.pictures.all[i].shown = .Some(shown)
             c.is_behind = true
         }
-        i += 1
+    }
+}
+
+/// Those of the library stay for when it is opened or scrolled again, the ones that came last above all.
+priv fn Pictures.drop_unused(mut s: Pictures, mut store: raster.ImageStore) {
+    let spare = MOST_SPARE
+    let i = s.all.len()
+    while i > 0 {
+        i -= 1
+        if s.all[i].is_used { continue }
+        let size = s.all[i].bytes()
+        if s.all[i].keeps && size > 0 && size <= spare {
+            spare -= size
+            continue
+        }
+        if s.all[i].shown is .Some(old) { store.remove(old.image) }
+        let _ = try s.all.remove(i)
     }
 }
 
 /// Gives back the picture when it is finished.
-priv fn Drawn.draw(
-    mut d: Drawn, mut left: u64, density: f64, mut env: model.Env, mut fonts: typeface.Fonts, mut cache: render.ImageCache
+priv fn Entry.draw(
+    mut d: Entry, mut left: u64, density: f64, mut env: model.Env, mut fonts: typeface.Fonts, mut cache: render.ImageCache
 ) -> Option<Work> needs { std.tasks.Tasks } {
-    if std.mem.take(mut d.order) is .Some(order) { d.work = .Some(start_work(order, density, mut env, mut fonts, mut cache)) }
+    if std.mem.take(mut d.order) is .Some(order) {
+        d.work = .Some(start_work(order, density, mut env, mut fonts, mut cache))
+        left = left.saturating_sub(order.elements.len() * ELEMENT_COST)
+    }
     let .Some(work) = std.mem.take(mut d.work) else { return .None }
     let width = work.pixels.width.to_u64()
     let rows = std.num.min(std.num.max(left / width, 1), (work.pixels.height - work.next_row).to_u64()).to_u32()
