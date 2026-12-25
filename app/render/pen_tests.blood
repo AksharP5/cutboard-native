@@ -1,0 +1,88 @@
+namespace render
+
+/// Whether a frame after a further sample shows what a new canvas does, but for what cutting curves to fixed point
+/// from another corner can change. While the stroke stays below and right of its first sample, frames must be small.
+priv fn draws_on(e: model.Element, points: [geo.Point], mut state: model.AppState, dpr: f64) -> Vec<str> needs { std.tasks.Tasks } {
+    let wrong: Vec<str> = []
+    let fonts = typeface.Fonts.none()
+    let images = ImageCache.new()
+    let over = OverlayInput {}
+    let input = SceneInput { dpr }
+    let scene = model.Scene.new([model.Element { id: "below", ty: .Rectangle, x: 40.0, y: 40.0, width: 200.0, height: 150.0, background_color: "#ffc9c9" }, e.clone()])
+    state.new_element = .Some(e.id.clone())
+    let canvas = Canvas.new()
+    let small: u64 = 0
+    let frames: u64 = 0
+    for i in 0..points.len() {
+        scene.elements[1].points.push(points[i])
+        scene.touch(1)
+        if i == points.len() - 1 { state.new_element = .None }
+        let painted = canvas.paint(scene, state, input, over, mut fonts, mut images)
+        let area: i64 = 0
+        for r in painted.rects { area += r.w.to_i64() * r.h.to_i64() }
+        frames += 1
+        if area < canvas.frame.width.to_i64() * canvas.frame.height.to_i64() / 8 { small += 1 }
+        if i % 9 != 0 && i + 1 < points.len() { continue }
+        let fresh = Canvas.new()
+        let _ = fresh.paint(scene, state, input, over, mut fonts, mut images)
+        let (count, most) = unlike(canvas.frame, fresh.frame)
+        if most > 64 || count > 24 { wrong.push("sample $i: $count pixels, off by $most") }
+    }
+    let box = geo.Bounds.of_points(points)
+    if box.x1 == points[0].x && box.y1 == points[0].y && small * 10 < frames * 9 { wrong.push("only $small of $frames frames were small") }
+    (move fonts).close()
+    wrong
+}
+
+test "a stroke that is being drawn looks like the finished one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let wrong: Vec<str> = []
+        for variability in [model.StrokeVariability.Constant, model.StrokeVariability.Variable] {
+            for (name, background, opacity, zoom, dpr) in [("plain", "transparent", 100.0f64, 1.0f64, 1.0f64), ("faint and filled", "#a5d8ff", 40.0, 1.3, 2.0)] {
+                let e = model.Element {
+                    id: "stroke", ty: .Freedraw, x: 160.0, y: 140.0, stroke_width: 4.0, stroke_variability: variability
+                    background_color: background.clone(), opacity
+                }
+                let state = model.AppState { width: 320.0, height: 280.0, zoom }
+                let points = [on_scribble(i).scale(0.2) for i in 0..260]
+                if name == "plain" { points[0] = geo.pt(-105.0, -75.0) }
+                for line in draws_on(e, points, mut state, dpr) { wrong.push("$name: $line") }
+            }
+        }
+        for line in wrong { std.sys.Stdio.write_out("$line\n")? }
+        assert wrong.is_empty()
+    }
+}
+
+test "a stroke in pieces is filled like its one outline" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for constant in [true, false] {
+            for turn in [0.0f64, 0.7] {
+                let points = [on_scribble(i * 3).scale(0.3) for i in 0..700]
+                let f = sketch.Freedraw { stroke_width: 3.0, constant }
+                let pieces = sketch.freedraw_pieces(points, [], f)
+                assert pieces.len() > 10
+                let whole = raster.List.new()
+                whole.fill(sketch.freedraw_path(sketch.freedraw_outline_points(points, [], f)), .NonZero, raster.Color.BLACK)
+                let parts = raster.List.new()
+                parts.fill_pieces(pieces, raster.Color.BLACK)
+                let view = geo.Affine.translation(150.0, 100.0).then_inner(geo.Affine.rotation(turn))
+                let a = raster.Pixels.new(300, 200)
+                let b = raster.Pixels.new(300, 200)
+                shoot_list(whole, view, mut a)
+                shoot_list(parts, view, mut b)
+                let (count, _) = unlike(a, b)
+                assert count == 0
+            }
+        }
+    }
+}
+
+/// Draws it in two halves, so that pieces lie outside of what is drawn on every side.
+priv fn shoot_list(list: raster.List, view: geo.Affine, mut out: raster.Pixels) needs { std.tasks.Tasks } {
+    let renderer = raster.Renderer.new()
+    let halves = [raster.IntRect.new(0, 0, 140, 200), raster.IntRect.new(140, 0, 160, 90), raster.IntRect.new(140, 90, 160, 110)]
+    let fonts = typeface.Fonts.none()
+    renderer.render(list, view, mut out, halves, .Some(raster.Color.WHITE), raster.ImageStore.new(), raster.ListStore.new(), typeface.GlyphShapes { fonts })
+    (move fonts).close()
+}

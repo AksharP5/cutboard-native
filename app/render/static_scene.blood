@@ -49,6 +49,15 @@ priv struct Known {
 
 priv const NO_ITEM: u32 = 0xFFFF_FFFF
 
+/// The stroke under the pen, of which a frame only draws what is new.
+priv struct LiveStroke {
+    slot: u32 = NO_ITEM
+    /// The generation of the drawing that `ink` is in.
+    generation: u32 = 0
+    color: raster.Color = raster.Color.TRANSPARENT
+    ink: sketch.FreedrawInk = sketch.FreedrawInk.new(sketch.Freedraw { stroke_width: 1.0 })
+}
+
 pub struct StaticScene {
     /// The scene under the elements' cached drawings: draw it with `lists()` and `view()`.
     pub list: raster.List = raster.List.new()
@@ -82,6 +91,9 @@ pub struct StaticScene {
     /// The same without the elements.
     priv settings_key: Option<u64> = .None
     priv in_view: Vec<u64> = []
+    priv live: LiveStroke = LiveStroke {}
+    /// `new_element` of the app state.
+    priv new_element: Option<str> = .None
     /// Whether an element with a link was in view. Selected ones hide their icon.
     priv has_links: bool = false
 }
@@ -143,6 +155,7 @@ pub fn StaticScene.update(
     s.in_view.clear()
     s.in_view.append_copy(s.visible)
     s.frame += 1
+    if s.new_element != state.new_element { s.new_element = state.new_element.clone() }
     std.mem.swap(mut s.items, mut s.shown)
     s.items.clear()
     s.kept_from.clear()
@@ -554,7 +567,7 @@ fn StaticScene.redraw(
     let was = s.drawings.slots[slot]
     if was.generation > 0 && was.version == owner.version && was.nonce == owner.version_nonce && was.look_epoch == s.look_epoch { return }
     s.look.style.is_embed_valid = e.ty is .Embeddable && input.valid_embeds.contains(e.id)
-    if s.drawings.renew(slot, draw_key(e, s.look, images)) {
+    if !s.redraw_ink(slot, e) && s.drawings.renew(slot, draw_key(e, s.look, images)) {
         let list = s.drawings.slots[slot].list
         let look = std.mem.replace(mut s.look, Look {})
         let drawn = raster.List.new()
@@ -566,6 +579,32 @@ fn StaticScene.redraw(
     s.drawings.slots[slot].nonce = owner.version_nonce
     s.drawings.slots[slot].look_epoch = s.look_epoch
     s.drawings.slots[slot].place_key = 0
+}
+
+/// Brings the drawing of the stroke under the pen up to date. False for all other elements.
+priv fn StaticScene.redraw_ink(mut s: StaticScene, slot: u32, e: model.Element) -> bool {
+    if !(e.ty is .Freedraw) || is_freedraw_filled(e) { return false }
+    let is_known = s.live.slot == slot && s.live.generation == s.drawings.slots[slot].generation
+    if !is_known && !is_element(s.new_element, e) { return false }
+    let list = s.drawings.slots[slot].list
+    let color = themed(e.stroke_color, s.look.style.is_dark)
+    let options = shape.freedraw_options(e)
+    if is_known && (s.live.color != color || s.live.ink.options != options || s.drawings.lists.get(list).is_empty()) { is_known = false }
+    if !is_known { s.live = LiveStroke { slot, color, ink: sketch.FreedrawInk.new(options) } }
+    let change = s.live.ink.follow(e.points, e.pressures)
+    if is_known && change.pieces.is_empty() { return true }
+    if is_known {
+        s.drawings.lists.refill(list, change.kept, change.pieces)
+        s.drawings.slots[slot].grown = change.bounds
+        s.drawings.slots[slot].grown_in = s.frame
+    } else {
+        s.drawings.lists.rebuild(list, { mut out => out.fill_pieces(change.pieces, color) })
+    }
+    // No key, so that it is made anew once another stroke is under the pen.
+    s.drawings.slots[slot].key = 0
+    s.drawings.slots[slot].generation += 1
+    s.live.generation = s.drawings.slots[slot].generation
+    true
 }
 
 /// Shows a drawing where it was put, unless its clip hides it.
@@ -632,6 +671,11 @@ priv fn StaticScene.compose(mut s: StaticScene) {
     if clip.is_some() { s.list.pop() }
 }
 
+/// Whether nothing but the content of the drawing can differ, from one generation to the next.
+priv fn is_same_place(was: Item, now: Item) -> bool {
+    was.generation + 1 == now.generation && was == Item { generation: was.generation, bounds: was.bounds, ..now }
+}
+
 /// Damages the old and new places of everything that changed, came, went or changed its place in the order.
 priv fn StaticScene.compare(s: StaticScene, mut damage: Damage) {
     let last = s.frame - 1
@@ -653,6 +697,10 @@ priv fn StaticScene.compare(s: StaticScene, mut damage: Damage) {
         if s.shown[order] == item && order.to_i64() > reached {
             reached = order.to_i64()
             kept[order] = true
+        } else if order.to_i64() > reached && d.grown_in == s.frame && is_same_place(s.shown[order], item) {
+            reached = order.to_i64()
+            kept[order] = true
+            damage.add_world(map_bounds(item.world, d.grown), s.scroll)
         } else {
             damage.add_world(item.bounds, s.scroll)
         }
