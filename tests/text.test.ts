@@ -6,7 +6,7 @@ import { createCanvas, GlobalFonts, loadImage, SvgExportFlag } from "@napi-rs/ca
 import { z } from "zod";
 import { applyBrowserTextBehavior } from "../engine/text.ts";
 import { projectRoot } from "../agent/client.ts";
-import { chromiumExecutable, chromiumScratchDirectory } from "../engine/chromium.ts";
+import { chromiumExecutable, chromiumScratchDirectory } from "../oracle/chromium.ts";
 
 const font = "Cutboard text regression";
 GlobalFonts.registerFromPath(join(projectRoot, "assets/fonts/font-9.ttf"), font);

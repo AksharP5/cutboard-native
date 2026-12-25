@@ -1,27 +1,11 @@
 namespace typeface
 
-priv layer SystemFonts.OnePerScript: SystemFonts {
-    fn files() -> Vec<str> {
-        let out: Vec<str> = ["app/typeface/fixtures/color/NotoColorEmoji.ttf"]
-        for name in std.text.split("Arabic Bengali Devanagari Gujarati Gurmukhi Hebrew Kannada Khmer Lao Malayalam Mongolian Myanmar NKo Oriya Sinhala Syriac Tamil Telugu Thaana Thai", " ") {
-            out.push("app/typeface/fixtures/fonts/NotoSans${name}-Regular.ttf")
-        }
-        out
-    }
-}
-
-/// Only fonts that are not among the well-known ones, and one that isn't there.
-priv layer SystemFonts.Odd: SystemFonts {
-    fn files() -> Vec<str> {
-        ["app/typeface/fixtures/fonts/Gone-Regular.ttf", "app/typeface/fixtures/fonts/NotoNastaliqUrdu-Regular.ttf"]
-    }
-}
-
 test "text the bundled fonts lack is as wide as in Chromium" {
-    provide { std.sys.SystemFs, std.tasks.PoolTasks, SystemFonts.OnePerScript } {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
         let doc = std.json.Doc.parse(fixture("system_widths")?)?
         let fonts = test_fonts()?
         defer fonts.close()
+        let finder = FontFinder.new(["app/typeface/fixtures/color/NotoColorEmoji.ttf", "app/typeface/fixtures/fonts"], .None)
         let report = Report {}
         let root = doc.root()
         for i in 0..root.len() {
@@ -29,7 +13,7 @@ test "text the bundled fonts lack is as wide as in Chromium" {
             let text = text_of(field(c, "text")?)
             let font = Font { family: num(c, "family").to_u32(), size: num(c, "size") }
             let width = get_line_width(mut fonts, text, font)
-            if fonts.load_missing() { width = get_line_width(mut fonts, text, font) }
+            if fonts.load_missing(mut finder) { width = get_line_width(mut fonts, text, font) }
             if (width - num(c, "width")).abs() > 0.002 {
                 note(mut report, "family ${font.family} ${font.size}px '${text}': ${width}, not ${num(c, "width")}")
             }
@@ -40,20 +24,22 @@ test "text the bundled fonts lack is as wide as in Chromium" {
 }
 
 test "any font that has the characters is used when no well-known one does" {
-    provide { std.sys.SystemFs, std.tasks.PoolTasks, SystemFonts.Odd } {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
         let fonts = test_fonts()?
         defer fonts.close()
+        // Not one of the well-known fonts, and one that isn't there.
+        let finder = FontFinder.new(["app/typeface/fixtures/fonts/Gone-Regular.ttf", "app/typeface/fixtures/fonts/NotoNastaliqUrdu-Regular.ttf"], .None)
         let font = Font { family: 5, size: 20.0 }
         let _ = get_line_width(mut fonts, "hello", font)
         assert !fonts.needs_system()
         let without = get_line_width(mut fonts, "زندہ", font)
         assert fonts.needs_system()
-        assert fonts.load_missing()
+        assert fonts.load_missing(mut finder)
         assert get_line_width(mut fonts, "زندہ", font) != without
         assert !fonts.needs_system()
         // Nothing has Thai, and that is only found out once.
         let _ = get_line_width(mut fonts, "ไทย", font)
-        assert !fonts.load_missing()
+        assert !fonts.load_missing(mut finder)
         let _ = get_line_width(mut fonts, "ไทย ไทย", font)
         assert !fonts.needs_system()
     }

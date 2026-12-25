@@ -1,0 +1,66 @@
+/// Looks for installed fonts on a thread of its own, so that drawing goes on while thousands of files are read. Text
+/// shows the boxes of missing characters until the answer comes.
+namespace cutboard
+
+/// Whose text needs the fonts. Each has its own.
+@derive(Copy)
+enum Owner { Drawing, Interface }
+
+struct Question { wanted: typeface.Wanted, owner: Owner }
+linear struct Answer { found: typeface.Found, owner: Owner }
+
+fn Answer.close(move answer: Answer) {
+    let Answer { found, .. } = move answer
+    found.close()
+}
+
+/// `Event.Wake` with this code means that there are answers.
+const FONTS_FOUND: i32 = 1
+
+/// Answers questions until its scope is cancelled, and sleeps while there are none. `places` and `index` are those of
+/// `typeface.FontFinder.new`.
+fn answer_font_questions(
+    questions: std.sync.Channel<Question>, answers: std.sync.Channel<Answer>, places: Vec<str>, index: Option<str>, waker: platform.Waker,
+) needs { std.sys.Fs, std.tasks.Tasks, platform.Sdl } {
+    let for_drawing = typeface.FontFinder.new(places.clone(), index.clone())
+    let for_interface = typeface.FontFinder.new(places.clone(), index.clone())
+    while (try questions.recv()) is .Ok(question) {
+        let answer = Answer {
+            owner: question.owner
+            found: match question.owner {
+                .Drawing => for_drawing.find(question.wanted)
+                .Interface => for_interface.find(question.wanted)
+            }
+        }
+        if answer.found.is_empty() {
+            answer.close()
+            continue
+        }
+        match move answers.try_send(move answer) {
+            .Ok(_) => waker.wake(FONTS_FOUND)
+            .Err(.Full { item }) | .Err(.Closed { item }) => item.close()
+        }
+    }
+}
+
+/// Asks for what the text just shown lacks.
+fn Desk.ask_for_fonts(mut d: Desk, questions: std.sync.Channel<Question>) {
+    if d.editor.fonts.take_missing() is .Some(wanted) { let _ = questions.try_send(Question { wanted, owner: .Drawing }) }
+    if d.chrome.fonts.take_missing() is .Some(wanted) { let _ = questions.try_send(Question { wanted, owner: .Interface }) }
+}
+
+/// Uses the fonts that were found.
+fn Desk.take_fonts(mut d: Desk, answers: std.sync.Channel<Answer>) {
+    while answers.try_recv() is .Ok(answer) {
+        let Answer { found, owner } = move answer
+        match owner {
+            .Drawing => { if d.editor.fonts.add(move found) { d.view.fonts_changed() } }
+            .Interface => {
+                if d.chrome.fonts.add(move found) {
+                    d.chrome.ui.fonts_changed()
+                    d.chrome.invalidate()
+                }
+            }
+        }
+    }
+}
