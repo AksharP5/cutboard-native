@@ -1,5 +1,5 @@
 """A small window to drag something out of: `drag_source.py text WORDS`, `drag_source.py files PATH...` as programs made
-with GTK offer them, or `drag_source.py uris PATH...` as others do."""
+with GTK offer them, or `drag_source.py uris PATH...` as others do. Ends once it is dropped."""
 
 import sys
 
@@ -23,6 +23,7 @@ def show(app):
     else:
         content = Gdk.ContentProvider.new_for_value(" ".join(given))
     source.set_content(content)
+    source.connect("drag-end", lambda *_: app.quit())
     window.set_child(Gtk.Label(label="drag me"))
     window.add_controller(source)
     window.present()
