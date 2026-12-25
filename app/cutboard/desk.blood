@@ -50,6 +50,8 @@ pub linear struct Desk {
     library_stamp: str
     /// The export that the person stopped last, for the worker that draws it.
     stopped_export: u32
+    /// The text that this window selected last, while it is selected.
+    selected: str
     is_closing: bool
 }
 
@@ -95,7 +97,7 @@ pub fn Desk.open(move window: platform.Window, move settings: Settings, places: 
         window: move window, editor: move e, chrome: move interface, cursor: .Auto, is_typing: false, images: render.ImageCache.new(), view: move view, pages: move pages
         time, buttons: 0, title: "", dialogs: [], folder: platform.documents_dir() ?? "", cursors: Cursors {}, jobs: [], opening: 0
         settings: move settings, size: geo.Size { width: size.width, height: size.height }
-        host: move host, due: .None, drawing: 0, arrival: .None, asking: .None, given_up: .None, plan: .None, changed_file: .None, trouble: "", language, library_stamp: "", stopped_export: 0, is_closing: false
+        host: move host, due: .None, drawing: 0, arrival: .None, asking: .None, given_up: .None, plan: .None, changed_file: .None, trouble: "", language, library_stamp: "", stopped_export: 0, selected: "", is_closing: false
     }
     desk.set_time_zone()
     desk
@@ -277,6 +279,7 @@ pub fn Desk.show(mut d: Desk, mut app: platform.App) -> bool needs { std.sys.Fs,
     let cursor = if d.chrome.cursor() is .Some(c) { interface_cursor(c) } else if d.pages.cursor() is .Some(c) { c } else { d.cursors.get(mut app, d.cursor, d.window.metrics().scale, mut d.editor.fonts) }
     if cursor != app.current_cursor() { app.set_cursor(cursor) }
     d.follow_caret(mut app)
+    d.follow_selection()
     app.clear_timer(NEXT_FRAME)
     if d.editor.is_animating() { return true }
     let due = std.f64.INFINITY
@@ -303,6 +306,15 @@ priv fn Desk.caret(d: Desk) -> Option<platform.Rect> {
     if d.pages.caret() is .Some(at) { return .Some(at) }
     let c = (if d.chrome.ui.is_typing() { d.chrome.ui.caret() } else { d.editor.text_caret() })?
     .Some(platform.Rect { x: c.x1.to_i32(), y: c.y1.to_i32(), w: (c.x2 - c.x1).to_i32(), h: (c.y2 - c.y1).to_i32() })
+}
+
+/// On Linux, text that is selected can be pasted elsewhere with the wheel button.
+priv fn Desk.follow_selection(mut d: Desk) needs { platform.Sdl } {
+    if !editor.IS_LINUX || d.buttons != 0 { return }
+    let text = if d.chrome.ui.is_typing() { d.chrome.ui.selected_text() } else { d.editor.selected_text() }
+    if text == d.selected { return }
+    if text != "" { platform.write_primary_text(text) }
+    d.selected = move text
 }
 
 /// Has the system type text, with its input method next to the caret, while there is a caret.

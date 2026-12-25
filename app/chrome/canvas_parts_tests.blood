@@ -176,3 +176,74 @@ test "the link of a shape is written, followed, changed and removed over it" { p
     s.click(.Button, "Remove")?
     assert s.e.scene.elements[0].link.is_none() && s.e.state.show_hyperlink_popup is .Hidden
 } }
+
+test "the buttons beside a generated page copy it and give it the window" { provide { std.sys.SystemFs } {
+    let s = Stage.open()?
+    defer s.close()
+    s.draw("r")
+    s.e.scene.elements[0].ty = .Iframe
+    s.e.scene.elements[0].custom_data = .Some(std.json.Value.parse("{\"generationData\":{\"status\":\"done\",\"html\":\"<p>Hi\"}}") ?? .Null)
+    s.c.invalidate()
+    s.settle()
+    s.click(.Button, "Copy source to clipboard")?
+    assert s.asked.any({ x => x is .WriteClipboard { content, .. } && content.text == "<p>Hi" })
+    assert s.e.state.active_embeddable.is_none()
+    s.click(.Button, "Enter fullscreen")?
+    let id = s.e.scene.elements[0].id.clone()
+    assert s.asked.any({ x => x is .ShowPageFullScreen { element_id } && element_id == id })
+    assert s.e.state.active_embeddable == .Some(model.ActiveEmbeddable { element_id: id.clone(), state: .Active })
+    // Nothing to show of one that is still being made.
+    s.e.scene.elements[0].custom_data = .Some(std.json.Value.parse("{\"generationData\":{\"status\":\"pending\"}}") ?? .Null)
+    s.c.invalidate()
+    s.settle()
+    assert !s.has(.Button, "Enter fullscreen")
+} }
+
+test "the wheel button pastes what was selected last, unless it pans" { provide { std.sys.SystemFs } {
+    if !editor.IS_LINUX { return }
+    let s = Stage.open()?
+    defer s.close()
+    s.click_at(700.0, 500.0, MIDDLE)
+    s.answer_primary("elsewhere")
+    assert s.e.scene.elements.len() == 1 && s.e.scene.elements[0].text == "elsewhere"
+    // A hand that slips by a pixel has not dragged.
+    s.point(.Move, 700.0, 700.0)
+    s.point(.Down, 700.0, 700.0, MIDDLE)
+    s.send(.Pointer(editor.Pointer { phase: .Move, x: 701.0, y: 700.0, buttons: 4 }))
+    s.point(.Up, 701.0, 700.0, MIDDLE)
+    assert s.asked.any({ x => x is .ReadPrimary { .. } })
+    s.asked.clear()
+    let before = s.e.state.scroll_x
+    s.point(.Down, 700.0, 700.0, MIDDLE)
+    s.send(.Pointer(editor.Pointer { phase: .Move, x: 740.0, y: 700.0, buttons: 4 }))
+    s.point(.Up, 740.0, 700.0, MIDDLE)
+    near("panned", s.e.state.scroll_x - before, 40.0)
+    assert !s.asked.any({ x => x is .ReadPrimary { .. } })
+
+    // In the text being edited it only pans; beside it, it pastes and the edit goes on.
+    s.key("t")
+    s.click_at(900.0, 300.0)
+    s.type_text("abc")
+    s.click_at(905.0, 300.0, MIDDLE)
+    assert !s.asked.any({ x => x is .ReadPrimary { .. } })
+    s.click_at(500.0, 650.0, MIDDLE)
+    s.answer_primary("beside")
+    assert s.e.text_editor.is_open
+    assert s.e.scene.elements.any({ x => x.text == "beside" }) && s.e.scene.elements.any({ x => x.text == "abc" })
+} }
+
+test "the wheel button pastes into a field where it is pressed" { provide { std.sys.SystemFs } {
+    if !editor.IS_LINUX { return }
+    let s = Stage.open()?
+    defer s.close()
+    s.key("f", CTRL)
+    s.type_text("find")
+    s.key("a", CTRL)
+    std.test.assert_eq("selected", s.c.ui.selected_text(), "find")
+    let at = s.place(.TextField, "Find on canvas...")?
+    s.click_at(at.x, at.y, MIDDLE)
+    assert s.c.ui.selected_text() == "" && s.e.scene.elements.is_empty()
+    s.answer_primary("er")
+    s.key("a", CTRL)
+    std.test.assert_eq("pasted", s.c.ui.selected_text(), "finder")
+} }

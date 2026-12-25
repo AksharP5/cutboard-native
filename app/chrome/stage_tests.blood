@@ -64,7 +64,7 @@ fn Stage.wait(mut s: Stage, ms: f64) {
 struct Press { button: editor.Button = .Left, clicks: u32 = 1, mods: editor.Mods = editor.Mods {}, device: model.PointerType = .Mouse }
 
 fn Stage.point(mut s: Stage, phase: editor.Phase, x: f64, y: f64, p: Press = Press {}) {
-    let buttons: u32 = if phase is .Up || phase is .Move { 0 } else if p.button is .Right { 2 } else { 1 }
+    let buttons: u32 = if phase is .Up || phase is .Move { 0 } else if p.button is .Right { 2 } else if p.button is .Middle { 4 } else { 1 }
     s.send(.Pointer(editor.Pointer { phase, x, y, button: p.button, buttons, clicks: p.clicks, mods: p.mods, device: p.device, pressure: if buttons > 0 { 0.5 } else { 0.0 } }))
 }
 
@@ -109,6 +109,14 @@ fn Stage.paste(mut s: Stage, text: str) {
     s.key("v", CTRL)
     let asked: Option<u32> = .None
     for r in s.asked { if r is .ReadClipboard { id } { asked = .Some(id) } }
+    if asked is .Some(id) { s.send(.Reply(.Clipboard { id, content: editor.ClipboardContent { text: text.clone() } })) }
+}
+
+/// What the window gives when the wheel button pastes.
+fn Stage.answer_primary(mut s: Stage, text: str) {
+    let asked: Option<u32> = .None
+    for r in s.asked { if r is .ReadPrimary { id } { asked = .Some(id) } }
+    s.asked.clear()
     if asked is .Some(id) { s.send(.Reply(.Clipboard { id, content: editor.ClipboardContent { text: text.clone() } })) }
 }
 

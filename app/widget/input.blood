@@ -182,8 +182,14 @@ fn Ui.on_down(mut ui: Ui, p: Pointer) -> Route {
         ui.signals.push(Signal { id: node.id, act: .Context { x: p.x, y: p.y } })
         return .Ui
     }
-    if !(p.button is .Left) { return .Ui }
     let is_field = node.what is .Field
+    if p.button is .Middle && is_field {
+        ui.set_focus(node.id, false)
+        ui.field_down(control, Pointer { clicks: 1, ..p }, false)
+        ui.middle_field = node.id
+        return .Ui
+    }
+    if !(p.button is .Left) { return .Ui }
     let is_first = ui.focus != node.id
     if is_field || ui.nodes[control].has(FOCUSABLE) && ui.is_in_trap(control) { ui.set_focus(node.id, was_visible && !is_first) } else if !ui.is_in_trap(control) { ui.set_focus(0, false) }
     ui.holds.push(Hold { pointer: p.id, id: node.id, from: at, at, is_touch: p.is_touch, is_field, is_drag: node.has(DRAGGABLE) })
@@ -258,6 +264,10 @@ fn Ui.say_drag(mut ui: Ui, id: u64, d: Drag) {
 
 fn Ui.on_up(mut ui: Ui, p: Pointer) -> Route {
     let at = geo.pt(p.x, p.y)
+    if p.button is .Middle {
+        let id = std.mem.replace(mut ui.middle_field, 0)
+        if std.os.target() is .Linux && id != 0 && id == ui.focus { ui.requests.push(.PastePrimary) }
+    }
     let k = ui.holds.find_index({ h => h.pointer == p.id }) ?? {
         return if ui.hover_at(at) { .Ui } else { .Canvas }
     }

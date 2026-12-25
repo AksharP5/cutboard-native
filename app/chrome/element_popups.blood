@@ -86,16 +86,29 @@ priv fn canvas_buttons(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
     let look = widget.Style { base: widget.Look { fill: ui.theme.island_bg }, radii: raster.Radii.all(8.0), shadow: .Knob }
     let place = widget.Pin { t: at.y, ..at_left(ui, at.x + 10.0) }
     let name = p.t("labels.copySource")
-    let is_clicked = false
+    let copies = false
+    let fills_window = false
     ui.column(key: "canvas buttons", pin: .Some(place), pad: widget.Pad.all(5.0), gap: 6.0, style: .Some(look), is_solid: true) { ui =>
-        is_clicked = ui.button(name, skin: .Tool, icon: .Some(widget.Icon.Copy))
+        copies = ui.button(name, skin: .Tool, icon: .Some(widget.Icon.Copy))
         ui.tooltip(name, delay: TITLE_DELAY)
+        fills_window = ui.button(ENTER_FULLSCREEN, skin: .Tool, icon: .Some(widget.Icon.Fullscreen))
+        ui.tooltip(ENTER_FULLSCREEN, delay: TITLE_DELAY)
     }
-    if !is_clicked { return }
+    if fills_window {
+        let id = x.id.clone()
+        p.request(.ShowPageFullScreen { element_id: id.clone() })
+        e.state.active_embeddable = .Some(model.ActiveEmbeddable { element_id: move id, state: .Active })
+        p.commit(mut e)
+        return
+    }
+    if !copies { return }
     p.request(.WriteClipboard { id: e.next_id(), content: editor.ClipboardContent { text: html } })
     e.state.toast = .Some(model.Toast { message: "app.sourceCopied", duration: .Some(1500.0) })
     p.commit(mut e)
 }
+
+/// Upstream has no translation of it.
+priv const ENTER_FULLSCREEN: str = "Enter fullscreen"
 
 /// `customData.generationData.html` of a page that is done.
 priv fn generated_page(x: model.Element) -> Option<str> {
