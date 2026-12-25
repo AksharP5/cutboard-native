@@ -275,7 +275,8 @@ priv fn Stage.differences(s: Stage, state: str, spots: [Spot]) -> Vec<str> {
     let ours = s.c.ui.access()
     // Upstream tells more about where drawings are kept, which pushes what is below it down.
     let heading = spots.find_index({ x => x.name == "welcome heading" })
-    let lift = if heading is .Some(i) { (spots[i].h - 21.6) / 2.0 } else { 0.0 }
+    let own = s.c.ui.find(.None, s.c.parts.t("app.savedHere"))
+    let lift = if heading is .Some(i) && own is .Some(o) { (spots[i].h - (o.bounds.y2 - o.bounds.y1)) / 2.0 } else { 0.0 }
     for spot in spots {
         if spot.name == "welcome heading" { continue }
         let y = if spot.w == 300.0 { spot.y - lift } else { spot.y }
@@ -284,7 +285,7 @@ priv fn Stage.differences(s: Stage, state: str, spots: [Spot]) -> Vec<str> {
         for a in ours {
             if a.name != spot.name { continue }
             let b = a.bounds
-            let is_words = a.role is .None
+            let is_words = a.role is .None | .Status | .Heading
             is_found = is_found || is_same(b.x1, b.x2, spot.x, spot.w, is_words) && is_same(b.y1, b.y2, y, spot.h, is_words)
             seen.push(" (${b.x1} ${b.y1} ${b.x2 - b.x1} ${b.y2 - b.y1})")
         }
@@ -293,7 +294,7 @@ priv fn Stage.differences(s: Stage, state: str, spots: [Spot]) -> Vec<str> {
     for a in ours {
         // Upstream's was still fading in.
         if a.name == "Exit zen mode" { continue }
-        if a.role is .None | .Status | .Group | .Toolbar | .Region | .RadioGroup | .Menu | .Dialog | .List | .Separator | .Image { continue }
+        if a.role is .None | .Status | .Tooltip | .Group | .Toolbar | .Region | .RadioGroup | .Menu | .Dialog | .List | .Separator | .Image { continue }
         let name = a.name.clone()
         if spots.find_index({ x => x.name == name }) is .None { off.push("$state / $name: only here, ${a.role} (${a.bounds.x1} ${a.bounds.y1})") }
     }

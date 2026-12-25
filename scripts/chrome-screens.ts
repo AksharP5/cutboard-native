@@ -19,11 +19,14 @@ const result: [string, number, number, [string, ...number[]][]][] = [];
 for (const file of readdirSync(folder).filter((f) => f.endsWith(".json")).sort()) {
   const state = file.slice(0, -5);
   if (elsewhere.test(state)) continue;
+  // Zen mode has these fading out, and "Lasso" is the type of the tool instead of its name.
+  const isLeaving = (label: string) => state === "zen" && /^(Undo|Redo|Duplicate|Delete)$/.test(label);
+  const known = (label: string) => (label === "Lasso" ? "Lasso selection" : label);
   const elements: Element[] = await Bun.file(join(folder, file)).json();
   const [, , width, height] = elements[0]!.box;
   const list: [string, ...number[]][] = [];
   let skipped: Element | undefined;
-  for (const [i, { depth, tag, cls, name, text, box, style }] of elements.entries()) {
+  for (const [i, { depth, tag, cls, role, name, text, box, style }] of elements.entries()) {
     // Parents without a box of their own are not in the capture, so depth alone does not tell.
     if (skipped && depth > skipped.depth && (inside(box, skipped.box) || outside.test(skipped.cls ?? "") || skipped.style.opacity === "0")) continue;
     skipped = undefined;
@@ -31,13 +34,13 @@ for (const file of readdirSync(folder).filter((f) => f.endsWith(".json")).sort()
       skipped = elements[i];
       continue;
     }
-    const mayBeControl = (/^(button|a|input|textarea|select|label|li)$/.test(tag) && !/control-label/.test(cls ?? "")) || /eye-dropper-trigger/.test(cls ?? "");
+    const mayBeControl = (/^(button|a|input|textarea|select|label|li)$/.test(tag) && !/control-label/.test(cls ?? "")) || /eye-dropper-trigger|RadioGroup__choice/.test(cls ?? "") || role === "menuitem";
     if (mayBeControl) {
       const end = elements.findIndex((e, j) => j > i && e.depth <= depth);
       const words = elements.slice(i + 1, end < 0 ? undefined : end).map((e) => e.text);
       const label = name ?? text ?? nameless(elements[i]!) ?? words.find(Boolean);
       if (label) {
-        list.push([label, ...box]);
+        if (!isLeaving(label)) list.push([known(label), ...box]);
         // What is written inside a control is a part of it.
         skipped = elements[i];
       }

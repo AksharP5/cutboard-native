@@ -196,7 +196,7 @@ priv fn PickerState.open(mut s: PickerState, mut e: editor.Editor, k: Picker) {
 priv fn top_picks(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, k: Picker, mut picked: Option<str>) -> u64 {
     let values = [value_of(c) for c in k.picks]
     let is_custom = p.pinned(e, k.slot)
-    let reply = ui.strip("${k.label} top picks", values, widget.StripStyle { gap: 5.0, is_locked: k.slot is .None }) { ui, i =>
+    let reply = ui.strip("${k.label} top picks", values, widget.StripStyle { gap: gap_of_picks(mut ui, k.picks.len()), is_locked: k.slot is .None }) { ui, i =>
         let color = k.picks[i]
         if ui.swatch(color, color_of(color), is_on: k.color == .Some(color.clone())) { picked = .Some(color.clone()) }
         ui.tooltip(color, delay: TITLE_DELAY)
@@ -229,6 +229,19 @@ priv fn top_picks(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, k: Pick
         }
     }
     id
+}
+
+/// The picks share the width that the rest of the row leaves them, which the last layout tells.
+priv fn gap_of_picks(mut ui: widget.Ui, count: u64) -> f64 {
+    let id = ui.id("measure")
+    ui.block(key: "measure", pin: .Some(widget.Pin { l: 0.0, r: 0.0, t: 0.0 }), h: .Px(0.0))
+    let usual = 5.0
+    if count < 2 { return usual }
+    let .Some(row) = ui.rect(id) else {
+        ui.invalidate()
+        return usual
+    }
+    (row.x2 - row.x1 - 41.0 - 22.0 * count.to_f64()) / (count - 1).to_f64()
 }
 
 /// The spelling of a colour that was dragged, which was on show somewhere.
