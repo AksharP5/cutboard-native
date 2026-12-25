@@ -5,8 +5,6 @@ namespace chrome
 /// How far off a side may be.
 priv const SLACK: f64 = 1.0
 
-/// The same beside words in SemiBold, which are drawn with the Regular face and so are narrower.
-priv const BOLD_SLACK: f64 = 2.5
 
 /// How a state is compared with its capture.
 priv struct Match {
@@ -14,17 +12,16 @@ priv struct Match {
     skip: Vec<str> = []
     /// How far everything from there on is up because of it.
     gaps: Vec<Gap> = []
-    slack: f64 = SLACK
 }
 
 @derive(Copy)
 priv struct Gap { from: f64, up: f64 }
 
 /// Whether a box, from one place to another, is the one upstream has. The box of words may be wider in one of the two.
-priv fn is_same(from: f64, to: f64, start: f64, size: f64, is_words: bool = false, slack: f64 = SLACK) -> bool {
-    let near = (from - start).abs() <= slack
-    let far = (to - start - size).abs() <= slack
-    near && far || is_words && (near || far || (from + to - start * 2.0 - size).abs() <= slack * 2.0)
+priv fn is_same(from: f64, to: f64, start: f64, size: f64, is_words: bool = false) -> bool {
+    let near = (from - start).abs() <= SLACK
+    let far = (to - start - size).abs() <= SLACK
+    near && far || is_words && (near || far || (from + to - start * 2.0 - size).abs() <= SLACK * 2.0)
 }
 
 /// Whether a cap is one of the keys of a shortcut, which is described as a whole: it starts with its first key and ends
@@ -43,8 +40,8 @@ fn Stage.compare(mut s: Stage, state: str, m: Match = Match {}) needs { std.sys.
     let seen = s.c.ui.access()
     let folder = (try std.os.env("CHROME_PICTURES")).ok()
     if folder is .Some(to) {
-        s.picture("$to/$state.light.pam", false)?
-        s.picture("$to/$state.dark.pam", true)?
+        s.draw_to("$to/$state.light.pam", false)?
+        s.draw_to("$to/$state.dark.pam", true)?
     }
     let off = ""
     let compared: u64 = 0
@@ -73,7 +70,7 @@ fn Stage.compare(mut s: Stage, state: str, m: Match = Match {}) needs { std.sys.
             if is_unnamed && a.role is .TextField && b.x1 <= x && b.x2 >= x + w && b.y1 <= y && b.y2 >= y + h && b.y2 - b.y1 <= h + 26.0 { is_found = true }
             // A paragraph may be higher than its words.
             let is_level = is_same(b.y1, b.y2, y, h) || kind == "text" && (b.y1 - y).abs() <= SLACK && b.y2 < y + h
-            is_found = is_found || is_level && is_same(b.x1, b.x2, x, w, kind == "text", m.slack)
+            is_found = is_found || is_level && is_same(b.x1, b.x2, x, w, kind == "text")
             if !is_found && !is_unnamed { found.push(" (${b.x1} ${b.y1} ${b.x2 - b.x1} ${b.y2 - b.y1})") }
         }
         if !is_found { off.push("\n$state / $kind '$name':$found, upstream $x $y $w $h") }
@@ -118,7 +115,7 @@ test "clear canvas" { provide { std.sys.Host, std.tasks.PoolTasks } {
     s.draw("r")
     s.key("Delete", CTRL)
     s.wait(500.0)
-    s.compare("reset-confirm", slack: BOLD_SLACK)?
+    s.compare("reset-confirm")?
 } }
 
 test "toast" { provide { std.sys.Host, std.tasks.PoolTasks } {
