@@ -4,6 +4,8 @@ so only run it on a computer that nobody is using."""
 
 import ctypes
 import ctypes.util
+import os
+import signal
 import subprocess
 import tempfile
 import time
@@ -217,5 +219,10 @@ def answer_dialog(hands, path):
     hands.key("Enter")
 
 
-def kill(program):
-    program.kill()
+def open_file(program, path, home):
+    """As a double-click in the Finder."""
+    subprocess.run(["open", "--env", f"CUTBOARD_HOME={home}", "-a", program.parents[2], path], check=True, timeout=30)
+
+
+def kill(pid):
+    os.kill(pid, signal.SIGKILL)

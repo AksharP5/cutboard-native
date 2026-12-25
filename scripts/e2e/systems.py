@@ -2,7 +2,7 @@
 
     python scripts/e2e/systems.py PROGRAM [--shots FOLDER] [--only NAME]
 
-It takes over the mouse, the keyboard and the clipboard of the desktop it runs on, so only run it on a computer that nobody is
+The program has to be installed for the step `file_manager`. It takes over the mouse, the keyboard and the clipboard of the desktop it runs on, so only run it on a computer that nobody is
 using, such as a CI runner. Drawings and settings go to a temporary folder. `draw.py` and `documents.py` do the same on Linux.
 """
 
@@ -161,7 +161,7 @@ class App:
 
     def end(self):
         if self.program.poll() is None:
-            system.kill(self.program)
+            system.kill(self.program.pid)
         self.program.wait(10)
         self.log.flush()
         return Path(self.log.name).read_text("utf-8", "replace")
@@ -273,7 +273,7 @@ def keeps_work(start, folder):
     a.hands.key("Escape")
     wait_for(lambda: a.pixel(100, 500) == before, "canvas after the question")
     time.sleep(1.5)
-    system.kill(a.program)
+    system.kill(a.program.pid)
     a.program.wait(10)
     assert len(json.loads(path.read_text("utf-8"))["elements"]) == 1
     again = start(path)
@@ -330,6 +330,31 @@ def web_page(start, folder):
     assert a.quit() == 0
 
 
+def file_manager(start, folder):
+    """A drawing opened as the Explorer and the Finder do, while the program isn't running and while it is."""
+    green = {"fillStyle": "solid", "backgroundColor": "#b2f2bb"}
+    red = {"fillStyle": "solid", "backgroundColor": "#ffc9c9"}
+    known = {w.pid for w in system.windows()}
+    fresh = lambda: [w for w in system.windows() if w.pid not in known and "cutboard" in (w.title + w.kind).lower()]
+    # A drawing opens with its middle in the middle of the window.
+    middle = lambda w: system.look(round(w.x + w.width / 2), round(w.y + w.height / 2), 1, 1).pixel(0, 0)
+    try:
+        for name, look, color in (("From outside é", green, (178, 242, 187)), ("Another", red, (255, 201, 201))):
+            path = write(folder / f"{name}.excalidraw", box("a", **look))
+            system.open_file(start.program, path, folder / "home")
+            wait_for(lambda: any(near(middle(w), color, 6) for w in fresh()[:1]), f"window with {path.name}")
+            system.look().save(start.shots / f"opened-{'first' if look is green else 'second'}.png")
+        if sys.platform == "darwin":
+            [app, *_] = fresh()
+            names = system.of_process(app.pid, "get name of menu bar items of menu bar 1")
+            assert "Cutboard" in names and "Window" in names, names
+            Hands().key("cmd+q")
+            wait_for(lambda: app.pid not in {w.pid for w in system.windows()}, "end after Cmd+Q")
+    finally:
+        for pid in {w.pid for w in fresh()}:
+            system.kill(pid)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("program", type=Path)
@@ -337,7 +362,7 @@ def main():
     parser.add_argument("--only", help="part of the name of the steps to run")
     options, failed = parser.parse_args(), []
     options.shots.mkdir(parents=True, exist_ok=True)
-    for do in (draws, clipboard, keeps_work, agents, web_page):
+    for do in (draws, clipboard, keeps_work, agents, web_page, file_manager):
         if options.only and options.only not in do.__name__:
             continue
         with tempfile.TemporaryDirectory(prefix="cutboard-e2e-", ignore_cleanup_errors=True) as folder:
@@ -347,6 +372,7 @@ def main():
                 apps.append(App(options.program.resolve(), folder, options.shots, *arguments))
                 return apps[-1]
 
+            start.program, start.shots = options.program.resolve(), options.shots
             try:
                 do(start, Path(folder).resolve())
                 print(f"ok    {do.__name__}", flush=True)

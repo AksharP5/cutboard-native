@@ -2,6 +2,7 @@
 It uses the real desktop of whoever runs it, so only run it on a computer that nobody is using, such as a CI runner."""
 
 import ctypes
+import os
 import subprocess
 import time
 from ctypes import wintypes
@@ -209,5 +210,11 @@ def answer_dialog(hands, path):
     hands.key("Enter")
 
 
-def kill(program):
-    subprocess.run(["taskkill", "/F", "/PID", str(program.pid)], capture_output=True, check=True)
+def open_file(program, path, home):
+    """As a double-click in the Explorer, which starts what is installed for the type."""
+    os.environ["CUTBOARD_HOME"] = str(home)
+    os.startfile(path)
+
+
+def kill(pid):
+    subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, check=True)
