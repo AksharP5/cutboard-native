@@ -18,7 +18,8 @@ priv fn compare_shaping(path: str) -> str needs { std.sys.Fs } fails { std.sys.I
         let group = item(root, i)?
         let file = text_of(field(group, "font")?)
         let d = std.sys.Fs.read(file)?
-        let f = Face { file: 0, index: 0 }
+        let index = if group.get("index") is .Some(n) { number_of(n).to_u32() } else { 0 }
+        let f = Face { file: 0, index }
         f.open(d)
         let script = script_named(text_of(field(group, "script")?))
         let is_rtl = field(group, "rtl")?.as_bool() ?? false
@@ -43,7 +44,7 @@ priv fn compare_shaping(path: str) -> str needs { std.sys.Fs } fails { std.sys.I
             let got = ["${g.id.to_f64()}/${g.cluster.to_f64()}/${g.width().to_f64()}/${g.x.to_f64()}/${g.y.to_f64()}" for g in b.glyphs]
             if "${got}" != "${want}" {
                 let codes = [std.text.fmt_hex_u64_upper(c.to_u64(), 4) for c in text.chars()]
-                note(mut report, "${script} ${codes}\n   ${got}\n   ${want}")
+                note(mut report, "${script} ${index} ${codes}\n   ${got}\n   ${want}")
             }
         }
     }
@@ -53,6 +54,13 @@ priv fn compare_shaping(path: str) -> str needs { std.sys.Fs } fails { std.sys.I
 test "scripts are shaped as HarfBuzz shapes them" {
     provide { std.sys.SystemFs } {
         let wrong = compare_shaping("app/typeface/fixtures/shaping.json")?
+        assert wrong.starts_with("0 of ")
+    }
+}
+
+test "Apple's tables shape as HarfBuzz has them" {
+    provide { std.sys.SystemFs } {
+        let wrong = compare_shaping("app/typeface/fixtures/morx.json")?
         assert wrong.starts_with("0 of ")
     }
 }

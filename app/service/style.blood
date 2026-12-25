@@ -1,0 +1,94 @@
+/// The style new elements get, as the fields of an element.
+namespace service
+
+/// The current style as fields for a new element of this type; an empty type gives all of them.
+priv fn style_fields(s: model.AppState, ty: str) -> Fields {
+    let out = Fields {}
+    out.set_text("strokeColor", s.current_item_stroke_color)
+    out.set_text("backgroundColor", s.current_item_background_color)
+    out.set_text("fillStyle", s.current_item_fill_style.name())
+    out.set_number("strokeWidth", model.get_stroke_width_by_key(if ty == "freedraw" { .Freedraw } else { .Rectangle }, s.current_item_stroke_width_key))
+    out.set_text("strokeStyle", s.current_item_stroke_style.name())
+    out.set_number("roughness", s.current_item_roughness)
+    out.set_number("opacity", s.current_item_opacity)
+    if ty == "" || ty == "text" {
+        out.set_number("fontSize", s.current_item_font_size)
+        match s.current_item_font_family {
+            .BuiltIn(id) => out.set_number("fontFamily", id.to_f64())
+            .Custom(name) => out.set_text("fontFamily", name)
+        }
+        out.set_text("textAlign", s.current_item_text_align.name())
+    }
+    if ty == "" || ty == "arrow" {
+        out.set("startArrowhead", arrowhead_value(s.current_item_start_arrowhead))
+        out.set("endArrowhead", arrowhead_value(s.current_item_end_arrowhead))
+    }
+    let is_round = s.current_item_roundness is .Round
+    if ty == "" {
+        out.set_text("arrowType", s.current_item_arrow_type.name())
+        out.set_text("roundness", if is_round { "round" } else { "sharp" })
+        return out
+    }
+    if ty == "arrow" {
+        out.set_flag("elbowed", s.current_item_arrow_type is .Elbow)
+        is_round = s.current_item_arrow_type is .Round
+    }
+    if is_roundable(ty) { out.set("roundness", roundness_value(is_round, ty)) }
+    out
+}
+
+/// `canChangeRoundness`
+priv fn is_roundable(ty: str) -> bool {
+    match ty {
+        "rectangle" | "iframe" | "embeddable" | "line" | "diamond" | "image" | "arrow" => true
+        _ => false
+    }
+}
+
+priv fn arrowhead_value(a: Option<model.Arrowhead>) -> std.json.Value {
+    if a is .Some(head) { std.json.Value.Str(head.name()) } else { std.json.Value.Null }
+}
+
+/// How an element of this type is rounded.
+priv fn roundness_value(is_round: bool, ty: str) -> std.json.Value {
+    if !is_round { return std.json.Value.Null }
+    let kind = if model.ElementType.parse(ty) is .Some(t) { if model.is_using_adaptive_radius(t) { 3 } else { 2 } } else { 2 }
+    let out = Fields {}
+    out.set("type", std.json.Value.from_i64(kind))
+    (move out).finish()
+}
+
+/// Makes these fields the style of new elements. Fields that aren't part of it are left alone.
+priv fn set_default_style(mut s: model.AppState, style: std.json.Value) {
+    let word = text_if(style, "strokeColor")
+    if word is .Some(c) { s.current_item_stroke_color = c.clone() }
+    if text_if(style, "backgroundColor") is .Some(c) { s.current_item_background_color = c.clone() }
+    if model.FillStyle.parse(text_of_field(style, "fillStyle")) is .Some(f) { s.current_item_fill_style = f }
+    if model.StrokeStyle.parse(text_of_field(style, "strokeStyle")) is .Some(f) { s.current_item_stroke_style = f }
+    if model.TextAlign.parse(text_of_field(style, "textAlign")) is .Some(f) { s.current_item_text_align = f }
+    if model.ArrowType.parse(text_of_field(style, "arrowType")) is .Some(f) { s.current_item_arrow_type = f }
+    if number_if(style, "strokeWidth") is .Some(n) { if model.stroke_width_key(n) is .Some(key) { s.current_item_stroke_width_key = key } }
+    if number_if(style, "roughness") is .Some(n) { s.current_item_roughness = n }
+    if number_if(style, "opacity") is .Some(n) { s.current_item_opacity = n }
+    if number_if(style, "fontSize") is .Some(n) { s.current_item_font_size = n }
+    if number_if(style, "fontFamily") is .Some(n) { s.current_item_font_family = .BuiltIn(n.to_u32()) }
+    if style.get_view("startArrowhead") is .Some(v) { s.current_item_start_arrowhead = model.Arrowhead.parse(v.as_str() ?? "") }
+    if style.get_view("endArrowhead") is .Some(v) { s.current_item_end_arrowhead = model.Arrowhead.parse(v.as_str() ?? "") }
+    if style.get_view("roundness") is .Some(v) {
+        s.current_item_roundness = if v.is_null() || v.as_str() == .Some("sharp") { .Sharp } else { .Round }
+    }
+}
+
+/// The style for one element: `roundness` as a word becomes what the element has, and `arrowType` its fields.
+priv fn style_for_element(style: std.json.Value, ty: str) -> Fields {
+    let out = Fields.of(style)
+    out.drop("arrowType")
+    if text_if(style, "roundness") is .Some(word) { out.set("roundness", roundness_value(word == "round", ty)) }
+    if ty == "arrow" {
+        if text_if(style, "arrowType") is .Some(kind) {
+            out.set_flag("elbowed", kind == "elbow")
+            out.set("roundness", roundness_value(kind == "round", ty))
+        }
+    }
+    out
+}
