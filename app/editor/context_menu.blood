@@ -26,27 +26,45 @@ priv fn open_context_menu(mut e: Editor, at: geo.Point, button: Button, device: 
 pub enum MenuEntry {
     Separator
     Do(ActionName)
-    /// The submenu `labels.arrange`.
-    Arrange(Vec<ActionName>)
+    /// The submenu `labels.arrange`, with separators between the lists.
+    Arrange(Vec<Vec<ActionName>>)
 }
 
 /// `getItems` and `getVisibleItems`: the menu for the state as it is, without what is not on offer.
 pub fn Editor.context_menu_items(mut e: Editor, kind: model.ContextMenuKind) -> Vec<MenuEntry> {
-    let sections: Vec<Vec<ActionName>> = if kind is .Canvas { canvas_sections(e.state.view_mode_enabled) } else { element_sections(e.state.view_mode_enabled) }
     let out: Vec<MenuEntry> = []
+    let is_view_mode = e.state.view_mode_enabled
+    if kind is .Canvas {
+        push_sections(mut out, on_offer(mut e, canvas_sections(is_view_mode)))
+        return out
+    }
+    push_sections(mut out, on_offer(mut e, element_sections(is_view_mode)))
+    if is_view_mode { return out }
+    let arrange = on_offer(mut e, arrange_sections(e.ui.form_factor is .Desktop))
+    if arrange.len() > 0 {
+        if out.len() > 0 { out.push(.Separator) }
+        out.push(.Arrange(move arrange))
+    }
+    push_sections(mut out, on_offer(mut e, last_element_sections()))
+    out
+}
+
+/// The sections with what can be done now, but for those left with nothing.
+priv fn on_offer(mut e: Editor, sections: [Vec<ActionName>]) -> Vec<Vec<ActionName>> {
+    let out: Vec<Vec<ActionName>> = []
     for section in sections {
         let shown: Vec<ActionName> = []
         for name in section { if e.is_enabled(name) { shown.push(name) } }
-        if shown.is_empty() { continue }
-        if out.len() > 0 { out.push(.Separator) }
-        if section[0] is .SendBackward {
-            if !(e.ui.form_factor is .Desktop) { shown.retain { name => !(name is .SendBackward | .BringForward | .SendToBack | .BringToFront) } }
-            out.push(.Arrange(move shown))
-            continue
-        }
-        for name in shown { out.push(.Do(name)) }
+        if shown.len() > 0 { out.push(move shown) }
     }
     out
+}
+
+priv fn push_sections(mut out: Vec<MenuEntry>, sections: [Vec<ActionName>]) {
+    for section in sections {
+        if out.len() > 0 { out.push(.Separator) }
+        for name in section { out.push(.Do(name)) }
+    }
 }
 
 priv fn canvas_sections(is_view_mode: bool) -> Vec<Vec<ActionName>> {
@@ -69,13 +87,22 @@ priv fn element_sections(is_view_mode: bool) -> Vec<Vec<ActionName>> {
         [.CopyStyles, .PasteStyles]
         [.Group, .AutoResize, .UnbindText, .BindText, .WrapTextInContainer, .Ungroup]
         [.AddToLibrary]
-        [
-            .SendBackward, .BringForward, .SendToBack, .BringToFront
-            .AlignLeft, .AlignHorizontallyCentered, .AlignRight
-            .AlignTop, .AlignVerticallyCentered, .AlignBottom
-            .DistributeHorizontally, .DistributeVertically
-            .FlipHorizontal, .FlipVertical
-        ]
+    ]
+}
+
+/// Elsewhere than on a desktop the order is changed in the styles panel.
+priv fn arrange_sections(is_desktop: bool) -> Vec<Vec<ActionName>> {
+    [
+        if is_desktop { [.SendBackward, .BringForward, .SendToBack, .BringToFront] } else { [] }
+        [.AlignLeft, .AlignHorizontallyCentered, .AlignRight]
+        [.AlignTop, .AlignVerticallyCentered, .AlignBottom]
+        [.DistributeHorizontally, .DistributeVertically]
+        [.FlipHorizontal, .FlipVertical]
+    ]
+}
+
+priv fn last_element_sections() -> Vec<Vec<ActionName>> {
+    [
         [.ToggleLinearEditor]
         [.Hyperlink, .CopyElementLink]
         [.DuplicateSelection, .ToggleElementLock]

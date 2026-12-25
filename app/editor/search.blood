@@ -1,0 +1,200 @@
+/// Finding text on the canvas. Port of `components/SearchMenu.tsx`: `chrome` draws the panel and its field from
+/// `Editor.search` and sends what the person does there as `Event.Search`. `search_text.blood` finds the matches.
+namespace editor
+
+pub enum SearchInput {
+    /// The whole text of the field changed to this.
+    Query(str)
+    /// Enter, the down arrow or the button.
+    Next
+    Previous
+    /// A result in the list was clicked.
+    Focus(u64)
+}
+
+pub struct Search {
+    /// What is in the field. It is still there when the panel opens again.
+    pub query: str = ""
+    /// Names of frames first, then texts, each from top to bottom.
+    pub results: Vec<SearchResult> = []
+    /// The result in focus; -1 when there are results, but the canvas shows none of them.
+    priv focus: Option<i64> = .None
+    /// `searchedQueryRef`: what `results` are for.
+    priv searched: Option<str> = .None
+    /// `isSearching`: the query changed and has not been looked for yet.
+    priv is_typing: bool = false
+    priv is_open: bool = false
+    priv asked_at: u64 = 0
+}
+
+pub struct SearchResult {
+    pub element: str
+    pub is_frame: bool
+    /// The words around the match, for the list.
+    pub before: str
+    pub matched: str
+    pub after: str
+    /// Whether there is more, which the list shows as dots.
+    pub more_before: bool
+    pub more_after: bool
+    pub lines: Vec<model.MatchedLine>
+}
+
+priv const SEARCH_DEBOUNCE: f64 = 350.0
+priv const FONT_SIZE_LEGIBILITY_THRESHOLD: f64 = 14.0
+
+/// The result to mark in the list and to number, if any.
+pub fn Search.focused(s: Search) -> Option<u64> {
+    let .Some(i) = s.focus else { return .None }
+    if i < 0 || i.to_u64() >= s.results.len() { .None } else { .Some(i.to_u64()) }
+}
+
+/// To say that there is no match: not before looking.
+pub fn Search.found_nothing(s: Search) -> bool {
+    s.results.is_empty() && model.js_trim(s.query) != "" && (s.searched ?? "") != ""
+}
+
+pub fn on_search(mut e: Editor, move input: SearchInput) {
+    let count = e.search.results.len().to_i64()
+    match move input {
+        .Query(query) => {
+            e.search.query = query
+            e.search.is_typing = true
+            e.set_timer(.Search, SEARCH_DEBOUNCE)
+        }
+        .Next => { if count > 0 { focus_result(mut e, if e.search.focus is .Some(i) { (i + 1) % count } else { 0 }) } }
+        .Previous => {
+            let .Some(i) = e.search.focus else {
+                if count > 0 { focus_result(mut e, 0) }
+                return
+            }
+            if count > 0 { focus_result(mut e, if i < 1 { count - 1 } else { i - 1 }) }
+        }
+        .Focus(i) => focus_result(mut e, i.to_i64())
+    }
+}
+
+/// The keys the panel takes before anything else does, wherever the keyboard is. `true` when it took the key.
+pub fn search_key(mut e: Editor, k: Key) -> bool {
+    if !e.is_searching() || !k.down { return false }
+    if k.key == "Escape" && e.state.open_dialog.is_none() && e.state.open_popup.is_none() {
+        e.state.open_sidebar = .None
+        return true
+    }
+    if !k.mods.command() || k.key != "f" { return false }
+    if e.state.open_dialog.is_none() { e.request(.Show(.FocusSearch)) }
+    true
+}
+
+/// Looks again when the panel opens and, a moment later, after the drawing changed.
+pub fn follow_search(mut e: Editor) {
+    let is_open = e.is_searching()
+    if !is_open {
+        if e.search.is_open { close_search(mut e) }
+        return
+    }
+    let was_open = e.search.is_open
+    e.search.is_open = true
+    if e.search.is_typing || (was_open && (e.search.asked_at == e.scene.nonce || e.press.is_some())) { return }
+    e.search.asked_at = e.scene.nonce
+    e.set_timer(.Search, SEARCH_DEBOUNCE)
+}
+
+priv fn close_search(mut e: Editor) {
+    e.clear_timer(.Search)
+    e.search = Search { query: std.mem.take(mut e.search.query) }
+    e.state.search_matches = .None
+}
+
+/// `handleSearch`, once nothing was typed or changed for a while.
+pub fn run_search(mut e: Editor) {
+    let query = model.js_trim(e.search.query)
+    let results = find_matches(mut e, query)
+    let had_typed = e.search.is_typing
+    e.search.is_typing = false
+    e.search.asked_at = e.scene.nonce
+    let is_same = !had_typed && e.search.searched == .Some(query.clone()) && same_results(results, e.search.results)
+    if is_same { return }
+    let first: Option<i64> = if results.is_empty() { .None } else { first_visible(mut e, results) }
+    e.state.search_matches = if results.is_empty() {
+        .None
+    } else {
+        .Some(model.SearchMatches { matches: [model.SearchMatch { id: r.element.clone(), matched_lines: r.lines.clone() } for r in results] })
+    }
+    e.search.searched = .Some(move query)
+    e.search.results = move results
+    // A change of the drawing leaves the focus where it is, and so does a query with its first result in the same place;
+    // in both the marks stay off until the focus moves.
+    if had_typed && first != e.search.focus {
+        e.search.focus = first
+        mark_focused(mut e)
+    }
+    show_focused(mut e)
+}
+
+priv fn same_results(a: [SearchResult], b: [SearchResult]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].element != b[i].element || a[i].lines != b[i].lines { return false } }
+    true
+}
+
+priv fn first_visible(mut e: Editor, results: [SearchResult]) -> Option<i64> {
+    let view = shape.Viewport.of(e.state).visible_scene_bounds()
+    for k in 0..results.len() {
+        let .Some(i) = e.scene.position(results[k].element) else { continue }
+        let b = e.bounds.bounds(e.scene, i)
+        if view.x1 <= b.x2 && view.y1 <= b.y2 && view.x2 >= b.x1 && view.y2 >= b.y1 { return .Some(k.to_i64()) }
+    }
+    .Some(-1)
+}
+
+priv fn focus_result(mut e: Editor, i: i64) {
+    if e.search.focus == .Some(i) { return }
+    e.search.focus = .Some(i)
+    mark_focused(mut e)
+    show_focused(mut e)
+}
+
+priv fn mark_focused(mut e: Editor) {
+    let focused = e.search.focused()
+    if std.mem.take(mut e.state.search_matches) is .Some(found) {
+        found.focused_id = if focused is .Some(i) { .Some(found.matches[i].id.clone()) } else { .None }
+        for i in 0..found.matches.len() { found.matches[i].focus = focused == .Some(i) }
+        e.state.search_matches = .Some(move found)
+    }
+}
+
+/// Goes to the match in focus unless all of it is in view and can be read.
+priv fn show_focused(mut e: Editor) {
+    let .Some(k) = e.search.focused() else { return }
+    let result = e.search.results[k]
+    let .Some(i) = e.scene.position(result.element) else { return }
+    let x = e.scene.elements[i]
+    let (font_size, family) = if result.is_frame {
+        (model.FRAME_NAME_FONT_SIZE, model.FontFamily.BuiltIn(model.FONT_ASSISTANT))
+    } else {
+        (x.font_size, x.font_family.clone())
+    }
+    let at = geo.pt(x.x + result.lines[0].offset_x, x.y + result.lines[0].offset_y)
+    // Upstream measures what was typed and not what matched, in the line height of the font.
+    let line_height = model.get_font_metadata(family).line_height
+    let size = typeface.measure_text(mut e.fonts, model.normalize_text(e.search.searched ?? ""), e.fonts.font(family, font_size), line_height)
+    let area = geo.Bounds { x1: at.x, y1: at.y, x2: at.x + size.width, y2: at.y + size.height }
+    let is_tiny = font_size * e.state.zoom < FONT_SIZE_LEGIBILITY_THRESHOLD
+    let offsets = e.ui_offsets()
+    if !is_tiny && is_in_open_view(e, area, offsets) { return }
+    e.set_viewport(SetViewport {
+        target: .Area(area)
+        fit: if is_tiny && font_size < FONT_SIZE_LEGIBILITY_THRESHOLD { .Contain } else { .ScaleDown }
+        animation: .Some(300.0)
+        offsets
+    })
+}
+
+/// `isElementCompletelyInViewport`, between the panels.
+priv fn is_in_open_view(e: Editor, b: geo.Bounds, offsets: model.Offsets) -> bool {
+    let v = shape.Viewport.of(e.state)
+    let from = v.to_scene(geo.pt(v.offset_left + offsets.left, v.offset_top + offsets.top))
+    let to = v.to_scene(geo.pt(v.offset_left + v.width - offsets.right, v.offset_top + v.height - offsets.bottom))
+    b.x1 >= from.x && b.y1 >= from.y && b.x2 <= to.x && b.y2 <= to.y
+}

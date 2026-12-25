@@ -136,8 +136,8 @@ fn play(mut e: Editor, mut p: Player, mut names: Names, step: std.json.Cursor) -
             return ""
         }
         "action" => {
-            let .Some(name) = ActionName.parse(json_text(step, "name")) else { return "no action ${json_text(step, "name")}" }
-            let _ = e.run(.Do(name), .Api, p.now)
+            let .Some(action) = action_of(step) else { return "no action ${raw_text(step)}" }
+            let _ = e.run(move action, .Api, p.now)
             return ""
         }
         "state" => {
@@ -256,7 +256,7 @@ fn name_all(e: Editor, mut names: Names) {
 }
 
 /// What is different, in one line each.
-fn compare(e: Editor, names: Names, want: Expected) -> Vec<str> {
+fn compare(mut e: Editor, names: Names, want: Expected) -> Vec<str> {
     let out: Vec<str> = []
     let order = [names.of(x.id) for x in e.scene.elements]
     if order != want.order { out.push("order: ${std.text.join(order, " ")} instead of ${std.text.join(want.order, " ")}") }
@@ -275,7 +275,9 @@ fn compare(e: Editor, names: Names, want: Expected) -> Vec<str> {
         }
     }
     want.state.for_each { key, theirs =>
-        if state_json(e, names, key) is .Some(mine) {
+        let shown = state_json(e, names, key)
+        if shown.is_none() { shown = panel_json(mut e, names, key) }
+        if shown is .Some(mine) {
             if !same_text(theirs, mine, names) { out.push("state $key: $mine instead of $theirs") }
         } else {
             out.push("state $key is not compared")
@@ -311,7 +313,7 @@ fn replay_case(case: std.json.Cursor, move fonts: typeface.Fonts, mut steps: u64
 
     let want = Expected {}
     if json_part(case, "before") is .Some(before) { expect(mut want, before) }
-    let wrong = compare(e, names, want)
+    let wrong = compare(mut e, names, want)
     if wrong.len() > 0 { return ("before the first step\n    ${std.text.join(wrong, "\n    ")}", (move e).close()) }
     let after = json_part(case, "after") ?? case
     let list = json_part(case, "steps") ?? case
@@ -329,7 +331,7 @@ fn replay_case(case: std.json.Cursor, move fonts: typeface.Fonts, mut steps: u64
         if failure != "" { return ("step $n: $failure", (move e).close()) }
         name_all(e, mut names)
         if (after.next_elem() ?? .None) is .Some(entry) { expect(mut want, entry) }
-        let differences = compare(e, names, want)
+        let differences = compare(mut e, names, want)
         if differences.len() > 0 {
             return ("step $n ${raw_text(step)}\n    ${std.text.join(differences, "\n    ")}", (move e).close())
         }
