@@ -8,6 +8,7 @@ using, such as a CI runner. Drawings and settings go to a temporary folder. `dra
 
 import argparse
 import json
+import math
 import os
 import struct
 import subprocess
@@ -15,6 +16,7 @@ import sys
 import tempfile
 import time
 import traceback
+import unicodedata
 import zlib
 from pathlib import Path
 
@@ -153,7 +155,7 @@ class App:
         if path:
             wait_for(lambda: system.file_dialog(self.program.pid), "file dialog")
             time.sleep(1)
-            system.answer_dialog(self.hands, path)
+            system.answer_dialog(self.hands, path, self.program.pid)
             self.file = Path(path)
         wait_for(self.file.exists, self.file.name)
         time.sleep(0.5)
@@ -212,7 +214,7 @@ def draws(start, folder):
     # A space and letters outside ASCII, which every part of the way has to keep.
     made = a.save(folder / "Drawing é one.excalidraw")
     a.shot("saved")
-    assert a.window().title in ("Drawing é one.excalidraw - Cutboard", ""), a.window().title
+    assert unicodedata.normalize("NFC", a.window().title) in ("Drawing é one.excalidraw - Cutboard", ""), a.window().title
     kinds = [e["type"] for e in made]
     assert kinds == [*SHAPES.values(), "freedraw", "text", "frame"], kinds
     first = made[0]
@@ -241,7 +243,7 @@ def clipboard(start, folder):
     system.copy("text", "From elsewhere: é 日本")
     h.key("cmd+v")
     time.sleep(0.8)
-    a.click(150, 600)
+    a.click(200, 480)
     system.copy("PNG", png(120, 90, (25, 113, 194)))
     h.move(*a.on_screen(700, 300))
     h.key("cmd+v")
@@ -283,8 +285,12 @@ def keeps_work(start, folder):
 
 def agents(start, folder):
     """The command line and an MCP client change the drawing in the open window."""
-    path = write(folder / "agent.excalidraw", box("a"))
+    path = write(folder / "Agent é.excalidraw", box("a"))
     a = start(path)
+    # Any mix of capitals names the same file, and on a Mac either way to write the accent.
+    for name in (path.name.upper(), path.name.lower(), *([unicodedata.normalize("NFD", path.name)] if sys.platform == "darwin" else [])):
+        found = a.call("ping", file=path.with_name(name))
+        assert found.returncode == 0 and json.loads(found.stdout)["enginePid"] == a.program.pid, (name, found.stdout, found.stderr)
     red = {"type": "rectangle", "x": 600, "y": 200, "width": 200, "height": 100, "backgroundColor": "#ff0000", "fillStyle": "solid", "strokeColor": "#ff0000", "roughness": 0}
     asked = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}},
@@ -323,6 +329,11 @@ def web_page(start, folder):
         time.sleep(0.6)
         a.click(x + 100, y + 37)
         a.hands.type("abc")
+        time.sleep(1)
+        if sys.platform == "win32" and not shows((255, 212, 59)):
+            # The first press ever in a page of a new profile may leave WebView2 thinking it has no keyboard.
+            a.click(x + 100, y + 37)
+            a.hands.type("abc")
         wait_for(lambda: shows((255, 212, 59)), "what typing in the page does")
     finally:
         a.shot("page-typed")
@@ -330,8 +341,56 @@ def web_page(start, folder):
     assert a.quit() == 0
 
 
+def looks(start, folder):
+    """A long stroke of the pen, dark mode, the sidebar, and a picture saved from the export dialog."""
+    a = start()
+    h = a.hands
+    a.click(500, 540)
+    h.key("p")
+    spiral = [(500 + i * 0.18 * math.cos(i / 25), 350 + i * 0.18 * math.sin(i / 25)) for i in range(1200)]
+    h.move(*a.on_screen(*spiral[0]))
+    h.button(True)
+    for point in spiral:
+        h.move(*a.on_screen(*point))
+        time.sleep(0.003)
+    time.sleep(0.5)
+    # Only the newest part is drawn while the pen moves. All of it is drawn again when it lifts, and must look the same.
+    part = [round(v) for v in (*a.on_screen(270, 130), 460 * a.window().scale, 440 * a.window().scale)]
+    held = system.look(*part).bytes
+    h.button(False)
+    time.sleep(0.8)
+    lifted = system.look(*part).bytes
+    a.shot("pen")
+    apart = sum(abs(x - y) > 60 for x, y in zip(held, lifted, strict=True))
+    assert apart < 60, f"{apart} colors differ after the pen lifts"
+    h.key("Escape")
+    h.key("shift+alt+d")
+    wait_for(lambda: near(a.pixel(150, 500), (18, 18, 18), 3), "dark canvas")
+    a.click(a.window().width / a.window().scale - 34, 34)
+    time.sleep(0.8)
+    a.shot("dark-sidebar")
+    a.click(150, 500)
+    h.key("shift+alt+d")
+    h.key("cmd+shift+e")
+    time.sleep(2.5)
+    a.shot("export")
+    screen = system.look()
+    # The dialog's main button is the largest thing in this color.
+    marked = [(i % screen.width, i // screen.width) for i in range(0, screen.width * screen.height, 7) if near(screen.bytes[i * 3 : i * 3 + 3], (105, 101, 219), 8)]
+    x, y = marked[len(marked) // 2]
+    row = sorted(px for px, py in marked if abs(py - y) < 4)
+    h.click(row[len(row) // 2], y)
+    wait_for(lambda: system.file_dialog(a.program.pid), "file dialog")
+    time.sleep(1)
+    picture = folder / "exported é.png"
+    system.answer_dialog(h, picture, a.program.pid)
+    wait_for(picture.exists, picture.name)
+    time.sleep(1)
+    assert picture.read_bytes().startswith(b"\x89PNG"), "not a PNG"
+
+
 def file_manager(start, folder):
-    """A drawing opened as the Explorer and the Finder do, while the program isn't running and while it is."""
+    """Drawings and a library opened as the Explorer and the Finder do, while the program isn't running and while it is."""
     green = {"fillStyle": "solid", "backgroundColor": "#b2f2bb"}
     red = {"fillStyle": "solid", "backgroundColor": "#ffc9c9"}
     known = {w.pid for w in system.windows()}
@@ -344,6 +403,16 @@ def file_manager(start, folder):
             system.open_file(start.program, path, folder / "home")
             wait_for(lambda: any(near(middle(w), color, 6) for w in fresh()[:1]), f"window with {path.name}")
             system.look().save(start.shots / f"opened-{'first' if look is green else 'second'}.png")
+        shapes = folder / "Shapes é.excalidrawlib"
+        shapes.write_text(json.dumps({"type": "excalidrawlib", "version": 2, "source": "x", "libraryItems": [{"id": "i", "status": "unpublished", "created": 1, "elements": [box("item")]}]}), "utf-8")
+        before = len(fresh())
+        system.open_file(start.program, shapes, folder / "home")
+        time.sleep(3)
+        system.look().save(start.shots / "library-asks.png")
+        assert len(fresh()) == before, [w.title for w in fresh()]
+        Hands().key("Enter")
+        kept = lambda: [json.loads(f.read_text("utf-8"))["libraryItems"] for f in (folder / "home").rglob("library.excalidrawlib")]
+        wait_for(lambda: [len(items) for items in kept()] == [1], "item in the library")
         if sys.platform == "darwin":
             [app, *_] = fresh()
             names = system.of_process(app.pid, "get name of menu bar items of menu bar 1")
@@ -362,10 +431,11 @@ def main():
     parser.add_argument("--only", help="part of the name of the steps to run")
     options, failed = parser.parse_args(), []
     options.shots.mkdir(parents=True, exist_ok=True)
-    for do in (draws, clipboard, keeps_work, agents, web_page, file_manager):
+    for do in (draws, clipboard, keeps_work, agents, web_page, looks, file_manager):
         if options.only and options.only not in do.__name__:
             continue
-        with tempfile.TemporaryDirectory(prefix="cutboard-e2e-", ignore_cleanup_errors=True) as folder:
+        # The usual folder of a Mac has a name so long that no socket fits in it.
+        with tempfile.TemporaryDirectory(prefix="cutboard-e2e-", dir="/tmp" if sys.platform == "darwin" else None, ignore_cleanup_errors=True) as folder:
             apps = []
 
             def start(*arguments):
