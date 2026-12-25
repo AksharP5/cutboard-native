@@ -119,14 +119,18 @@ priv fn run() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, platform.Sdl, web.
         window: move window, pages: web.Pages.new(move options), scene: model.Scene.new(move elements), state: model.AppState { zoom: flags.zoom }, input: render.SceneInput {}, panel, paper, is_loud: flags.is_loud
     }
     if flags.quit_after_ms is .Some(ms) { app.set_timer(QUIT, ms * 1_000_000) }
-    show(mut app, mut board)?
-    let result = if flags.is_gliding { try glide(mut app, mut board) } else { try follow(mut app, mut board) }
-    if flags.shot is .Some(path) { save_shot(board, path)? }
+    let result = try play(mut app, mut board, flags)
     let Board { window: open, pages, .. } = move board
     pages.close()
     open.close()
     app.close()
     result?
+}
+
+priv fn play(mut app: platform.App, mut b: Board, flags: Flags) needs { std.sys.Fs, std.sys.Stdio, platform.Sdl, web.Native } fails { platform.Error } {
+    show(mut app, mut b)?
+    if flags.is_gliding { glide(mut app, mut b)? } else { follow(mut app, mut b)? }
+    if flags.shot is .Some(path) { save_shot(b, path)? }
 }
 
 priv fn now() -> f64 needs { platform.Sdl } { platform.now_ns().to_f64() / 1_000_000.0 }
