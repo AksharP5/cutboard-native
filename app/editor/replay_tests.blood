@@ -98,6 +98,8 @@ fn missing_part(mut e: Editor, step: std.json.Cursor) -> Option<str> {
         "key" => {
             if json_flag(step, "up") || e.state.context_menu.is_some() { return .None }
             let key = Key { down: true, key: json_text(step, "key"), code: json_text(step, "code"), mods: mods_of(step) }
+            // Arrows grow and walk flowcharts then.
+            if key.key.starts_with("Arrow") && (key.mods.alt || key.mods.command()) && !is_tool_supported(.Arrow) { return .Some("tool arrow") }
             for name in ACTION_NAMES { if !is_available(name) && key_test(mut e, name, key) { return .Some("$name") } }
             if !key.mods.command() && !key.mods.alt { if find_shape_by_key(e, key.key, key.mods.shift) is .Some(tool) { if !is_tool_supported(tool) { return .Some("tool $tool") } } }
         }
@@ -136,6 +138,7 @@ fn play(mut e: Editor, mut p: Player, mut names: Names, step: std.json.Cursor) -
         "cancel" => .Pointer(pointer_of(mut p, step, .Cancel))
         "wheel" => .Wheel(Wheel { x: json_num(step, "x"), y: json_num(step, "y"), dx: json_num(step, "dx"), dy: json_num(step, "dy"), buttons: json_num(step, "buttons").to_u64().to_u32(), mods: mods_of(step) })
         "key" => .Key(Key { down: !json_flag(step, "up"), key: json_text(step, "key"), code: json_text(step, "code"), mods: mods_of(step) })
+        "frameName" => .FrameName(if json_part(step, "text") is .Some(text) { if text_in(text) is .Some(typed) { .Typed { text: typed } } else { .Done } } else { .Done })
         "tool" => {
             let locked: Option<bool> = if json_part(step, "locked") is .Some(v) { .Some(v.as_bool() ?? false) } else { .None }
             start_event(mut e, p.now)
@@ -170,12 +173,20 @@ fn play(mut e: Editor, mut p: Player, mut names: Names, step: std.json.Cursor) -
             start_event(mut e, p.now)
             if json_part(step, "tool").is_some() { e.set_active_tool(tool_named(json_text(step, "tool"))) }
             if json_part(step, "elements") is .Some(list) {
-                e.scene.replace_all_elements(read_elements(own_ids(names, raw_text(list))))
+                let elements = read_elements(own_ids(names, raw_text(list)))
+                if json_flag(step, "never") { e.store.schedule_update(.Never, mut e.scene, e.state, .Some(elements.view_of()), .None) }
+                e.scene.replace_all_elements(move elements)
                 name_all(e, mut names)
             }
             let unknown = patch_state(mut e, names, json_part(step, "state") ?? step)
             settle(mut e)
             return if unknown is .Some(key) { "no state $key" } else { "" }
+        }
+        "viewport" => {
+            start_event(mut e, p.now)
+            play_viewport(mut e, names, step)
+            settle(mut e)
+            return ""
         }
         "wait" => { return "" }
         other => outside_event(e, names, step, other) ?? return "no step $other"
@@ -365,7 +376,7 @@ fn replay_case(case: std.json.Cursor, words: std.json.Value, move fonts: typefac
     scene.env = model.Env.for_tests(99)
     let state = model.AppState { width: 1400.0, height: 900.0, current_item_roundness: .Sharp }
     let e = Editor.new(move scene, move state, move fonts)
-    e.ui.shows_frame_names = false
+    e.ui.shows_frame_names = json_part(case, "frameNames").is_some()
     e.links.location = "http://localhost:3000/"
     e.ui.form_factor = match json_text(case, "formFactor") { "phone" => .Phone, "tablet" => .Tablet, _ => .Desktop }
     let names = Names {}
@@ -407,6 +418,8 @@ fn replay_case(case: std.json.Cursor, words: std.json.Value, move fonts: typefac
             take_seeds(mut e, names, entry)
             if json_part(entry, "out") is .Some(list) { want_out = raw_text(list) }
         }
+        // A popover closes itself when its panel goes, which is not up to the editor.
+        if (want.state.get_view("openPopup") ?? "") == "null" { e.state.open_popup = .None }
         let differences = compare(mut e, names, words, want)
         if in_world && !same_text(want_out, out, names) { differences.push("out: ${where_different(std.json.Cursor.new(std.bytes.of_str(want_out)), std.json.Cursor.new(std.bytes.of_str(out)), names)}") }
         if differences.len() > 0 {
@@ -445,5 +458,5 @@ fn check_suite(suite: str)
         for part in waiting { if kinds.is_empty() || kinds[kinds.len() - 1] != part { kinds.push(part.clone()) } }
         let _ = dbg("$suite: $ends cases end early, at ${std.text.join(kinds, ", ")}")
     }
-    std.test.assert_msg(problems.is_empty(), "$suite: ${problems.len()} of $count cases differ, $steps steps agree")
+    std.test.assert_msg(problems.is_empty() && (steps > 0 || !waiting.is_empty()), "$suite: ${problems.len()} of $count cases differ, $steps steps agree")
 }
