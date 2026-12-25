@@ -36,11 +36,12 @@ test "any font that has the characters is used when no well-known one does" {
         assert fonts.needs_system()
         assert fonts.load_missing(mut finder)
         assert get_line_width(mut fonts, "زندہ", font) != without
+        assert !fonts.lacks_font_for("زندہ", font)
         assert !fonts.needs_system()
         // Nothing has Thai, and that is only found out once.
         let _ = get_line_width(mut fonts, "ไทย", font)
         assert !fonts.load_missing(mut finder)
-        let _ = get_line_width(mut fonts, "ไทย ไทย", font)
+        assert !fonts.lacks_font_for("ไทย ไทย", font)
         assert !fonts.needs_system()
     }
 }
@@ -54,5 +55,27 @@ test "the font for emoji is found even when text uses it already" {
         assert fonts.emoji.is_none()
         assert fonts.add(finder.find(Wanted { chars: [], emoji: true }))
         assert fonts.emoji.is_some()
+    }
+}
+
+test "a text lacks its font until the search for it ends" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let fonts = test_fonts()?
+        defer fonts.close()
+        let finder = FontFinder.new(["app/typeface/fixtures/color/NotoColorEmoji.ttf", "app/typeface/fixtures/fonts/NotoSansThai-Regular.ttf"], .None)
+        let font = Font { family: 5, size: 20.0 }
+        assert !fonts.lacks_font_for("hello", font) && !fonts.is_waiting()
+        for text in ["ไทย", "hello\n\u{1F600}"] {
+            // It is as true the second time, though the width is known by then.
+            assert fonts.lacks_font_for(text, font) && fonts.lacks_font_for(text, font)
+            let wanted = fonts.take_missing() ?? Wanted { chars: [], emoji: false }
+            assert fonts.lacks_font_for(text, font) && fonts.is_waiting()
+            assert fonts.add(finder.find(wanted))
+            assert !fonts.lacks_font_for(text, font) && !fonts.is_waiting()
+        }
+        // An answer without a font ends the search too.
+        assert fonts.lacks_font_for("ไทย កខគ", font)
+        assert !fonts.load_missing(mut finder)
+        assert !fonts.lacks_font_for("ไทย កខគ", font) && !fonts.is_waiting()
     }
 }
