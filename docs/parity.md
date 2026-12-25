@@ -69,6 +69,9 @@ The recorded suites in `app/editor/fixtures` compare the headless Blood editor w
 - Flowchart nodes that are shown but not added yet move the view to fit their arrows too, whose hand-drawn look is random. A recording has the seeds of these only once they are added, so its scroll may differ by a fraction of a pixel.
 - An arrow whose points are open stays open while its label is edited, and upstream then finishes it over and over on a timer. Cutboard finishes it once per event, with the same result.
 - Left out: scroll bars, collaboration, custom tools and the props of a host page, `goToCollaborator`, `createContainerFromText`, `elementStats`, and the experimental `COMPLEX_BINDINGS`.
+- Hand-drawn fill lines that stick out of a shape are drawn whole. Upstream's canvas cuts them off 20 pixels from the shape, at the edge of the bitmap it keeps for each element. Its exports don't.
+- While a pen stroke is drawn on a screen with a scale of 2, up to 11 pixels where its pieces meet were off by as much as 24 of 255 levels, until the next full repaint.
+- Whoever types within about 60 ms of clicking into a web page in a drawing can lose the first letter.
 
 ## Numbers: the last digit
 
