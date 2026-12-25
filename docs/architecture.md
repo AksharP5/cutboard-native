@@ -58,7 +58,7 @@ Everything below `platform` is pure: no FFI, no clock, no randomness, no files. 
 The editor never touches the outside. It asks with a `Request` that has an `id` and goes on when `Event.Reply` brings the answer; an answer that nothing waits for any more is dropped.
 
 - **Saving.** Each save or export is a `FileJob` in `save_file.blood`. A file dialog of the system neither adds the extension nor asks about the name with it, so `AskSavePath` only gets a place. The editor adds the extension, and when that changed the name it writes with `replaces: false`. If the answer is `Exists`, it asks the person first.
-- **Opening.** `open_file.blood` reads and repairs a file whole before it changes anything, so a file that can't be read leaves the drawing as it was. Opening is one undo step.
+- **Opening.** `open_file.blood` reads and repairs a file whole before it changes anything, so a file that can't be read leaves the drawing as it was. Opening is one undo step. While files are dragged over the window, `Editor.file_drag()` says what dropping them would do, for the hint over the canvas.
 - **Pictures.** `images.blood` puts placeholders on the canvas and asks for `PrepareImage`. `prepare_image` does that work and can run in the background. The batch is placed once all of its pictures have answered.
 - **Pasting.** `clipboard.blood` decides what a paste is, in the order of `insertClipboardContent`. Everything with elements ends in `Editor.insert_elements`.
 - **Links.** `links.blood` holds the icon, the tooltip and the popup's timing. `chrome` draws the popup where `link_popup_position` says and sends `LinkEdit`. It has to send `Submit` when the field goes away.
