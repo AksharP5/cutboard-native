@@ -214,11 +214,14 @@ def answer_dialog(hands, path, pid):
     hands.type(str(path))
     time.sleep(0.5)
     # One Enter each for the list of matches, the field and the panel, as far as they are there.
-    for _ in range(5):
+    # Between two of them there may be no panel for a moment.
+    for _ in range(6):
         hands.key("Enter")
         time.sleep(1.5)
         if not file_dialog(pid):
-            return
+            time.sleep(1.5)
+            if not file_dialog(pid):
+                return
 
 
 def open_file(program, path, home):

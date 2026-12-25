@@ -242,7 +242,7 @@ def clipboard(start, folder):
     system.copy("text", "From elsewhere: é 日本")
     h.key("cmd+v")
     time.sleep(0.8)
-    a.click(150, 600)
+    a.click(200, 480)
     system.copy("PNG", png(120, 90, (25, 113, 194)))
     h.move(*a.on_screen(700, 300))
     h.key("cmd+v")
@@ -324,6 +324,11 @@ def web_page(start, folder):
         time.sleep(0.6)
         a.click(x + 100, y + 37)
         a.hands.type("abc")
+        time.sleep(1)
+        if sys.platform == "win32" and not shows((255, 212, 59)):
+            # The first press ever in a page of a new profile may leave WebView2 thinking it has no keyboard.
+            a.click(x + 100, y + 37)
+            a.hands.type("abc")
         wait_for(lambda: shows((255, 212, 59)), "what typing in the page does")
     finally:
         a.shot("page-typed")
