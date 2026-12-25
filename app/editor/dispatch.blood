@@ -22,6 +22,12 @@ priv fn dispatch(mut e: Editor, move event: Event) {
         .DragTool { tool, pointer } => tool_drag_start(mut e, tool, pointer)
         .Focus { gained } => on_focus(mut e, gained)
         .Resize { left, top, width, height } => on_resize(mut e, left, top, width, height)
+        .OpenFile(file) => { if !e.state.view_mode_enabled { let _ = load_file_to_canvas(mut e, file, .None) } }
+        .ExportImage(how) => export_image(mut e, how)
+        .Link(edit) => on_link_edit(mut e, move edit)
+        .Library(edit) => on_library_edit(mut e, move edit)
+        .Insert { elements, files, options } => e.insert_elements(move elements, move files, options)
+        .ToastButton => on_toast_button(mut e)
         .Reply(reply) => on_reply(mut e, move reply)
         .Search(input) => on_search(mut e, move input)
         .Stats(input) => on_stats(mut e, move input)
@@ -39,7 +45,10 @@ priv fn on_pointer(mut e: Editor, given: Pointer) {
         .Down => {
             e.pointers.position = geo.pt(event.x, event.y)
             if !(event.device is .Mouse) { e.ui.is_touch_screen = true }
+            let is_first_pen = event.device is .Pen && !e.state.pen_detected
             pointer_down(mut e, event)
+            // From the next stroke on: this one began as the state was before the press.
+            if is_first_pen { e.state.current_item_stroke_variability = .Variable }
             e.duplicate.handed_over_text = .None
             touch_start(mut e, event)
         }
@@ -53,7 +62,7 @@ priv fn on_pointer(mut e: Editor, given: Pointer) {
             if event.device is .Touch { return }
             remember_click(mut e, event)
             if event.button is .Left && event.clicks > 0 && event.clicks % 2 == 0 {
-                commit(mut e)
+                settle(mut e)
                 double_click(mut e, event)
             }
         }
@@ -113,7 +122,6 @@ priv fn terminate_active_interaction(mut e: Editor) {
     e.pan.is_space_held = false
     e.modifiers = HeldModifiers {}
     touch_reset(mut e)
-    e.clipboard.is_plain_paste = false
     flowchart_clear(mut e)
     tool_drag_cancel(mut e)
     e.ui.eye_dropper = .None

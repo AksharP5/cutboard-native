@@ -19,6 +19,7 @@ import type { AppState } from "../../types";
 const { h } = window;
 const out = process.env.REPLAY_OUT!;
 const suite = process.env.REPLAY_UPSTREAM!;
+const file = suite.split("/").at(-1);
 const only = process.env.REPLAY_CASE;
 
 /** Tools and settings that a host page forces on the editor, which this one does not have, and what React batches. */
@@ -29,7 +30,9 @@ const PATCHABLE = [
   "selectedElementIds", "previousSelectedElementIds", "selectedGroupIds", "editingGroupId", "croppingElementId", "editingFrame",
   "activeLockedId", "scrollX", "scrollY", "zoom", "gridSize", "gridStep", "gridModeEnabled", "objectsSnapModeEnabled",
   "viewModeEnabled", "zenModeEnabled", "penMode", "penDetected", "showHints", "theme", "boxSelectionMode", "inputDevice",
-  "bindingPreference", "currentItemRoundness", "currentItemBackgroundColor", "currentItemStrokeColor", "preferredSelectionTool",
+  "bindingPreference", "isBindingEnabled", "isMidpointSnappingEnabled", "currentItemArrowType", "currentItemStartArrowhead",
+  "currentItemEndArrowhead", "currentItemStrokeVariability", "currentItemStrokeWidthKey", "currentItemRoundness",
+  "currentItemBackgroundColor", "currentItemStrokeColor", "preferredSelectionTool",
   "width", "height", "offsetLeft", "offsetTop", "activeTool",
 ] as const satisfies readonly (keyof AppState)[];
 
@@ -110,14 +113,16 @@ const settled = () => {
   before = clocks();
 };
 
-/** Plays a step with the event the test meant, or lets the event through where there is no step for it. */
-const played = (step: { [key: string]: unknown; do: string } | null, play: () => void) => {
+/** Plays a step with the events the test meant, or lets the event through where there is no step for it. */
+const played = (step: { [key: string]: unknown; do: string } | null, play: () => void | (() => void)[]) => {
   if (nested) return play();
   catchUp();
   const waited = Math.round(Math.max(...clocks().map((now, i) => now - before[i]!)));
   nested++;
   try {
-    act(play);
+    let events: void | (() => void)[] = [];
+    act(() => { events = play(); });
+    for (const event of events ?? []) act(event);
   } finally {
     nested--;
   }
@@ -133,14 +138,14 @@ const original = { ...fireEvent };
 
 for (const [name, phase] of [["pointerDown", "down"], ["pointerMove", "move"], ["pointerUp", "up"], ["pointerCancel", "cancel"]] as const) {
   fireEvent[name] = ((target: Element, event: any = {}) => {
-    if (nested || !isCanvas(target)) return nested ? original[name](target, event) : played(null, () => original[name](target, event));
+    if (nested || !isCanvas(target)) return nested ? original[name](target, event) : played(null, () => { original[name](target, event); });
     const { clientX: x = 0, clientY: y = 0, pointerType, pointerId, button, buttons } = event;
     if (button === 2) isRightDown = phase === "down";
     const options = {
       ...(button > 0 && { button }), ...(pointerType && pointerType !== "mouse" && { device: pointerType }),
       ...(pointerId > 1 && { id: pointerId }), ...(buttons !== undefined && { buttons }), mods: modsOf(event),
     };
-    played({ do: phase, x, y, ...options }, () => (recorder ?? new Recorder()).pointerEvents(phase, x, y, options)());
+    played({ do: phase, x, y, ...options }, () => (recorder ?? new Recorder()).pointerEvents(phase, x, y, options));
     return true;
   }) as any;
 }
@@ -153,7 +158,7 @@ fireEvent.doubleClick = ((target: Element, event: any = {}) => {
   const { clientX: x = 0, clientY: y = 0 } = event;
   for (const phase of ["down", "up"] as const) {
     const options = { clicks: 2, mods: modsOf(event) };
-    played({ do: phase, x, y, ...options }, () => (recorder ?? new Recorder()).pointerEvents(phase, x, y, options)());
+    played({ do: phase, x, y, ...options }, () => (recorder ?? new Recorder()).pointerEvents(phase, x, y, options));
   }
   return true;
 }) as any;
@@ -215,6 +220,6 @@ await import(`../${suite}.test.tsx`);
 
 afterEach(finish);
 afterAll(() => {
-  writeFileSync(`${out}/${suite}.json`, `${JSON.stringify(recorded)}\n`);
-  writeFileSync(`${out}/${suite}.missing.json`, JSON.stringify([...missing]));
+  writeFileSync(`${out}/${file}.json`, `${JSON.stringify(recorded)}\n`);
+  writeFileSync(`${out}/${file}.missing.json`, JSON.stringify([...missing]));
 });

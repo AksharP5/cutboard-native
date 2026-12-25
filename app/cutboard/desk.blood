@@ -79,13 +79,28 @@ fn entropy() -> u64 needs { std.sys.Random, std.sys.Clock } {
 pub enum Next { Wait, Frame, Quit }
 
 /// Handles every event that is waiting, starting with `first`, and shows the result.
-pub fn Desk.turn(mut d: Desk, mut app: platform.App, move first: Option<platform.Event>) -> Next needs { std.sys.Clock, std.tasks.Tasks, platform.Sdl } fails { platform.Error } {
+pub fn Desk.turn(mut d: Desk, mut app: platform.App, move first: Option<platform.Event>) -> Next needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, platform.Sdl, typeface.SystemFonts } fails { platform.Error } {
     let next = move first
     while move next is .Some(event) {
         if !d.handle(mut app, event)? { return .Quit }
         next = app.poll()
     }
-    if d.show(mut app)? { .Frame } else { .Wait }
+    let is_moving = d.show(mut app)?
+    if d.find_fonts() { is_moving = d.show(mut app)? }
+    if is_moving { .Frame } else { .Wait }
+}
+
+/// Opens installed fonts for what was just shown and the bundled ones lack: emojis and other scripts. True when any
+/// of it looks different now.
+priv fn Desk.find_fonts(mut d: Desk) -> bool needs { std.sys.Fs, std.tasks.Tasks, typeface.SystemFonts } {
+    let has_drawing = d.editor.fonts.load_missing()
+    if has_drawing { d.view.fonts_changed() }
+    let has_interface = d.chrome.fonts.load_missing()
+    if has_interface {
+        d.chrome.ui.fonts_changed()
+        d.chrome.invalidate()
+    }
+    has_drawing || has_interface
 }
 
 pub fn Desk.close(move d: Desk) needs { platform.Sdl } {

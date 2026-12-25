@@ -72,6 +72,7 @@ pub struct Ui {
     priv damage: Vec<geo.Bounds> = []
     priv shapes: Shapes = Shapes {}
     priv icons: IconCache = IconCache {}
+    priv emojis: typeface.ColorGlyphs = typeface.ColorGlyphs.new()
 
     // What the pointer and the keyboard are doing.
     priv signals: Vec<Signal> = []
@@ -120,6 +121,15 @@ pub fn Ui.is_stale(ui: Ui) -> bool { ui.is_dirty || !ui.signals.is_empty() }
 
 /// Has the interface described again, for changes that did not come through `event`.
 pub fn Ui.invalidate(mut ui: Ui) { ui.is_dirty = true }
+
+/// Call when `Fonts.load_missing` found fonts, for the text that lacked them.
+pub fn Ui.fonts_changed(mut ui: Ui) {
+    ui.shapes.clear()
+    for f in mut ui.fields { f.laid = 0 }
+    ui.must_layout = true
+    ui.is_dirty = true
+    ui.damage.push(geo.Bounds { x1: 0.0, y1: 0.0, x2: ui.screen.w, y2: ui.screen.h })
+}
 
 /// The rectangle the interface is laid out in.
 pub fn Ui.screen(ui: Ui) -> Screen { ui.screen }
@@ -326,7 +336,7 @@ pub fn Ui.scope(mut ui: Ui, key: str, body: (mut Ui) -> ()) {
 /// How a run of text is set and what it does when there is not enough room.
 pub struct TextStyle {
     pub size: f64 = 14.0
-    pub weight: Weight = .Regular
+    pub weight: typeface.Weight = .Regular
     pub line: f64 = 0.0
     pub spacing: f64 = 0.0
     pub family: u32 = 0

@@ -14,7 +14,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
     let words: Vec<str> = []
     while std.sys.Env.arg(words.len()) is .Some(word) { words.push(move word) }
     let failure: Option<platform.Error> = .None
-    provide { platform.Sdl, Hook, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true }) } {
+    provide { platform.Sdl, typeface.SystemFonts.Installed, Hook, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true }) } {
         failure = if words.len() > 0 && words[0] == "--measure" {
             let counts = [n.parse_u64() ?? 0 for n in words[1..]]
             if counts.is_empty() { counts = [0, 1000, 10_000] }
@@ -31,7 +31,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
 }
 
 /// The window from its start to its end.
-priv fn run(file: Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client, platform.Sdl, Hook } fails { platform.Error } {
+priv fn run(file: Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client, platform.Sdl, typeface.SystemFonts, Hook } fails { platform.Error } {
     let app = platform.App.open(platform.AppInfo { name: "Cutboard", version: VERSION, id: APP_ID })?
     let window = app.open_window(platform.WindowOptions { title: "Cutboard" })?
     let desk = Desk.open(move window)?
@@ -59,7 +59,7 @@ priv fn run(file: Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, s
 }
 
 /// The loop of the window, with the workers beside it. Files that are still to be written when it ends are.
-priv fn work_and_wait(mut app: platform.App, board: u64, files: std.sync.Channel<Job>, pictures: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>) -> Option<platform.Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client, platform.Sdl } {
+priv fn work_and_wait(mut app: platform.App, board: u64, files: std.sync.Channel<Job>, pictures: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>) -> Option<platform.Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client, platform.Sdl, typeface.SystemFonts } {
     let waker = app.waker()
     scope {
         let clerk = fork { work(files, answers, waker) }
@@ -74,7 +74,7 @@ priv fn work_and_wait(mut app: platform.App, board: u64, files: std.sync.Channel
     }
 }
 
-priv fn loop_until_closed(mut app: platform.App, board: u64, files: std.sync.Channel<Job>, pictures: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>) -> Option<platform.Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, platform.Sdl } {
+priv fn loop_until_closed(mut app: platform.App, board: u64, files: std.sync.Channel<Job>, pictures: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>) -> Option<platform.Error> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, platform.Sdl, typeface.SystemFonts } {
     let next: Next = .Frame
     while true {
         // The box is full while this waits, so that a resize can be drawn.
