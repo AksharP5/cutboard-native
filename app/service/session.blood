@@ -35,6 +35,8 @@ pub struct Session {
     /// What was brought over from the old version when this process first opened a drawing. A window should say so.
     pub imported: Imported = Imported {}
     priv link: Option<LinkChoice> = .None
+    /// An asset that was read for the drawing already, for the `asset_place` that follows.
+    priv ready_asset: Option<ReadyAsset> = .None
     /// Decoded images, for exports.
     priv pictures: render.ImageCache = render.ImageCache.new()
     priv finder: typeface.FontFinder
@@ -143,11 +145,7 @@ pub fn Session.call(mut s: Session, mut e: editor.Editor, call: Call, now: f64) 
     let effect = s.commands.list[at].effect.clone()
     let p = s.commands.list[at].accept(call.params)?
     s.observe(e)
-    if number_if(p, "expectedRevision") is .Some(expected) {
-        if expected != s.revision.to_f64() {
-            fail failure("REVISION_CONFLICT", "Expected revision ${expected.to_u64()}, current revision is ${s.revision}.")
-        }
-    }
+    s.check_revision(p)?
     s.look_for_fonts(mut e, p)
     s.load_fonts(mut e)
     let w = std.json.Writer.with_capacity(256)
@@ -167,6 +165,12 @@ pub fn Session.call(mut s: Session, mut e: editor.Editor, call: Call, now: f64) 
     w.field_u64("revision", s.revision)
     w.end_object()
     (move w).finish()
+}
+
+/// A client may say what it believes the drawing looks like.
+fn Session.check_revision(s: Session, p: std.json.Value) fails { Failure } {
+    let expected = number_if(p, "expectedRevision") ?? return
+    if expected != s.revision.to_f64() { fail failure("REVISION_CONFLICT", "Expected revision ${expected.to_u64()}, current revision is ${s.revision}.") }
 }
 
 priv fn unknown_method(name: str) -> Failure { failure("METHOD_NOT_FOUND", "Unknown command: $name. Run \"cutboard commands\" to list them.") }

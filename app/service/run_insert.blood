@@ -30,13 +30,13 @@ priv fn run_insert(mut s: Session, mut e: editor.Editor, method: str, p: std.jso
             w.field_bool("editable", is_editable)
         }
         "add_image" => {
-            let picture = read_picture_file(mut e, text_of_field(p, "path"))?
+            let picture = read_picture_file(mut e.fonts, text_of_field(p, "path"))?
             place_picture(mut s, mut e, move picture, p, now, mut w)
         }
         "add_images" => add_images(mut s, mut e, p, now, mut w)
         "paste_image" => {
             let bytes = std.enc.base64_decode_vec(text_of_field(p, "data"), .Standard) catch { _ => fail invalid("data is not base64.") }
-            let picture = read_picture(mut e, "", text_of_field(p, "mimeType"), bytes)?
+            let picture = read_picture(mut e.fonts, "", text_of_field(p, "mimeType"), bytes)?
             place_picture(mut s, mut e, move picture, p, now, mut w)
         }
         "library_insert" => {
@@ -44,7 +44,10 @@ priv fn run_insert(mut s: Session, mut e: editor.Editor, method: str, p: std.jso
             write_ids(mut w, "ids", insert_library_items(s.places, mut e, ids, at)?)
         }
         "asset_import" => {
-            let id = import_asset(s.places, mut e, p, now)?
+            check_origin(p)?
+            if has_field(p, "assetUrl") { fail invalid("A batch can't wait for a download. Use asset_import with assetUrl by itself first, then asset_place in the batch.") }
+            let (path, bytes) = read_asset_file(p)?
+            let id = keep_asset(s.places, p, bytes, .Some(path), .None, now, mut e.fonts)?
             place_asset(mut s, mut e, id, p, now, mut w)?
         }
         "asset_place" => place_asset(mut s, mut e, text_of_field(p, "id"), p, now, mut w)?
@@ -92,7 +95,7 @@ priv fn paste(mut s: Session, mut e: editor.Editor, text: str, plain: bool, at: 
             }
         }
         if text.starts_with("<svg") && text.ends_with("</svg>") {
-            let picture = read_picture(mut e, "", data.MIME_SVG, text)?
+            let picture = read_picture(mut e.fonts, "", data.MIME_SVG, text)?
             pasted = .Some([insert_picture(mut s, mut e, move picture, Placement { x: at.x, y: at.y, width: .None, at_cursor: true }, .None, now)])
         } else if mermaid.is_maybe_mermaid_definition(text) {
             let diagram = try convert_diagram(mut e, text, mermaid.FONT_SIZE)

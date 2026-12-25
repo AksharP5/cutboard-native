@@ -1,11 +1,11 @@
 namespace service_dev
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
     let args: Vec<str> = []
     while std.sys.Env.arg(args.len()) is .Some(word) { args.push(move word) }
     let fonts = std.sys.Env.var("CUTBOARD_FONTS") ?? "assets/fonts/bundled.ttc"
     let signals = service.hear_signals(args)
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true }) } {
         match service.start(args, "0-dev", fonts, move signals) {
             .Done(code) => code
             .Window(w) => {
@@ -23,7 +23,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, 
 
 /// What a window does for the service, without one: prints the address, then a line for everything that is asked of it.
 priv fn stand_in(w: service.OpenWindow, font_path: str, loopback: bool)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, http.Client }
     fails { service.Failure }
 {
     let places = service.Places.find()

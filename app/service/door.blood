@@ -7,6 +7,8 @@ pub enum Arrival {
     /// `file` is the drawing that the client believes is here, when it said.
     Asked { client: u64, id: std.json.Value, method: str, params: std.json.Value, file: Option<str> }
     Left { client: u64 }
+    /// What came of an errand of `Host`.
+    Done { errand: u64, outcome: std.Result<Outcome, Failure> }
     /// The process was asked to end, by the system or `Door.end`.
     Stop
 }
@@ -24,6 +26,7 @@ pub struct Door {
     pub address: str
     priv arrivals: std.sync.Channel<Arrival>
     priv outgoing: std.sync.Channel<Outgoing>
+    priv errands: std.sync.Channel<Errand>
     priv waker: std.sys.Waker
     priv is_closing: std.sync.Atomic<bool>
     /// For the thread that serves it.
@@ -69,7 +72,7 @@ pub fn open_door(places: Places, socket: Option<str> = .None, loopback: bool = f
                 .Err(.Full { item }) | .Err(.Closed { item }) => item.close()
             }
             Door {
-                porter: move porter, address, arrivals: std.sync.Channel.unbounded<Arrival>(), outgoing: std.sync.Channel.unbounded<Outgoing>()
+                porter: move porter, address, arrivals: std.sync.Channel.unbounded<Arrival>(), outgoing: std.sync.Channel.unbounded<Outgoing>(), errands: std.sync.Channel.unbounded<Errand>()
                 waker: move waker, is_closing: std.sync.Atomic.new(false)
             }
         }
@@ -177,7 +180,8 @@ pub fn Door.stop(d: Door) {
 
 /// After `work` ended.
 pub fn Door.close(move d: Door) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals } {
-    let Door { arrivals, outgoing, waker, porter, .. } = move d
+    let Door { arrivals, outgoing, errands, waker, porter, .. } = move d
+    std.sync.Channel.close_drain(move errands) { move left => left.close() }
     std.sync.Channel.close_drain(move porter) { move left => left.close() }
     std.sync.Channel.release(move arrivals)
     std.sync.Channel.release(move outgoing)
@@ -203,8 +207,19 @@ priv struct Visitor {
     watched: std.sys.Interest = std.sys.Interest.of(.Readable)
 }
 
-/// Serves the door until `Door.stop`. For its own fork: `scope { let t = fork { door.work() }; ... }`.
-pub fn Door.work(door: Door) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, Doorbell } {
+/// Serves the door until `Door.stop`, and runs errands meanwhile. For its own fork: `scope { let t = fork { door.work() }; ... }`.
+pub fn Door.work(door: Door)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client, Doorbell }
+{
+    scope {
+        let runners = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..RUNNERS { runners.push_linear(fork { door.run_errands() }) }
+        door.serve()
+        Vec.drain_with(move runners) { move runner => runner.cancel() }
+    }
+}
+
+priv fn Door.serve(door: Door) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, Doorbell } {
     let received = door.porter.try_recv()
     let .Ok(p) = move received else { return }
     let Porter { listener, poller, secret, socket, signals, address } = move p

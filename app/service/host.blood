@@ -17,6 +17,12 @@ pub linear struct Host {
     /// The call that waits for fonts, which a window has a thread to look for.
     priv waiting: Option<Arrival> = .None
     priv listeners: Vec<Listener> = []
+    priv awaited: Vec<Awaited>
+    priv last_errand: u64 = 0
+    /// What came of the errands of the window, by their number. Its owner takes them after every `turn`.
+    pub outcomes: Vec<(u64, std.Result<Outcome, Failure>)> = []
+    /// Goes up when an asset was saved.
+    pub assets_version: u64 = 0
 }
 
 pub enum Wish {
@@ -41,7 +47,7 @@ pub fn Host.new(places: Places, font_path: str, pid: u64, address: str, is_windo
     let session = Session.new(places, font_path, pid)
     session.looks_by_itself = !is_window
     session.has_window = is_window
-    Host { session: move session, address: address.clone(), is_window }
+    Host { session: move session, address: address.clone(), is_window, awaited: Vec.new_linear<Awaited>() }
 }
 
 /// Shows another drawing, or without a path the untitled one. What was open is saved or kept first. Fails `BUSY` when
@@ -153,15 +159,19 @@ fn Host.follow_file(mut h: Host) needs { std.sys.Fs } {
 fn Host.meet(mut h: Host, mut e: editor.Editor, door: Door, move a: Arrival, now: f64) needs { std.sys.Fs, std.tasks.Tasks } {
     match move a {
         .Asked { client, id, method, params, file } => {
-            let done = try h.answer(mut e, client, method, move params, file, now)
-            let text = "{\"id\":${id.encode()},"
-            match move done {
-                .Ok(result) => { text.push("\"result\":$result}") }
-                .Err(why) => text.push("${error_json(why)}}")
+            if is_errand(method) {
+                let sent = try {
+                    h.refuse_strangers(file)?
+                    h.send_off(door, client, id, method, params)?
+                }
+                if sent is .Err(why) { door.answer(client, reply(id.encode(), .Err(why))) }
+                return
             }
-            door.answer(client, move text)
+            door.answer(client, reply(id.encode(), try h.answer(mut e, client, method, move params, file, now)))
         }
+        .Done { errand, outcome } => h.come_back(mut e, door, errand, move outcome, now)
         .Left { client } => {
+            h.stop_errands { a => a.request.is_some() && a.client == client }
             h.listeners.retain { l => l.client != client }
             h.session.forget_client(mut e, client, now)
         }
@@ -169,19 +179,32 @@ fn Host.meet(mut h: Host, mut e: editor.Editor, door: Door, move a: Arrival, now
     }
 }
 
+/// The line that answers a request, without its end.
+priv fn reply(id: str, done: std.Result<str, Failure>) -> str {
+    match done {
+        .Ok(result) => "{\"id\":$id,\"result\":$result}"
+        .Err(why) => "{\"id\":$id,${error_json(why)}}"
+    }
+}
+
 priv fn error_json(why: Failure) -> str {
     "\"error\":{\"code\":${std.json.Value.Str(why.code.clone()).encode()},\"message\":${std.json.Value.Str(why.message.clone()).encode()}}"
+}
+
+/// Requests are only for the drawing that is here. `file` is the one that the client means, when it said.
+priv fn Host.refuse_strangers(h: Host, file: Option<str>) fails { Failure } {
+    if h.is_released { fail failure("RELEASED", "This process no longer has the drawing. Connect again.") }
+    let wanted = file.clone() ?? return
+    if !(h.path is .Some(own) && is_same_file(own, wanted)) { fail failure("WRONG_DOCUMENT", "This Cutboard owns ${h.path.clone() ?? "a drawing without a file"}, not $wanted. Use --file without --socket, or another --socket.") }
 }
 
 /// Carries out one call. Besides the commands of the session there are a few about the process itself.
 fn Host.answer(mut h: Host, mut e: editor.Editor, client: u64, method: str, move params: std.json.Value, file: Option<str>, now: f64) -> str
     needs { std.sys.Fs, std.tasks.Tasks } fails { Failure }
 {
-    if h.is_released { fail failure("RELEASED", "This process no longer has the drawing. Connect again.") }
-    if file is .Some(wanted) {
-        if !(h.path is .Some(own) && is_same_file(own, wanted)) { fail failure("WRONG_DOCUMENT", "This Cutboard owns ${h.path.clone() ?? "a drawing without a file"}, not $wanted. Use --file without --socket, or another --socket.") }
-    }
+    h.refuse_strangers(file)?
     match method {
+        "asset_cancel" => h.cancel_search(params)?
         "subscribe" => {
             let state = h.session.call(mut e, Call { client, method: "get_state" }, now)?
             h.listeners.retain { l => l.client != client }
@@ -308,6 +331,8 @@ pub fn Host.close(move h: Host, mut e: editor.Editor, now: f64) needs { std.sys.
     for aside in h.session.asides { drop_draft(aside) }
     h.let_go()
     if h.is_window { remove_address(h.session.places, .None, h.address) }
-    let Host { claim, .. } = move h
+    h.stop_errands { _ => true }
+    let Host { claim, awaited, .. } = move h
+    Vec.drain_with(move awaited) { move a => a.close() }
     if move claim is .Some(left) { left.release() }
 }

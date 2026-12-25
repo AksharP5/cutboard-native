@@ -16,12 +16,15 @@ pub struct Places {
     /// The folders with fonts, and the file that remembers which font has which characters.
     pub fonts: Vec<str> = []
     pub font_index: str
+    /// The Codex to ask when somebody wants a picture searched for: a name to look for in `PATH`, or a path.
+    pub codex: str = "codex"
 }
 
 /// The folders that the system sets aside, or those that `CUTBOARD_HOME` names.
 pub fn Places.find() -> Places needs { std.sys.Env, std.sys.Fs } {
     let fonts = typeface.font_directories()
-    if env_path("CUTBOARD_HOME") is .Some(home) { return Places { fonts, ..Places.inside(home) } }
+    let codex = std.sys.Env.var("CODEX_BIN") ?? "codex"
+    if env_path("CUTBOARD_HOME") is .Some(home) { return Places { fonts, codex, ..Places.inside(home) } }
     let home = env_path(if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }) ?? "."
     match std.os.target() {
         .Windows => {
@@ -29,14 +32,14 @@ pub fn Places.find() -> Places needs { std.sys.Env, std.sys.Fs } {
             let base = join(local, "Cutboard")
             Places {
                 data: base.clone(), state: base.clone(), runtime: join(base, "run"), old_data: join(home, ".local/share/cutboard-native")
-                old_state: join(home, ".local/state/cutboard-native"), fonts, font_index: join(base, "cache/fonts")
+                old_state: join(home, ".local/state/cutboard-native"), fonts, codex, font_index: join(base, "cache/fonts")
             }
         }
         .MacOs => {
             let base = join(home, "Library/Application Support/Cutboard")
             Places {
                 data: base.clone(), state: base.clone(), runtime: join(base, "run"), old_data: join(home, ".local/share/cutboard-native")
-                old_state: join(home, ".local/state/cutboard-native"), fonts, font_index: join(home, "Library/Caches/Cutboard/fonts")
+                old_state: join(home, ".local/state/cutboard-native"), fonts, codex, font_index: join(home, "Library/Caches/Cutboard/fonts")
             }
         }
         _ => {
@@ -48,7 +51,7 @@ pub fn Places.find() -> Places needs { std.sys.Env, std.sys.Fs } {
             let cache = env_path("XDG_CACHE_HOME") ?? join(home, ".cache")
             Places {
                 data: join(share, "cutboard"), state: join(state, "cutboard"), runtime, old_data: join(share, "cutboard-native")
-                old_state: join(state, "cutboard-native"), fonts, font_index: join(cache, "cutboard/fonts")
+                old_state: join(state, "cutboard-native"), fonts, codex, font_index: join(cache, "cutboard/fonts")
             }
         }
     }

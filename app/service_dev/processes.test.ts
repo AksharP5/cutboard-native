@@ -149,6 +149,93 @@ describe.skipIf(!binary)("the program", () => {
     expect(JSON.parse((await at.run(["commands"])).stdout).commands.length).toBeGreaterThan(100);
   }, 60_000);
 
+  test("searches go on beside everything else, and end when they are cancelled or nobody waits for them", async () => {
+    const at = await home();
+    const codex = join(at.directory, "codex");
+    // Notes that it runs and that it was ended; "quick" gets an answer whose picture is in this computer's network.
+    await writeFile(codex, `#!/bin/sh
+for word; do last=$word; done
+case "$last" in *quick*) cat > result.json <<'END'
+{"candidates":[{"title":"Mark","entity":"Fixture","sourcePageUrl":"https://fixture.example/","sourceKind":"official","rationale":"It is.","assetUrl":"http://127.0.0.1/mark.svg","svgColor":null,"license":null,"licenseUrl":null}]}
+END
+exit;; esac
+trap 'echo ended >> ${at.directory}/ended; exit' TERM
+echo started >> ${at.directory}/started
+sleep 60 & wait
+`, { mode: 0o755 });
+    at.env.CODEX_BIN = codex;
+    const count = async (name: string) => existsSync(join(at.directory, name)) ? (await readFile(join(at.directory, name), "utf8")).split("\n").length - 1 : 0;
+    const until = async (name: string, wanted: number) => { while (await count(name) < wanted) await Bun.sleep(10); };
+    const slow = (jobId?: string) => ({ query: "slow", research: true, ...(jobId ? { jobId } : {}) });
+
+    // Without anybody who has the drawing.
+    const found = await at.ask("asset_search", { query: "quick", research: true, jobId: "alone" });
+    expect(found).toMatchObject({ jobId: "alone", candidates: [{ title: "Mark", assetUrl: "http://127.0.0.1/mark.svg" }] });
+    expect(found.warnings).toEqual(["Preview unavailable for Mark: Private asset URLs are not allowed."]);
+    expect((await at.ask("asset_search", { query: "A photo", kind: "image" })).warnings[0]).toContain("research");
+
+    const host = await serve(at);
+    const wires = await Promise.all(Array.from({ length: 6 }, () => dial(host.socket)));
+    const searches = wires.slice(0, 4).map((wire, i) => wire.ask("asset_search", slow(`job ${i}`)));
+    await until("started", 4);
+    expect((await wires[4]!.ask("asset_search", slow("job 0"))).error.message).toBe("Asset search job 0 is already running.");
+    expect((await wires[4]!.ask("asset_search", slow())).error.message).toContain("Four asset searches");
+    // Drawing goes on.
+    await at.ask("create_elements", { elements: [box("meanwhile")] });
+    expect((await wires[5]!.ask("asset_cancel", { jobId: "job 0" })).result).toMatchObject({ jobId: "job 0", cancelled: true });
+    expect((await searches[0]!).error.code).toBe("CANCELLED");
+    expect((await wires[5]!.ask("asset_cancel", { jobId: "job 0" })).result.cancelled).toBe(false);
+    wires[1]!.socket.destroy();
+    await until("ended", 2);
+    host.child.kill("SIGTERM");
+    expect(await host.child.exited).toBe(0);
+    expect(await count("ended")).toBe(4);
+    expect(await readdir(join(at.env.CUTBOARD_HOME, "run"))).not.toContainEqual(expect.stringMatching(/^asset-search/));
+  }, 60_000);
+
+  test("a search over MCP leaves other tools free, and rpc answers one when it is done", async () => {
+    const at = await home();
+    const codex = join(at.directory, "codex");
+    await writeFile(codex, `#!/bin/sh
+trap 'echo ended >> ${at.directory}/ended; exit' TERM
+echo started >> ${at.directory}/started
+sleep 60 & wait
+`, { mode: 0o755 });
+    at.env.CODEX_BIN = codex;
+    const has = async (name: string, lines: number) => { while (!existsSync(join(at.directory, name)) || (await readFile(join(at.directory, name), "utf8")).split("\n").length <= lines) await Bun.sleep(10); };
+    const mcp = new Client({ name: "cutboard-test", version: "1.0.0" });
+    await mcp.connect(new StdioClientTransport({ command: binary, args: ["--file", at.file, "mcp"], cwd: at.directory, env: at.env, stderr: "pipe" }));
+    cleanups.push(() => mcp.close());
+    const search = (args: Reply, options = {}) => mcp.callTool({ name: "asset_search", arguments: { query: "slow", research: true, ...args } }, undefined, options);
+    const named = search({ jobId: "mine" });
+    await has("started", 1);
+    expect((await mcp.callTool({ name: "create_elements", arguments: { elements: [box("a")] } })).isError).not.toBe(true);
+    expect((await mcp.callTool({ name: "asset_cancel", arguments: { jobId: "mine" } })).structuredContent).toMatchObject({ cancelled: true });
+    expect((await named).isError).toBe(true);
+    // The client gives up on the message.
+    const giveUp = new AbortController();
+    const dropped = search({}, { signal: giveUp.signal }).catch(() => "dropped");
+    await has("started", 2);
+    giveUp.abort();
+    expect(await dropped).toBe("dropped");
+    await has("ended", 2);
+    void search({}).catch(() => {});
+    await has("started", 3);
+    await mcp.close();
+    await has("ended", 3);
+
+    const lines = [{ id: 1, method: "asset_search", params: { query: "slow", research: true, jobId: "r" } }, { id: 2, method: "ping" }];
+    const rpc = Bun.spawn([binary, "--file", at.file, "rpc"], { cwd: at.directory, env: at.env, stdout: "pipe", stdin: "pipe" });
+    rpc.stdin.write(`${lines.map(line => JSON.stringify(line)).join("\n")}\n`);
+    await has("started", 4);
+    rpc.stdin.write(`${JSON.stringify({ id: 3, method: "asset_cancel", params: { jobId: "r" } })}\n`);
+    rpc.stdin.end();
+    const answers = (await new Response(rpc.stdout).text()).trim().split("\n").map(line => JSON.parse(line) as Reply);
+    expect(answers.map(answer => answer.id).sort()).toEqual([1, 2, 3]);
+    expect(answers.find(answer => answer.id === 1)!.error.code).toBe("CANCELLED");
+    expect(await rpc.exited).toBe(0);
+  }, 60_000);
+
   test("one drawing for the command line, MCP and the socket", async () => {
     const at = await home();
     const host = await serve(at);

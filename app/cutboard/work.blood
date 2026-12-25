@@ -132,7 +132,7 @@ fn do_job(move job: Job, answers: std.sync.Channel<Answer>, stopped: std.sync.At
         .Export(export) => finish_export(move export, answers, stopped, places, waker)
         .PrepareImage { id, file_id, mime_type, bytes, max_side } => {
             let fonts = open_fonts() catch { e => return Answer { event: .Some(.Reply(.Failed { id, error: e.reason })) } }
-            find_picture_fonts(mut fonts, places, mime_type, bytes)
+            service.find_picture_fonts(mut fonts, places, mime_type, bytes)
             let made = editor.prepare_image(mime_type, move bytes, max_side, mut fonts)
             fonts.close()
             let editor.PreparedImage { mime_type, bytes, picture } = move made
@@ -160,17 +160,10 @@ priv fn holds_drawing(file: editor.File) -> bool {
     read is .Ok(.Scene(_))
 }
 
-/// An SVG may have text that the bundled fonts lack.
-priv fn find_picture_fonts(mut fonts: typeface.Fonts, places: service.Places, mime_type: str, bytes: [u8]) needs { std.sys.Fs, std.tasks.Tasks } {
-    if mime_type != data.MIME_SVG || !fonts.look_for(std.text.from_utf8_lossy(bytes)) { return }
-    let finder = places.font_finder()
-    let _ = fonts.load_missing(mut finder)
-}
-
 priv fn read_picture(mime_type: str, bytes: [u8], places: service.Places) -> Option<render.DecodedImage> needs { std.sys.Fs, std.tasks.Tasks, platform.Sdl } {
     let opened = try open_fonts()
     let .Ok(fonts) = move opened else { return .None }
-    find_picture_fonts(mut fonts, places, mime_type, bytes)
+    service.find_picture_fonts(mut fonts, places, mime_type, bytes)
     let read = try render.decode_image(bytes, mime_type, mut fonts)
     fonts.close()
     (move read).ok()
@@ -246,7 +239,7 @@ priv fn draw_export(x: editor.Export, answers: std.sync.Channel<Answer>, stopped
     }
     let images = render.ImageCache.new()
     for file in x.files.by_id.values_view() {
-        find_picture_fonts(mut fonts, places, file.mime_type, file.bytes)
+        service.find_picture_fonts(mut fonts, places, file.mime_type, file.bytes)
         let read = try render.decode_image(file.bytes, file.mime_type, mut fonts)
         if move read is .Ok(picture) { images.insert(file.id, move picture) }
     }

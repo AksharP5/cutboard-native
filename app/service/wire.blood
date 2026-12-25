@@ -2,7 +2,7 @@
 namespace service
 
 /// A connection to a running Cutboard.
-pub linear struct Wire { priv fd: std.os.Fd, priv rx: std.bytes.Bytes, priv asked: u64 }
+pub linear struct Wire { address: str, priv fd: std.os.Fd, priv rx: std.bytes.Bytes, priv asked: u64 }
 
 priv fn not_running(where: str) -> Failure { failure("NOT_RUNNING", "No Cutboard is listening at $where.") }
 
@@ -10,7 +10,7 @@ priv fn not_running(where: str) -> Failure { failure("NOT_RUNNING", "No Cutboard
 pub fn Wire.open(address: str) -> Wire needs { std.sys.Net, std.sys.Unix } fails { Failure } {
     if address.starts_with("unix:") {
         let fd = std.sys.Unix.connect(address[5..]) catch { _ => fail not_running(address[5..]) }
-        return Wire { fd: move fd, rx: std.bytes.Bytes.new(), asked: 0 }
+        return Wire { address: address.clone(), fd: move fd, rx: std.bytes.Bytes.new(), asked: 0 }
     }
     let parts = address.split(":")
     if parts.len() != 3 || parts[0] != "tcp" { fail not_running(address) }
@@ -18,7 +18,7 @@ pub fn Wire.open(address: str) -> Wire needs { std.sys.Net, std.sys.Unix } fails
     if port == 0 || port > 65535 { fail not_running(address) }
     // The system itself answers for a program that listens, at once. Where none does, Windows keeps trying until this is over.
     let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .Some(std.os.Timespec { sec: 0, nsec: 200_000_000 })) catch { _ => fail not_running("port $port") }
-    let wire = Wire { fd: move fd, rx: std.bytes.Bytes.new(), asked: 0 }
+    let wire = Wire { address: address.clone(), fd: move fd, rx: std.bytes.Bytes.new(), asked: 0 }
     let greeted = try wire.send(parts[2])
     if greeted is .Err(why) {
         wire.close()
@@ -60,13 +60,21 @@ fn Wire.read(mut w: Wire) -> str needs { std.sys.Net } fails { Failure } {
 /// Asks for one command and returns its result as JSON. `params` is a JSON object; `file` the drawing that must be
 /// open there. Events that arrive in between are dropped.
 pub fn Wire.ask(mut w: Wire, method: str, params: str, file: Option<str> = .None) -> str needs { std.sys.Net } fails { Failure } {
+    w.send_request(method, params, file)?
+    w.read_answer()?
+}
+
+fn Wire.send_request(mut w: Wire, method: str, params: str, file: Option<str>) needs { std.sys.Net } fails { Failure } {
     w.asked += 1
     let id = w.asked
     let line = "{\"id\":$id,\"method\":${std.json.Value.Str(method.clone()).encode()},\"params\":$params"
     if file is .Some(path) { line.push(",\"file\":${std.json.Value.Str(path.clone()).encode()}") }
     line.push("}")
     w.send(line)?
-    let start = "{\"id\":$id,\"result\":"
+}
+
+fn Wire.read_answer(mut w: Wire) -> str needs { std.sys.Net } fails { Failure } {
+    let start = "{\"id\":${w.asked},\"result\":"
     while true {
         let answer = w.read()?
         if answer.starts_with(start) { return answer[start.len()..answer.len() - 1].clone() }
