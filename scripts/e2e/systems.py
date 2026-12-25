@@ -9,11 +9,13 @@ using, such as a CI runner. Drawings and settings go to a temporary folder. `dra
 import argparse
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import traceback
+import zlib
 from pathlib import Path
 
 for stream in (sys.stdout, sys.stderr):
@@ -22,6 +24,14 @@ if sys.platform == "win32":
     import windows as system
 else:
     import macos as system
+
+
+def png(width, height, color):
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+    rows = (b"\0" + bytes(color) * width) * height
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
 
 
 def wait_for(ready, what, seconds=20):
@@ -152,3 +162,198 @@ class App:
         self.program.wait(10)
         self.log.flush()
         return Path(self.log.name).read_text("utf-8", "replace")
+
+    def quit(self):
+        system.ask_to_close(self.window())
+        return self.program.wait(15)
+
+
+SHAPES = {"r": "rectangle", "d": "diamond", "o": "ellipse", "a": "arrow", "l": "line"}
+
+
+def near(got, want, off=2):
+    return all(abs(g - w) <= off for g, w in zip(got, want, strict=True))
+
+
+def write(path, *elements):
+    path.write_text(json.dumps({"type": "excalidraw", "version": 2, "source": "test", "elements": elements, "appState": {}, "files": {}}), "utf-8")
+    return path
+
+
+def box(name, x=300, y=200, **more):
+    return {"id": name, "type": "rectangle", "x": x, "y": y, "width": 200, "height": 100, "seed": 1, "version": 1, "versionNonce": 1} | more
+
+
+def draws(start, folder):
+    """Every tool with the mouse and shortcuts, typing, saving with the system's dialog, and opening the file again."""
+    a = start()
+    h = a.hands
+    a.click(600, 560)
+    for i, key in enumerate(SHAPES):
+        h.key(key)
+        a.drag((230 + i * 170, 140), (330 + i * 170, 220))
+        h.key("Escape")
+    h.key("p")
+    a.drag((230, 280), (270, 340), (310, 280), (350, 340))
+    h.key("Escape")
+    h.key("t")
+    a.click(430, 310)
+    time.sleep(0.3)
+    h.type("Hello, Cutboard! (1+2) é 日本 😀")
+    h.key("Escape")
+    h.key("Escape")
+    h.key("f")
+    a.drag((560, 390), (860, 560))
+    h.key("Escape")
+    a.shot("tools")
+    # A space and letters outside ASCII, which every part of the way has to keep.
+    made = a.save(folder / "Drawing é one.excalidraw")
+    a.shot("saved")
+    assert a.window().title in ("Drawing é one.excalidraw - Cutboard", ""), a.window().title
+    kinds = [e["type"] for e in made]
+    assert kinds == [*SHAPES.values(), "freedraw", "text", "frame"], kinds
+    first = made[0]
+    for i, e in enumerate(made[:5]):
+        assert near((e["x"] - first["x"], e["y"] - first["y"], e["width"], e["height"]), (i * 170, 0, 100, 80)), e
+    assert made[6]["text"] == "Hello, Cutboard! (1+2) é 日本 😀", made[6]["text"]
+    for _ in range(3):
+        h.key("cmd+z")
+    fewer = len(a.save())
+    h.key("cmd+shift+z")
+    h.key("cmd+shift+z")
+    h.key("cmd+shift+z")
+    assert fewer < 8 and len(a.save()) == 8, fewer
+    assert a.quit() == 0
+    again = start(a.file)
+    again.shot("opened-again")
+    assert [e["id"] for e in again.elements(a.file)] == [e["id"] for e in made]
+    assert again.quit() == 0
+
+
+def clipboard(start, folder):
+    """Text and pictures to and from other programs."""
+    a = start()
+    h = a.hands
+    a.click(600, 560)
+    system.copy("text", "From elsewhere: é 日本")
+    h.key("cmd+v")
+    time.sleep(0.8)
+    a.click(150, 600)
+    system.copy("PNG", png(120, 90, (25, 113, 194)))
+    h.move(*a.on_screen(700, 300))
+    h.key("cmd+v")
+    time.sleep(1.2)
+    a.shot("pasted")
+    [text, picture] = a.elements()
+    assert text["text"] == "From elsewhere: é 日本", text
+    assert picture["type"] == "image" and near((picture["width"], picture["height"]), (120, 90)), picture
+    h.key("cmd+a")
+    h.key("cmd+c")
+    time.sleep(0.5)
+    assert "From elsewhere" in (system.copied("text") or ""), system.copied("text")
+    h.key("shift+alt+c")
+    copied = wait_for(lambda: system.copied("PNG"), "picture on the clipboard")
+    assert copied.startswith(b"\x89PNG"), copied[:20]
+
+
+def keeps_work(start, folder):
+    """Closing asks about unsaved work, and the work of a program that was killed comes back."""
+    path = write(folder / "work.excalidraw", box("a"))
+    a = start(path)
+    a.hands.key("r")
+    a.drag((600, 200), (700, 300))
+    time.sleep(0.3)
+    before = a.pixel(100, 500)
+    system.ask_to_close(a.window())
+    wait_for(lambda: a.pixel(100, 500) != before, "question")
+    a.shot("question")
+    a.hands.key("Escape")
+    wait_for(lambda: a.pixel(100, 500) == before, "canvas after the question")
+    time.sleep(1.5)
+    system.kill(a.program)
+    a.program.wait(10)
+    assert len(json.loads(path.read_text("utf-8"))["elements"]) == 1
+    again = start(path)
+    again.shot("recovered")
+    assert len(again.elements(path)) == 2
+
+
+def agents(start, folder):
+    """The command line and an MCP client change the drawing in the open window."""
+    path = write(folder / "agent.excalidraw", box("a"))
+    a = start(path)
+    red = {"type": "rectangle", "x": 600, "y": 200, "width": 200, "height": 100, "backgroundColor": "#ff0000", "fillStyle": "solid", "strokeColor": "#ff0000", "roughness": 0}
+    asked = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "create_elements", "arguments": {"elements": [red]}}},
+    ]
+    done = a.call("mcp", file=path, stdin="".join(json.dumps(line) + "\n" for line in asked))
+    assert done.returncode == 0 and '"isError":true' not in done.stdout and len(done.stdout.splitlines()) == 2, (done.stdout, done.stderr)
+    said = a.call("text", '{"text":"From a script","x":300,"y":400}', file=path)
+    assert said.returncode == 0, said.stderr
+    time.sleep(0.7)
+    a.shot("agents")
+    screen = system.look(*(round(v) for v in a.on_screen(0, 0)), round(a.window().width), round(a.window().height)).bytes
+    assert screen.count(b"\xff\x00\x00" * 40) > 10, "the window doesn't show what the agent drew"
+    assert len(json.loads(path.read_text("utf-8"))["elements"]) == 1, "an open window saves only when it is asked to"
+    a.hands.key("cmd+z")
+    a.hands.key("cmd+z")
+    assert len(a.elements(path)) == 1
+
+
+def web_page(start, folder):
+    """An embedded page is live: a click in its middle activates it, and the next ones and the keys are its own."""
+    page = "<body style='margin:0;background:#d3f9d8'><input style='position:absolute;left:20px;top:20px;width:200px;height:30px' oninput=\"document.body.style.background='#ffd43b'\">"
+    embed = box("page", 0, 0) | {"type": "iframe", "width": 600, "height": 400, "roughness": 0, "strokeColor": "transparent", "customData": {"generationData": {"status": "done", "html": page}}}
+    path = write(folder / "page.excalidraw", embed)
+    a = start(path)
+    ui = json.loads(a.call("state", file=path).stdout)["ui"]
+    x, y = ui["scrollX"], ui["scrollY"]
+    shows = lambda color: near(a.pixel(x + 450, y + 300), color, 6)
+    try:
+        wait_for(lambda: shows((211, 249, 216)), "page")
+        a.shot("page")
+        a.click(x + 300, y + 200)
+        time.sleep(0.6)
+        a.click(x + 100, y + 37)
+        a.hands.type("abc")
+        wait_for(lambda: shows((255, 212, 59)), "what typing in the page does")
+    finally:
+        a.shot("page-typed")
+    a.hands.key("Escape")
+    assert a.quit() == 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("program", type=Path)
+    parser.add_argument("--shots", type=Path, default=Path("shots"), help="where to keep screenshots")
+    parser.add_argument("--only", help="part of the name of the steps to run")
+    options, failed = parser.parse_args(), []
+    options.shots.mkdir(parents=True, exist_ok=True)
+    for do in (draws, clipboard, keeps_work, agents, web_page):
+        if options.only and options.only not in do.__name__:
+            continue
+        with tempfile.TemporaryDirectory(prefix="cutboard-e2e-", ignore_cleanup_errors=True) as folder:
+            apps = []
+
+            def start(*arguments):
+                apps.append(App(options.program.resolve(), folder, options.shots, *arguments))
+                return apps[-1]
+
+            try:
+                do(start, Path(folder).resolve())
+                print(f"ok    {do.__name__}", flush=True)
+            except Exception:
+                failed.append(do.__name__)
+                print(f"FAIL  {do.__name__}\n{traceback.format_exc()}", flush=True)
+                system.look().save(options.shots / f"failed-{do.__name__}.png")
+            for app in apps:
+                if said := app.end():
+                    print(said[-2000:], flush=True)
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()
