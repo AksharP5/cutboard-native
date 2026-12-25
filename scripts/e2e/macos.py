@@ -214,13 +214,16 @@ def answer_dialog(hands, path, pid):
     hands.type(str(path))
     time.sleep(0.5)
     # One Enter each for the list of matches, the field and the panel, as far as they are there.
-    # Between two of them there may be no panel for a moment.
-    for _ in range(6):
+    for tried in range(1, 9):
         hands.key("Enter")
         time.sleep(1.5)
-        if not file_dialog(pid):
+        if of_process(pid, "exists sheet 1 of window 1") != "true":
+            return
+        if tried > 4:
+            print(f"The panel is still open after Enter {tried} times:", of_process(pid, "get name of buttons of sheet 1 of window 1"), flush=True)
+            of_process(pid, 'click (first button of sheet 1 of window 1 whose name is "Save" or name is "Open")')
             time.sleep(1.5)
-            if not file_dialog(pid):
+            if of_process(pid, "exists sheet 1 of window 1") != "true":
                 return
 
 

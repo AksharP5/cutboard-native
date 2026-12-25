@@ -385,7 +385,7 @@ def looks(start, folder):
 
 
 def file_manager(start, folder):
-    """A drawing opened as the Explorer and the Finder do, while the program isn't running and while it is."""
+    """Drawings and a library opened as the Explorer and the Finder do, while the program isn't running and while it is."""
     green = {"fillStyle": "solid", "backgroundColor": "#b2f2bb"}
     red = {"fillStyle": "solid", "backgroundColor": "#ffc9c9"}
     known = {w.pid for w in system.windows()}
@@ -398,6 +398,16 @@ def file_manager(start, folder):
             system.open_file(start.program, path, folder / "home")
             wait_for(lambda: any(near(middle(w), color, 6) for w in fresh()[:1]), f"window with {path.name}")
             system.look().save(start.shots / f"opened-{'first' if look is green else 'second'}.png")
+        shapes = folder / "Shapes é.excalidrawlib"
+        shapes.write_text(json.dumps({"type": "excalidrawlib", "version": 2, "source": "x", "libraryItems": [{"id": "i", "status": "unpublished", "created": 1, "elements": [box("item")]}]}), "utf-8")
+        before = len(fresh())
+        system.open_file(start.program, shapes, folder / "home")
+        time.sleep(3)
+        system.look().save(start.shots / "library-asks.png")
+        assert len(fresh()) == before, [w.title for w in fresh()]
+        Hands().key("Enter")
+        kept = lambda: [json.loads(f.read_text("utf-8"))["libraryItems"] for f in (folder / "home").rglob("library.excalidrawlib")]
+        wait_for(lambda: [len(items) for items in kept()] == [1], "item in the library")
         if sys.platform == "darwin":
             [app, *_] = fresh()
             names = system.of_process(app.pid, "get name of menu bar items of menu bar 1")
