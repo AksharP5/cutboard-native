@@ -1,0 +1,124 @@
+/// The menu in the corner. Port of `excalidraw-app/components/AppMainMenu.tsx` and `components/main-menu/DefaultItems.tsx`,
+/// without what upstream offers for its website.
+namespace chrome
+
+/// What the person chose for the colors of the interface: `appTheme`.
+@derive(Copy, Eq, Show) pub enum ThemeChoice { Light, Dark, System }
+
+fn main_menu(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    let name = p.t("app.menu")
+    let is_open = e.state.open_menu is .Some(.Canvas)
+    let skin: widget.Skin = if e.state.zen_mode_enabled { .Plain } else { .Corner }
+    if ui.button(name, key: "main menu", skin: skin, icon: .Some(widget.Icon.HamburgerMenu), opens: .Some(is_open)) {
+        is_open = !is_open
+        e.state.open_menu = if is_open { .Some(.Canvas) } else { .None }
+        e.state.open_popup = .None
+        e.state.open_dialog = .None
+    }
+    let stays = ui.menu(is_open, ui.last(), name: name) { ui =>
+        menu_action(mut p, mut e, mut ui, .LoadScene, widget.Icon.Load, "buttons.load")
+        menu_action(mut p, mut e, mut ui, .SaveToActiveFile, widget.Icon.Save, "buttons.save")
+        if ui.menu_item(p.t("buttons.export"), icon: .Some(widget.Icon.Export)) { p.open_dialog(mut e, .JsonExport) }
+        if ui.menu_item(p.t("buttons.exportImage"), icon: .Some(widget.Icon.ExportImage), shortcut: p.keys("CtrlOrCmd+Shift+E")) { p.open_dialog(mut e, .ImageExport { confirm_clipboard_size: false }) }
+        if ui.menu_item(p.t("commandPalette.title"), icon: .Some(widget.Icon.Bolt), shortcut: p.keys("CtrlOrCmd+/"), is_promoted: true) { p.open_dialog(mut e, .CommandPalette) }
+        if ui.menu_item(p.t("search.title"), icon: .Some(widget.Icon.Search), shortcut: p.keys("CtrlOrCmd+F")) { let _ = p.run_named(mut e, .SearchMenu) }
+        if ui.menu_item(p.t("helpDialog.title"), icon: .Some(widget.Icon.Help), shortcut: "?") { let _ = p.run_named(mut e, .ToggleShortcuts) }
+        if e.is_enabled(.ClearCanvas) {
+            if ui.menu_item(p.t("buttons.clearReset"), icon: .Some(widget.Icon.Trash)) { e.ui.clear_canvas_confirm = true }
+        }
+        ui.menu_separator()
+        preferences(mut p, mut e, mut ui)
+        theme_choice(mut p, mut e, mut ui)
+        language_choice(mut p, mut ui)
+    }
+    if is_open && !stays { e.state.open_menu = .None }
+}
+
+fn Parts.open_dialog(mut p: Parts, mut e: editor.Editor, move dialog: model.Dialog) {
+    e.state.open_dialog = .Some(move dialog)
+    p.commit(mut e)
+}
+
+/// A line that runs an action, left out where the action is not allowed.
+priv fn menu_action(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, name: editor.ActionName, icon: widget.Icon, label: str) {
+    if !e.is_enabled(name) { return }
+    if ui.menu_item(p.t(label), icon: .Some(icon), shortcut: p.shortcut(name)) { let _ = p.run_named(mut e, name) }
+}
+
+/// `Preferences`. The menu stays open while they are changed.
+priv fn preferences(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    ui.submenu(p.t("labels.preferences"), widget.MenuItem { icon: .Some(widget.Icon.Settings) }) { ui =>
+        ui.menu_row(.None, p.t("labels.boxSelectionMode")) { ui =>
+            let choices: Vec<widget.Choice> = [widget.Choice { name: p.t("labels.boxSelectionContain") }, widget.Choice { name: p.t("labels.boxSelectionOverlap") }]
+            let chosen: u64 = if e.state.box_selection_mode is .Contain { 0 } else { 1 }
+            if ui.choices(p.t("labels.boxSelectionMode"), choices, .Some(chosen)) is .Some(i) {
+                e.state.box_selection_mode = if i == 0 { .Contain } else { .Overlap }
+                p.commit(mut e)
+            }
+        }
+        ui.menu_row(.None, p.t("labels.inputDevice")) { ui =>
+            let choices: Vec<widget.Choice> = [widget.Choice { name: p.t("labels.inputDeviceTrackpad") }, widget.Choice { name: p.t("labels.inputDeviceMouse") }]
+            let chosen: u64 = if model.resolve_input_device(e.state.input_device) is .Trackpad { 0 } else { 1 }
+            if ui.choices(p.t("labels.inputDevice"), choices, .Some(chosen)) is .Some(i) {
+                e.state.input_device = if i == 0 { .Trackpad } else { .Mouse }
+                p.commit(mut e)
+            }
+        }
+        if ui.menu_item(p.t("labels.preferences_toolLock"), is_on: .Some(e.state.active_tool.locked), shortcut: "Q", stays: true) {
+            e.toggle_lock()
+            p.commit(mut e)
+        }
+        preference(mut p, mut e, mut ui, .ObjectsSnapMode, "buttons.objectsSnapMode")
+        preference(mut p, mut e, mut ui, .GridMode, "labels.toggleGrid")
+        preference(mut p, mut e, mut ui, .ZenMode, "buttons.zenMode")
+        preference(mut p, mut e, mut ui, .ViewMode, "labels.viewMode")
+        if !p.device.is_phone() { preference(mut p, mut e, mut ui, .Minimap, "labels.minimap") }
+        preference(mut p, mut e, mut ui, .Stats, "stats.fullTitle")
+        preference(mut p, mut e, mut ui, .ArrowBinding, "labels.arrowBinding")
+        preference(mut p, mut e, mut ui, .MidpointSnapping, "labels.midpointSnapping")
+        preference(mut p, mut e, mut ui, .ShowHints, "labels.showHints")
+    }
+}
+
+priv fn preference(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui, name: editor.ActionName, label: str) {
+    if ui.menu_item(p.t(label), is_on: e.is_checked(name), shortcut: p.shortcut(name), stays: true) { let _ = p.run_named(mut e, name) }
+}
+
+priv fn theme_choice(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) {
+    ui.menu_row(.None, p.t("labels.theme")) { ui =>
+        let shortcut = p.shortcut(.ToggleTheme)
+        let choices: Vec<widget.Choice> = [
+            widget.Choice { name: "${p.t("buttons.lightMode")} - $shortcut", icon: .Some(widget.Icon.Sun) }
+            widget.Choice { name: "${p.t("buttons.darkMode")} - $shortcut", icon: .Some(widget.Icon.Moon) }
+            widget.Choice { name: p.t("buttons.systemMode"), icon: .Some(widget.Icon.DeviceDesktop) }
+        ]
+        let chosen: u64 = match p.theme { .Light => 0, .Dark => 1, .System => 2 }
+        if ui.choices(p.t("labels.theme"), choices, .Some(chosen)) is .Some(i) { p.choose_theme(mut e, if i == 0 { .Light } else if i == 1 { .Dark } else { .System }) }
+    }
+}
+
+pub fn Parts.choose_theme(mut p: Parts, mut e: editor.Editor, choice: ThemeChoice) {
+    p.theme = choice
+    e.state.theme = match choice { .Light => .Light, .Dark => .Dark, .System => if p.is_system_dark { .Dark } else { .Light } }
+    p.last_theme = e.state.theme
+    p.commit(mut e)
+}
+
+/// Keeps the choice and the editor's theme together when a shortcut or the system changed one of them.
+fn Parts.follow_theme(mut p: Parts, mut e: editor.Editor) {
+    if e.state.theme != p.last_theme {
+        p.theme = if e.state.theme is .Dark { .Dark } else { .Light }
+    } else if p.theme is .System {
+        e.state.theme = if p.is_system_dark { .Dark } else { .Light }
+    }
+    p.last_theme = e.state.theme
+}
+
+priv fn language_choice(mut p: Parts, mut ui: widget.Ui) {
+    let all = languages()
+    let names = [l.label() for l in all]
+    let chosen = all.find_index({ l => l == p.lang }) ?? 0
+    ui.row(w: .Fill, h: .Px(ui.metrics.button), pad: widget.Pad { l: 8.0, r: 8.0 }) { ui =>
+        if select(mut ui, p.t("buttons.selectLanguage"), names, chosen, mut p.is_language_open) is .Some(i) { p.lang = all[i] }
+    }
+}

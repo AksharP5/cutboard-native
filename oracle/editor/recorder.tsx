@@ -26,6 +26,8 @@ type PointerOptions = {
   id?: number;
   mods?: Mods;
   pressure?: number;
+  /** What is held, where the buttons that went down and up before do not tell. */
+  buttons?: number;
   /** 2 for the second press of a double click; the browser then says so after the release */
   clicks?: number;
   wait?: number;
@@ -40,9 +42,10 @@ export type Case = { name: string; setup?: Setup | (() => Setup); script: (r: Re
 
 /** Not compared: random, or a clock. */
 const IGNORED = new Set(["seed", "versionNonce", "updated", "created"]);
+const ID_MAPS = ["selectedElementIds", "previousSelectedElementIds", "selectedGroupIds"] as const;
 const BUTTON_BITS = [1, 4, 2, 8, 16, 32];
 
-const held = (mods: Mods = "") => ({
+export const held = (mods: Mods = "") => ({
   shiftKey: mods.includes("shift"),
   ctrlKey: mods.includes("ctrl"),
   altKey: mods.includes("alt"),
@@ -84,7 +87,8 @@ export class Recorder {
   /** The name the script knows an element or group by. */
   named = (id: string | null | undefined) => (id == null ? null : this.names.get(id) ?? id);
 
-  private rename(value: unknown): Json {
+  /** `value` with the names of the script instead of ids. */
+  rename(value: unknown): Json {
     if (typeof value === "string") return this.named(value);
     if (value === undefined || value === null) return null;
     if (Array.isArray(value)) return value.map(item => this.rename(item));
@@ -144,12 +148,17 @@ export class Recorder {
     }) as Record_;
   }
 
-  private snapshot(): Snapshot {
-    const scene = h.elements;
-    for (const element of scene) {
+  /** Names what the scene shows for the first time. */
+  nameAll() {
+    for (const element of h.elements) {
       this.name(element.id, "e");
       for (const group of element.groupIds) this.name(group, "g");
     }
+  }
+
+  private snapshot(): Snapshot {
+    const scene = h.elements;
+    this.nameAll();
     const elements: Snapshot["elements"] = {};
     for (const element of scene) {
       const kept = Object.entries(element).filter(([key, value]) => !IGNORED.has(key) && value !== undefined);
@@ -196,32 +205,43 @@ export class Recorder {
     this.after.push(entry);
   }
 
-  /** `then` is an event of its own, which sees what the first one did to the state. */
-  private async step(step: Step, play: () => void, then?: () => void) {
+  /** Lets time pass, does something to the app, and writes both down. The way to add a kind of step. Each of several
+   * plays is an event of its own, which sees what the one before did to the state. */
+  async step(step: Step, ...plays: (() => void)[]) {
     const { wait } = step;
     if (wait) await act(async () => { await vi.advanceTimersByTimeAsync(wait); });
-    act(play);
-    if (then) act(then);
+    for (const play of plays) act(play);
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    this.write(step);
+  }
+
+  write(step: Step) {
     this.steps.push(JSON.parse(JSON.stringify(step)));
     this.note();
   }
 
-  private async pointer(phase: "down" | "move" | "up" | "cancel", x: number, y: number, options: PointerOptions = {}) {
+  private pointer(phase: "down" | "move" | "up" | "cancel", x: number, y: number, options: PointerOptions = {}) {
+    return this.step({ do: phase, x, y, ...options }, ...this.pointerEvents(phase, x, y, options));
+  }
+
+  /** What a browser fires for it, a double click apart from the release before it. */
+  pointerEvents(phase: "down" | "move" | "up" | "cancel", x: number, y: number, options: PointerOptions = {}): (() => void)[] {
     const { button = 0, device = "mouse", id = 1, mods, pressure, clicks = 1 } = options;
     const bits = this.buttons.get(id) ?? 0;
     const bit = BUTTON_BITS[button]!;
-    const buttons = phase === "down" ? bits | bit : phase === "move" ? bits : phase === "up" ? bits & ~bit : 0;
+    const buttons = options.buttons ?? (phase === "down" ? bits | bit : phase === "move" ? bits : phase === "up" ? bits & ~bit : 0);
     this.buttons.set(id, buttons);
     const event = {
       clientX: x, clientY: y, pointerType: device, pointerId: id, buttons, pressure: pressure ?? (buttons ? 0.5 : 0),
       button: phase === "move" ? -1 : button, ...held(mods),
     };
     const touch = { identifier: id, clientX: x, clientY: y, target: this.canvas };
-    await this.step({ do: phase, x, y, ...options }, () => {
+    const play = () => {
       const { canvas } = this;
       if (phase === "down") {
         this.clicks = clicks;
+        // A mouse is always moved to where it is pressed.
+        if (device !== "touch") Object.assign(h.app.viewport.lastPosition, { x, y });
         fireEvent.pointerDown(canvas, event);
         if (device === "touch") fireEvent.touchStart(canvas, { touches: this.touches(touch), changedTouches: [touch], targetTouches: this.touches(touch) });
         // Linux and macOS ask for the menu with the press.
@@ -246,9 +266,9 @@ export class Recorder {
         this.fingers.delete(id);
         fireEvent.pointerCancel(canvas, event);
       }
-    }, phase === "up" && device !== "touch" && button === 0 && this.clicks === 2
-      ? () => { fireEvent.doubleClick(this.canvas, { ...event, detail: 2 }); }
-      : undefined);
+    };
+    const isSecondClick = phase === "up" && device !== "touch" && button === 0 && this.clicks === 2;
+    return isSecondClick ? [play, () => { fireEvent.doubleClick(this.canvas, { ...event, detail: 2 }); }] : [play];
   }
 
   private fingers = new Map<number, { identifier: number; clientX: number; clientY: number }>();
@@ -285,18 +305,16 @@ export class Recorder {
     await this.up(...points.at(-1)!, rest);
   }
 
-  wheel(x: number, y: number, dx: number, dy: number, options: { mods?: Mods; wait?: number } = {}) {
+  wheel(x: number, y: number, dx: number, dy: number, options: { mods?: Mods; buttons?: number; wait?: number } = {}) {
     return this.step({ do: "wheel", x, y, dx, dy, ...options }, () => {
-      fireEvent.wheel(this.canvas, { clientX: x, clientY: y, deltaX: dx, deltaY: dy, ...held(options.mods) });
+      fireEvent.wheel(this.canvas, { clientX: x, clientY: y, deltaX: dx, deltaY: dy, buttons: options.buttons ?? 0, ...held(options.mods) });
     });
   }
 
   key(key: string, options: { mods?: Mods; code?: string; up?: boolean; wait?: number } = {}) {
     const code = options.code ?? codeOf(key);
     return this.step({ do: "key", key, ...options, code }, () => {
-      const event = { key, code, ...held(options.mods) };
-      if (options.up) fireEvent.keyUp(document, event);
-      else fireEvent.keyDown(document, event);
+      fireEvent[options.up ? "keyUp" : "keyDown"](document, { key, code, ...held(options.mods) });
     });
   }
 
@@ -322,7 +340,12 @@ export class Recorder {
   wait(ms: number) { return this.step({ do: "wait", wait: ms }, () => {}); }
 
   /** State as the replayer sets it: the names of `AppState`, with the ids of the script. */
-  patch(patch: Partial<AppState>) { return this.rename(patch); }
+  patch(patch: Partial<AppState>) {
+    const byId = Object.fromEntries(ID_MAPS.filter(key => patch[key]).map(key => [
+      key, Object.fromEntries(Object.entries(patch[key]!).map(([id, isOn]) => [this.named(id), isOn])),
+    ]));
+    return this.rename({ ...patch, ...byId });
+  }
 
   /** Names what the case starts with. */
   begin() {
@@ -332,7 +355,7 @@ export class Recorder {
   }
 }
 
-const codeOf = (key: string) => {
+export const codeOf = (key: string) => {
   if (/^[a-zA-Z]$/.test(key)) return `Key${key.toUpperCase()}`;
   if (/^[0-9]$/.test(key)) return `Digit${key}`;
   return ({ " ": "Space", "-": "Minus", "=": "Equal", "+": "Equal", ",": "Comma", ".": "Period", "/": "Slash", "?": "Slash",
