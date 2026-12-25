@@ -66,12 +66,12 @@ priv fn text_editor_down(mut e: Editor, event: Pointer, at: geo.Point) -> bool {
             return false
         }
         keep_composition(mut e)
-        let .Some((offset, x)) = text_point(e, at) else { return true }
+        let .Some(aim) = text_point(e, at) else { return true }
         e.text_editor.still = e.now
         let (from, to) = e.text_editor.field.range()
-        let is_on_selection = from < to && from <= offset && offset <= to
+        let is_on_selection = from < to && from <= aim.at && aim.at <= to
         if event.button is .Right {
-            if !is_on_selection { e.text_editor.field.press(offset, x, widget.Pointer { phase: .Down }) }
+            if !is_on_selection { e.text_editor.field.press(aim, widget.Pointer { phase: .Down }) }
             show_context_menu(mut e, .Text, geo.pt(event.x, event.y))
             return true
         }
@@ -79,7 +79,7 @@ priv fn text_editor_down(mut e: Editor, event: Pointer, at: geo.Point) -> bool {
             e.text_editor.press = .Hold(geo.pt(event.x, event.y))
             return true
         }
-        e.text_editor.field.press(offset, x, widget.Pointer { phase: .Down, clicks: event.clicks, mods: widget.Mods { shift: event.mods.shift } })
+        e.text_editor.field.press(aim, widget.Pointer { phase: .Down, clicks: event.clicks, mods: widget.Mods { shift: event.mods.shift } })
         e.text_editor.press = .Select
         return true
     }
@@ -96,8 +96,8 @@ priv fn text_editor_move(mut e: Editor, event: Pointer, at: geo.Point) -> bool {
         .None => {}
         .Taken | .Hold(_) => return true
         .Select => {
-            if text_point(e, at) is .Some((offset, x)) {
-                if e.text_editor.field.drag_to(offset, x) { caret_moved(mut e) }
+            if text_point(e, at) is .Some(aim) {
+                if e.text_editor.field.drag_to(aim) { caret_moved(mut e) }
             }
             return true
         }
@@ -143,7 +143,7 @@ priv fn text_editor_up(mut e: Editor, event: Pointer, is_release: bool) -> bool 
         .Select | .Taken => true
         .Hold(from) => {
             if is_release && geo.pt(event.x, event.y) == from {
-                if text_point(e, e.state.to_scene(event.x, event.y)) is .Some((offset, x)) { e.text_editor.field.press(offset, x, widget.Pointer { phase: .Down }) }
+                if text_point(e, e.state.to_scene(event.x, event.y)) is .Some(aim) { e.text_editor.field.press(aim, widget.Pointer { phase: .Down }) }
             }
             true
         }

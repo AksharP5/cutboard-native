@@ -12,6 +12,11 @@ enum EditKind { None, Type, Erase }
 @derive(Copy, Eq)
 enum Grain { Char, Word, Line }
 
+/// What a point in the text means: the offset, the distance from the left, and whether it is the end of a wrapped line
+/// rather than the start of the next, which is the same offset.
+@derive(Copy)
+struct Aim { at: u64, x: f64, ends_line: bool = false }
+
 struct Preedit { text: str, cursor: u64, selected: u64 }
 
 struct Field {
@@ -206,6 +211,18 @@ priv fn char_offset(text: str, n: u64) -> u64 {
     bytes.len()
 }
 
+/// Shows what an input method is composing, in place of the selection. Without `text` it has given up.
+fn Field.compose(mut f: Field, text: str, cursor: u64, selected: u64) {
+    if text.is_empty() {
+        if f.preedit.is_some() { f.kind = .None }
+        f.preedit = .None
+        return
+    }
+    let (from, to) = f.range()
+    if from < to { f.erase(from, .Type) }
+    f.preedit = .Some(Preedit { text: text.clone(), cursor, selected })
+}
+
 /// Where the caret is in the shown text.
 fn Field.caret(f: Field) -> u64 {
     if f.preedit is .Some(p) {
@@ -262,15 +279,28 @@ fn Field.place_of(f: Field, offset: u64) -> (u64, f64) {
     let line = f.lines[k]
     let at = std.num.min(offset, line.to) - line.from
     let x = if f.near is .Some(x) { line.layout.caret_near(at, x) } else { line.layout.caret_x(at) }
+    if offset > line.to { x += if typeface.is_rtl(f.text) { -line.rest } else { line.rest } }
     (k, x)
 }
 
-/// The offset nearest to a point measured from the start of the text.
-fn Field.offset_at(f: Field, x: f64, y: f64) -> u64 {
-    if f.lines.is_empty() { return 0 }
-    let k = clamp((y / f.setting.line).floor(), 0.0, (f.lines.len() - 1).to_f64()).to_u64()
+/// What is nearest to a point measured from the start of the text.
+fn Field.aim_at(f: Field, x: f64, y: f64) -> Aim {
+    if f.lines.is_empty() { return Aim { at: 0, x } }
+    f.aim_in(clamp((y / f.setting.line).floor(), 0.0, (f.lines.len() - 1).to_f64()).to_u64(), x)
+}
+
+/// What is nearest in a line. Past the end of one that wraps, that is behind the spaces it breaks after.
+fn Field.aim_in(f: Field, k: u64, x: f64) -> Aim {
     let line = f.lines[k]
-    std.num.min(line.from + line.layout.offset_at(x), f.text.len())
+    let at = std.num.min(line.from + line.layout.pressed_at(x, f.is_rtl(line.from)), f.text.len())
+    let .Some(next) = f.wraps_at(k) else { return Aim { at, x } }
+    if at == line.to && line.layout.graphemes.all({ g => x < g.left || x > g.right }) { at = next }
+    Aim { at, x, ends_line: at == next }
+}
+
+/// Where the next line starts, if this one goes on there without a line break.
+fn Field.wraps_at(f: Field, k: u64) -> Option<u64> {
+    if k + 1 >= f.lines.len() || f.text.byte(f.lines[k + 1].from - 1) == '\n' { .None } else { .Some(f.lines[k + 1].from) }
 }
 
 /// The rectangle the text is seen in, and where its first line starts, scrolled.

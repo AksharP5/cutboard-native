@@ -107,9 +107,7 @@ priv fn plain_text(text: str) -> str {
 pub fn text_editor_compose(mut e: Editor, composition: Composition) {
     if !e.text_editor.is_open { return }
     if composition.text == "" && e.text_editor.field.preedit.is_none() { return }
-    e.text_editor.field.preedit = if composition.text == "" { .None } else {
-        .Some(widget.Preedit { text: composition.text.clone(), cursor: composition.cursor, selected: composition.selected })
-    }
+    e.text_editor.field.compose(composition.text, composition.cursor, composition.selected)
     text_changed(mut e)
 }
 
@@ -182,10 +180,18 @@ priv fn is_asked(mut e: Editor, id: u32) -> bool {
 pub fn text_editor_paste(mut e: Editor, content: ClipboardContent) {
     let words = content.text.clone()
     if content.elements != "" { words = texts_of_elements(content.elements) ?? "" }
-    let words = plain_text(words)
-    if words == "" { return }
+    let clean = plain_text(words)
+    if clean == "" { return }
+    let (from, _) = e.text_editor.field.range()
     e.text_editor.field.preedit = .None
-    e.text_editor.field.insert(words, .None)
+    e.text_editor.field.insert(clean, .None)
+    if words.contains("\t") {
+        // Upstream replaces tabs once they are pasted, and leaves the caret as far in as it was before that.
+        let units = model.utf16_units(words.replace("\r\n", "\n")).len()
+        let kept = std.utf16.utf16_to_utf8_lossy(model.utf16_units(clean)[0..units]).len()
+        e.text_editor.field.go(from + kept, false)
+        e.text_editor.field.note_edit()
+    }
     text_changed(mut e)
 }
 
@@ -225,18 +231,17 @@ priv fn selected_line_starts(f: widget.Field) -> Vec<u64> {
 
 priv fn indent(mut f: widget.Field) {
     let (from, to) = f.range()
-    let is_backward = f.head < f.anchor
     let starts = selected_line_starts(f)
     f.remember(.None)
     for at in starts { f.text = "${f.text[0..at]}${TAB}${f.text[at..]}" }
-    set_range(mut f, from + TAB.len(), to + TAB.len() * starts.len(), is_backward)
+    f.anchor = from + TAB.len()
+    f.go(to + TAB.len() * starts.len(), true)
     f.note_edit()
 }
 
 /// Takes up to four spaces off the start of each line.
 priv fn outdent(mut f: widget.Field) {
     let (from, to) = f.range()
-    let is_backward = f.head < f.anchor
     // The first line that loses some, and how many do.
     let first: Option<u64> = .None
     let count: u64 = 0
@@ -250,12 +255,8 @@ priv fn outdent(mut f: widget.Field) {
         count += 1
     }
     let .Some(line) = first else { return }
-    let start = if from > line { std.num.max(from.saturating_sub(TAB.len()), line) } else { from }
-    set_range(mut f, start, std.num.max(start, to.saturating_sub(TAB.len() * count)), is_backward)
+    f.anchor = if from > line { std.num.max(from.saturating_sub(TAB.len()), line) } else { from }
+    let end = std.num.max(f.anchor, to.saturating_sub(TAB.len() * count))
+    f.go(end, true)
     f.note_edit()
-}
-
-priv fn set_range(mut f: widget.Field, from: u64, to: u64, is_backward: bool) {
-    f.anchor = if is_backward { to } else { from }
-    f.go(if is_backward { from } else { to }, true)
 }

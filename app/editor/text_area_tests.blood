@@ -13,7 +13,7 @@ fn open_recorded(c: std.json.Cursor) -> Editor needs { std.sys.Fs } fails { std.
     let zoom = json_num(c, "zoom")
     let align = json_text(c, "align")
     let text = shape.new_text_element(model.Element {
-        ty: .Text, text: words.clone(), original_text: words, angle: json_num(c, "angle"), font_size: 20.0
+        ty: .Text, line_height: 0.0, text: words.clone(), original_text: words, angle: json_num(c, "angle"), font_size: 20.0
         font_family: .BuiltIn(if family == 0.0 { 5 } else { family.to_u32() }), index: .Some("a1"), auto_resize: width == 0.0
         text_align: if box > 0.0 || align == "center" { .Center } else if align == "right" { .Right } else { .Left }
         vertical_align: if box > 0.0 { .Middle } else { .Top }, container_id: if box > 0.0 { .Some("box") } else { .None }
@@ -108,9 +108,23 @@ fn state_of(e: Editor) -> str {
     with_marks(text, anchor, head)
 }
 
+/// The steps after which Chrome has another selection than Cutboard on purpose. The replay goes on from Chrome's.
+priv const OTHERWISE: [str; 6] = [
+    // Undo there loses the caret and puts it at the start of the text.
+    "wrapped undo 104.19"
+    // The text area lays out each paragraph in its own direction, the canvas all of them in the first one's.
+    "mixed undo 505.33"
+    // Shift and a press past the end of the line above drops the word that was selected.
+    "wrapped mouse 103.23"
+    // Letters of a font with taller boxes are hit one pixel into the line above, here from the press to the release.
+    "mixed mouse 503.75"
+    "mixed mouse 503.77"
+    "mixed mouse 503.78"
+]
+
 /// Plays one recorded case until something differs, and says what.
-fn play_case(mut e: Editor, c: std.json.Cursor, mut steps_seen: u64) -> str fails { std.json.Bad } {
-    let clipboard = CopiedText {}
+fn play_case(mut e: Editor, c: std.json.Cursor, name: str, mut steps_seen: u64) -> str fails { std.json.Bad } {
+    let clipboard = CopiedText { text: "clip" }
     let steps = c.field("steps")?
     let n: u64 = 0
     while steps.next_elem()? is .Some(row) {
@@ -123,6 +137,10 @@ fn play_case(mut e: Editor, c: std.json.Cursor, mut steps_seen: u64) -> str fail
         steps_seen += 1
         let anchor = row.index(2)?.as_f64()?
         let is_only_text = anchor < 0.0
+        if OTHERWISE.any({ x => x == "$name.$n" }) {
+            e.text_editor.field.go(anchor.to_u64(), false)
+            e.text_editor.field.go(row.index(3)?.as_f64()?.to_u64(), true)
+        }
         let want = if is_only_text { text } else { with_marks(text, anchor.to_u64(), row.index(3)?.as_f64()?.to_u64()) }
         let now = if is_only_text { e.text_editor.field.shown().0 } else { state_of(e) }
         let i = e.find(.Some("text")) ?? 0
@@ -145,7 +163,7 @@ fn check_recorded(kind: str) needs { std.sys.Fs, std.test.Asserts } fails { std.
         let name = c.field("name")?.as_str()?
         if !name.contains(kind) { continue }
         let e = open_recorded(c)?
-        let played = try play_case(mut e, c, mut steps_seen)
+        let played = try play_case(mut e, c, name, mut steps_seen)
         (move e).close().close()
         let trouble = played?
         if trouble == "" { continue }
@@ -160,3 +178,4 @@ test "typed keys do what they do in Chrome" { provide { std.sys.SystemFs } { che
 test "the mouse does what it does in Chrome" { provide { std.sys.SystemFs } { check_recorded(" mouse ")? } }
 test "undo goes back as in Chrome" { provide { std.sys.SystemFs } { check_recorded(" undo ")? } }
 test "input methods write as in Chrome" { provide { std.sys.SystemFs } { check_recorded(" compose ")? } }
+test "input methods give up as in Chrome" { provide { std.sys.SystemFs } { check_recorded(" cancel ")? } }

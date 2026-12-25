@@ -11,10 +11,11 @@ const { h } = window;
 const frame = () => new Promise(requestAnimationFrame);
 let count = 0;
 
-const open = async (c: TextCase) => {
+/** `letters` are what will be written into the text: a font that comes late is not measured with. */
+const open = async (c: TextCase, letters: string) => {
   await new Promise<void>(done => root.render(<Excalidraw key={++count} onInitialize={() => done()} initialData={{ appState: { zenModeEnabled: true } }} />));
   while (h.state.isLoading) await frame();
-  await document.fonts.load("20px Excalifont, Xiaolai", c.text + "abc");
+  await document.fonts.load("20px Excalifont, Xiaolai", c.text + letters);
   const text = newTextElement({
     text: c.text, originalText: c.text, x: 300, y: 260, fontSize: c.size ?? 20, fontFamily: c.family ?? 5, textAlign: c.align ?? "left", angle: (c.angle ?? 0) as never,
     containerId: c.box ? "box" : null, ...(c.box ? { textAlign: "center", verticalAlign: "middle" } : {}),

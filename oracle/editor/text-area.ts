@@ -88,24 +88,29 @@ export async function play({ send, evaluate }: Page, step: Step) {
   }
 }
 
+const composed = [["に", "日本"], ["ㅎ", "한국"], ["´", "é"], ["ni", "你好"]] as const;
 const pasted = ["pasted", "two\nlines", "CR\r\nLF", " ", "שלום", "👍"];
 async function record(page: Page, seed: number, { name, ...c }: TextCase, kind: string, count: number) {
   const r = rng(seed), { send, evaluate } = page, steps: unknown[] = [];
-  await evaluate(`open(${JSON.stringify({ name, ...c })})`);
+  await evaluate(`open(${JSON.stringify({ name, ...c })}, ${JSON.stringify("abcx" + pasted.join("") + composed.flat().join(""))})`);
   // The app takes a moment to listen to the keys.
   for (let tries = 0; tries === 0 || !(await evaluate("isEditing()")); tries++) {
     if (tries === 5) throw new Error(`${name} ${kind} ${seed} did not open`);
     await evaluate(`document.querySelector(".excalidraw").focus()`);
     await play(page, ["key", "Enter"]);
   }
+  await evaluate(`navigator.clipboard.writeText("clip")`);
   const take = async (step: Step, onlyText = false) => {
+    // In a text area of any direction Chromium doesn't get back over a line break by words, and the words of Chinese and
+    // Japanese it knows from a dictionary.
+    if (step[0] === "key" && /ctrl.*(Left|Right|Backspace|Delete)/.test(step[1]) && await evaluate(`(f => /[\\p{Script=Han}\\p{Script=Hiragana}]/u.test(f.value) || f.value[(f.selectionDirection === "backward" ? f.selectionStart : f.selectionEnd) - 1] === "\\n")(area())`)) step = ["key", step[1].replace("ctrl+", "")];
     await play(page, step);
     const { isOver, text, shown, scene, anchor, head, width, scroll } = await evaluate("frame().then(read)");
     if (isOver) throw new Error(`${name} ${kind} ${seed} ended at ${JSON.stringify(step)} after ${JSON.stringify(steps)}`);
     if (scene !== text) throw new Error(`${name}: the scene has another text after ${JSON.stringify(step)}`);
     steps.push([step, text, onlyText ? -1 : anchor, head, shown === text ? 0 : shown, Math.round(width * 1000) / 1000, ...(scroll[0] || scroll[1] ? [scroll] : [])]);
   };
-  const point = async (): Promise<[number, number]> => ((await evaluate(`at(${r.range(0.01, 0.99)}, ${r.range(0.02, 0.98)})`)) as number[]).map(v => Math.round(v * 10) / 10) as [number, number];
+  const point = async (): Promise<[number, number]> => ((await evaluate(`at(${r.range(0.01, 0.99)}, ${r.range(0.02, 0.98)})`)) as number[]).map(Math.round) as [number, number];
   const move = () => {
     const held = (r.next() < 0.35 ? "ctrl+" : "") + (r.next() < 0.35 ? "shift+" : "");
     return `${held}${r.pick(["ArrowLeft", "ArrowLeft", "ArrowRight", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"])}`;
@@ -124,6 +129,9 @@ async function record(page: Page, seed: number, { name, ...c }: TextCase, kind: 
       }
     } else if (way < 0.85) {
       await take(["down", x, y, 1, ""]);
+      // A hand moves the mouse bit by bit, and Chromium sometimes selects only from the first move on.
+      await play(page, ["move", x + 1, y, 1, ""]);
+      steps.push([["move", x + 1, y, 1, ""]]);
       for (let n = r.int(1, 3); n > 0; n--) await take(["move", ...(await point()), 1, ""]);
       await take(["up", ...(await point()), 1, ""]);
     } else for (const kind of ["down", "up"] as const) await take([kind, x, y, 1, "right"]);
@@ -142,14 +150,14 @@ async function record(page: Page, seed: number, { name, ...c }: TextCase, kind: 
       else if (roll < 0.7) { const [x, y] = await point(); await take(["down", x, y, 1, ""]); await take(["up", x, y, 1, ""]); }
       else await take(["key", r.pick(["ctrl+z", "ctrl+z", "ctrl+z", "ctrl+shift+Z", "ctrl+y"])]);
     }
-    if (kind === "compose") {
+    // Chromium has a step of undo for a composition that was cancelled, which changes nothing.
+    if (kind === "compose" || kind === "cancel") {
       if (roll < 0.6) {
-        const [half, whole] = r.pick([["に", "日本"], ["ㅎ", "한국"], ["´", "é"], ["ni", "你好"]] as const);
+        const [half, whole] = r.pick(composed);
         await take(["compose", half, half.length]);
         await take(["compose", whole, r.int(0, whole.length)]);
-        await take(["compose", r.next() < 0.3 ? "" : whole, r.next() < 0.5 ? 0 : -1]);
-        if ((steps.at(-1) as any)[0][2] === 0 && (steps.at(-1) as any)[0][1]) await take(["compose", whole, -1]);
-      } else if (roll < 0.8) {
+        await take(["compose", kind === "cancel" && r.next() < 0.6 ? "" : whole, -1]);
+      } else if (roll < 0.8 && kind === "compose") {
         // Undoing a composition, Chromium selects as much of the text after it. Nobody can want that: only the text is compared.
         await take(["key", r.pick(["ctrl+z", "ctrl+z", "ctrl+shift+Z"])], true);
         const { anchor, head } = await evaluate("read()");
@@ -161,7 +169,7 @@ async function record(page: Page, seed: number, { name, ...c }: TextCase, kind: 
 }
 
 if (import.meta.main) {
-  const plan = Object.entries(texts).flatMap(([name, c], t) => ["keys", "keys", "mouse", "undo", "undo", "compose"].map((kind, n) => ({ c: { name, ...c }, kind, seed: t * 100 + n + 1 })))
+  const plan = Object.entries(texts).flatMap(([name, c], t) => ["keys", "keys", "mouse", "undo", "undo", "compose", "cancel"].map((kind, n) => ({ c: { name, ...c }, kind, seed: t * 100 + n + 1 })))
     .filter(({ c, kind, seed }) => new RegExp(process.argv[2] ?? "").test(`${c.name} ${kind} ${seed}`));
   const parts = await withApp(3, async (page, part) => {
     const out = [];
