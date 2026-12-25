@@ -1,7 +1,8 @@
 /**
  * Records what upstream's own tests do to the `App`: the test file `REPLAY_UPSTREAM` runs with the events it fires
  * written down as the steps of a script, and what it changes without events as `set` steps. A case ends where the test
- * leaves the canvas, for a text field or a panel. What the tests assert does not matter here; the replay compares more.
+ * leaves the canvas, for a text field or a panel. A test goes on when an assertion fails, as what it asserts does not
+ * matter here; the replay compares more.
  */
 import "./screen";
 
@@ -11,6 +12,8 @@ import { TOOL_TYPE } from "@excalidraw/common";
 import { setCustomTextMetricsProvider } from "@excalidraw/element";
 
 import { CaptureUpdateAction } from "@excalidraw/history";
+
+import { configure, getConfig } from "@testing-library/react";
 
 import { act, fireEvent, GlobalTestState } from "../test-utils";
 import { codeOf, Recorder } from "./recorder";
@@ -223,6 +226,18 @@ for (const name of ["touchStart", "touchMove", "touchEnd", "drop", "change", "in
     return true;
   }) as any;
 }
+
+// Snapshots differ in this setting, and a test that throws records no further. `waitFor` repeats what throws.
+const strict = globalThis.expect;
+const { asyncWrapper } = getConfig();
+let waits = 0;
+configure({
+  asyncWrapper: async wait => {
+    waits++;
+    try { return await asyncWrapper(wait); } finally { waits--; }
+  },
+});
+globalThis.expect = new Proxy(strict, { apply: (_, __, [value, message]) => (waits ? strict : strict.soft)(value, message) });
 
 beforeEach(() => {
   setCustomTextMetricsProvider({
