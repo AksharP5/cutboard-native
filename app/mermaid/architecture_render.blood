@@ -1,0 +1,419 @@
+/// Draws architecture diagrams. Port of the second half of Pele's `diagrams/architecture/render.ts` and of `icons.ts`.
+namespace mermaid
+
+const ARCH_LABEL_GAP: f64 = 4.0
+
+/// Outlines of the icons that Mermaid's architecture diagrams know by name, on a grid of 24 by 24.
+priv fn arch_glyph(name: str) -> str {
+    match name {
+        "database" => "M4 6a8 3 0 1 0 16 0a8 3 0 1 0-16 0M4 6v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0"
+        "server" => "M3 4h18v7H3zM3 13h18v7H3zM7 7.5h.01M7 16.5h.01M11 7.5h6M11 16.5h6"
+        "disk" => "M5 3h14v18H5zM12 6.5a4 4 0 1 0 0 8a4 4 0 1 0 0-8M12 10.5h.01M8 18h3"
+        "internet" => "M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0M3 12h18M12 3a13 13 0 0 0 0 18M12 3a13 13 0 0 1 0 18"
+        "cloud" => "M7 18a4 4 0 0 1-.5-7.97A6 6 0 0 1 18 9.5a4.25 4.25 0 0 1-.5 8.5z"
+        _ => ""
+    }
+}
+
+priv fn arch_icon(name: str, x: f64, y: f64, side: f64) -> str {
+    let glyph = arch_glyph(name)
+    let drawn = if glyph.is_empty() { "" } else { "<path d=\"$glyph\" stroke=\"var(--_fg)\" stroke-width=\"1.5\"/>" }
+    "<svg class=\"pele-icon\" data-icon=\"${esc_text(name)}\" x=\"${num(x)}\" y=\"${num(y)}\" width=\"${num(side)}\" height=\"${num(side)}\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">$drawn</svg>"
+}
+
+/// Cuts a label down to a box, ending what is left with an ellipsis.
+priv fn cut_label(label: Label, max: f64, max_lines: u64, face: Face) -> Label needs { Widths } {
+    let cut = label.lines.len() > max_lines
+    if !cut && label.width <= max { return label.clone() }
+    let dots = text_width("…", label.size, 0, face)
+    let out = Label { size: label.size, line_height: label.line_height }
+    for i in 0..std.num.min<u64>(max_lines, label.lines.len()) {
+        let line = label.lines[i].clone()
+        let width = label.widths[i]
+        while width > max || cut && i == max_lines - 1 {
+            let n = line.len()
+            if n == 0 {
+                line.push(Span { text: "…", width: dots })
+                width = dots
+                break
+            }
+            let span = line[n - 1].clone()
+            let rest = width - span.width
+            if rest + dots >= max {
+                line.truncate(n - 1)
+                width = rest
+                continue
+            }
+            let ends = char_offsets(span.text)
+            let lo: u64 = 0
+            let hi = ends.len() - 1
+            while lo < hi {
+                let mid = (lo + hi + 1) / 2
+                if rest + text_width(span.text[..ends[mid]], label.size, span.style, face) + dots <= max { lo = mid } else { hi = mid - 1 }
+            }
+            let text = "${trim_end(span.text[..ends[lo]])}…"
+            line[n - 1].width = text_width(text, label.size, span.style, face)
+            line[n - 1].text = text
+            width = rest + line[n - 1].width
+            break
+        }
+        out.width = geo.js.max(out.width, width)
+        out.widths.push(width)
+        out.lines.push(line)
+    }
+    out.height = out.lines.len().to_f64() * label.line_height
+    out
+}
+
+/// The grid lines in use, in order, so that empty rows and columns take no room.
+priv fn used_lines(values: [i64]) -> Vec<i64> {
+    let sorted = std.slice.to_vec(values)
+    sorted.sort_by { a, b => a.cmp(b) }
+    let out: Vec<i64> = []
+    for v in sorted { if out.is_empty() || out[out.len() - 1] != v { out.push(v) } }
+    out
+}
+
+priv fn line_index(lines: [i64], value: i64) -> u64 {
+    for i in 0..lines.len() { if lines[i] == value { return i } }
+    0
+}
+
+priv fn filled(count: u64, value: f64 = 0.0) -> Vec<f64> { std.Vec.filled(count, value) }
+
+priv fn raise(mut list: Vec<f64>, i: u64, value: f64) { list[i] = geo.js.max(list[i], value) }
+
+/// A group: the columns and rows it covers, the room around them on each side, and its head.
+struct ArchBox { c0: u64, c1: u64, r0: u64, r1: u64, left: f64 = 0.0, right: f64 = 0.0, top: f64 = 0.0, bottom: f64 = 0.0, label: Label, head_w: f64, head_h: f64 }
+
+struct ArchDrawing {
+    db: ArchitectureDb
+    look: Look
+    icon: f64
+    pad: f64
+    /// The icon beside a group's title.
+    badge: f64
+    grid: Grid
+    labels: Vec<Label> = []
+    /// The size, column and row of each node.
+    sizes: Vec<(f64, f64)> = []
+    cells: Vec<(u64, u64)> = []
+    col_w: Vec<f64> = []
+    row_h: Vec<f64> = []
+    gap_x: Vec<f64> = []
+    gap_y: Vec<f64> = []
+    /// Where each column and row starts.
+    x: Vec<f64> = []
+    y: Vec<f64> = []
+    boxes: Vec<ArchBox> = []
+    bounds: Bounds
+    /// The vertical runs of edges as x, top and bottom, to keep titles of groups out from under them.
+    runs: Vec<(f64, f64, f64)> = []
+}
+
+fn ArchDrawing.is_empty_group(d: ArchDrawing, g: u64) -> bool { d.grid.kids[g].is_empty() }
+
+/// Sizes the columns and rows for the nodes, and the gaps between them for the labels of the edges that cross them.
+fn ArchDrawing.size_grid(mut d: ArchDrawing, edge_labels: [Label]) needs { Widths } {
+    let n = d.db.nodes.len()
+    let wrap = geo.js.max(d.icon * 2.25, 96.0)
+    let cols: Vec<i64> = []
+    let rows: Vec<i64> = []
+    for i in 0..n + d.db.groups.len() {
+        if i >= n && !d.is_empty_group(i - n) { continue }
+        cols.push(d.grid.at[i].x)
+        rows.push(d.grid.at[i].y)
+    }
+    let col_lines = used_lines(cols)
+    let row_lines = used_lines(rows)
+    let gap = geo.js.max(40.0, geo.js.round(d.icon * 0.75))
+    d.col_w = filled(col_lines.len())
+    d.row_h = filled(row_lines.len())
+    d.gap_x = filled(col_lines.len(), gap)
+    d.gap_y = filled(row_lines.len(), gap)
+    for i in 0..n {
+        let label = layout_label(d.db.nodes[i].title, true, d.look.face, d.look.size, wrap)
+        let w = geo.js.max(d.icon, 2.0 * std.f64.ceil(label.width / 2.0))
+        let h = d.icon + (if label.height > 0.0 { ARCH_LABEL_GAP + label.height } else { 0.0 })
+        let c = line_index(col_lines, d.grid.at[i].x)
+        let r = line_index(row_lines, d.grid.at[i].y)
+        raise(mut d.col_w, c, w)
+        raise(mut d.row_h, r, h)
+        d.labels.push(label)
+        d.sizes.push((w, h))
+        d.cells.push((c, r))
+    }
+    for g in 0..d.db.groups.len() {
+        let at = d.grid.at[n + g]
+        let group = d.db.groups[g].clone()
+        if d.is_empty_group(g) {
+            raise(mut d.col_w, line_index(col_lines, at.x), d.icon)
+            raise(mut d.row_h, line_index(row_lines, at.y), d.icon / 2.0)
+        }
+        let label = layout_label(group.title, true, d.look.face, d.look.size, 320.0)
+        let badge = if group.icon.is_empty() { 0.0 } else { d.badge }
+        d.boxes.push(ArchBox {
+            c0: line_index(col_lines, at.x), c1: line_index(col_lines, at.x + at.w - 1), r0: line_index(row_lines, at.y), r1: line_index(row_lines, at.y + at.h - 1)
+            head_w: label.width + badge + (if label.width > 0.0 && badge > 0.0 { 6.0 } else { 0.0 }), head_h: geo.js.max(label.height, badge), label
+        })
+    }
+    for k in 0..edge_labels.len() {
+        let label = edge_labels[k]
+        if label.width == 0.0 { continue }
+        let (ca, ra) = d.cells[d.db.node(d.db.edges[k].a.id)]
+        let (cb, rb) = d.cells[d.db.node(d.db.edges[k].b.id)]
+        if ca != cb {
+            raise(mut d.gap_x, std.num.min<u64>(ca, cb), std.f64.ceil(label.width) + 28.0)
+            continue
+        }
+        raise(mut d.col_w, ca, 2.0 * std.f64.ceil(label.width / 2.0) + 8.0)
+        if ra != rb { raise(mut d.gap_y, std.num.min<u64>(ra, rb), std.f64.ceil(label.height) + 24.0) }
+    }
+}
+
+/// Finds the room around each group, which is kept on the rows and columns at its edges, and places the columns and rows. A group that shares an
+/// edge with a group inside it stands that much further out.
+fn ArchDrawing.place_lines(mut d: ArchDrawing) {
+    let cols = d.col_w.len()
+    let rows = d.row_h.len()
+    let col_l = filled(cols)
+    let col_r = filled(cols)
+    let row_t = filled(rows)
+    let row_b = filled(rows)
+    let count = d.boxes.len()
+    // Children come after their parents, so walking backwards settles every group before the one that holds it.
+    for k in 0..count {
+        let g = count - 1 - k
+        let b = d.boxes[g].clone()
+        b.left += d.pad
+        b.right += d.pad
+        b.top += if b.head_h > 0.0 { geo.js.max(d.pad, b.head_h + 12.0) } else { d.pad }
+        b.bottom += d.pad
+        if b.head_w > 0.0 {
+            let inner = b.left + b.right
+            for c in b.c0..b.c1 + 1 { inner += d.col_w[c] + (if c < b.c1 { col_r[c] + d.gap_x[c] + col_l[c + 1] } else { 0.0 }) }
+            if b.head_w + 20.0 > inner { b.right += std.f64.ceil(b.head_w + 20.0 - inner) }
+        }
+        raise(mut col_l, b.c0, b.left)
+        raise(mut col_r, b.c1, b.right)
+        raise(mut row_t, b.r0, b.top)
+        raise(mut row_b, b.r1, b.bottom)
+        let p = d.grid.parent[d.grid.nodes + g]
+        if p < count {
+            if d.boxes[p].c0 == b.c0 { d.boxes[p].left = geo.js.max(d.boxes[p].left, b.left) }
+            if d.boxes[p].c1 == b.c1 { d.boxes[p].right = geo.js.max(d.boxes[p].right, b.right) }
+            if d.boxes[p].r0 == b.r0 { d.boxes[p].top = geo.js.max(d.boxes[p].top, b.top) }
+            if d.boxes[p].r1 == b.r1 { d.boxes[p].bottom = geo.js.max(d.boxes[p].bottom, b.bottom) }
+        }
+        d.boxes[g] = b
+    }
+    let w: f64 = 0.0
+    for c in 0..cols {
+        d.x.push(w + col_l[c])
+        w = d.x[c] + d.col_w[c] + col_r[c] + (if c + 1 < cols { d.gap_x[c] } else { 0.0 })
+    }
+    let h: f64 = 0.0
+    for r in 0..rows {
+        d.y.push(h + row_t[r])
+        h = d.y[r] + d.row_h[r] + row_b[r] + (if r + 1 < rows { d.gap_y[r] } else { 0.0 })
+    }
+    d.bounds = Bounds { x0: 0.0, y0: 0.0, x1: w, y1: h }
+}
+
+/// The box a group is drawn as.
+fn ArchDrawing.group_box(d: ArchDrawing, g: u64) -> Bounds {
+    let b = d.boxes[g]
+    Bounds { x0: d.x[b.c0] - b.left, y0: d.y[b.r0] - b.top, x1: d.x[b.c1] + d.col_w[b.c1] + b.right, y1: d.y[b.r1] + d.row_h[b.r1] + b.bottom }
+}
+
+/// The middle of a node's icon.
+fn ArchDrawing.center(d: ArchDrawing, i: u64) -> (f64, f64) {
+    let (c, r) = d.cells[i]
+    (d.x[c] + d.col_w[c] / 2.0, d.y[r] + d.icon / 2.0)
+}
+
+fn ArchDrawing.port(d: ArchDrawing, end: ArchEnd) -> ArchPort {
+    let i = d.db.node(end.id)
+    let dx = SIDE_X[end.side].to_f64()
+    let dy = SIDE_Y[end.side].to_f64()
+    let (cx, cy) = d.center(i)
+    let y = d.y[d.cells[i].1]
+    let (w, h) = d.sizes[i]
+    let junction = d.db.nodes[i].junction
+    let half = d.icon / 2.0
+    let p = ArchPort { x: cx, y: cy, dx, dy, x0: cx - w / 2.0, y0: y, x1: cx + w / 2.0, y1: y + h }
+    if junction {
+        p = ArchPort { x: cx, y: cy, dx, dy, x0: cx, y0: cy, x1: cx, y1: cy, gap: 3.0 }
+    } else if dx != 0.0 {
+        p.x = cx + dx * half
+    } else {
+        p.y = if dy < 0.0 { y } else { y + h + (if d.labels[i].height > 0.0 { 2.0 } else { 0.0 }) }
+    }
+    if !end.at_group || d.grid.parent[i] == d.grid.groups { return p }
+    let b = d.group_box(d.grid.parent[i])
+    let at = p
+    if dx != 0.0 { at.x = if dx < 0.0 { b.x0 } else { b.x1 } } else { at.y = if dy < 0.0 { b.y0 } else { b.y1 } }
+    ArchPort { x: at.x, y: at.y, dx, dy, x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, wire: junction }
+}
+
+/// Puts the label of an edge on its longest run, or its longest level run when that has the room. On a short run next to a node the label would land
+/// on the node, so it moves off to the side.
+fn ArchDrawing.edge_label(mut d: ArchDrawing, id: str, label: Label, points: [f64], ports: [ArchPort]) -> str {
+    let best: u64 = 0
+    let best_length: f64 = -1.0
+    let flat: u64 = 0
+    let flat_length: f64 = -1.0
+    for i in 0..points.len() / 2 - 1 {
+        let length = (points[2 * i] - points[2 * i + 2]).abs() + (points[2 * i + 1] - points[2 * i + 3]).abs()
+        if length > best_length {
+            best = 2 * i
+            best_length = length
+        }
+        if (points[2 * i + 1] - points[2 * i + 3]).abs() < 0.01 && length > flat_length {
+            flat = 2 * i
+            flat_length = length
+        }
+    }
+    let at = if flat_length >= label.width + 8.0 { flat } else { best }
+    let x = (points[at] + points[at + 2]) / 2.0
+    let y = (points[at + 1] + points[at + 3]) / 2.0
+    let w = label.width + 8.0
+    let h = label.height
+    let upright = (points[at] - points[at + 2]).abs() < 0.01
+    for p in ports {
+        if x + w / 2.0 <= p.x0 || x - w / 2.0 >= p.x1 || y + h / 2.0 <= p.y0 || y - h / 2.0 >= p.y1 { continue }
+        if upright {
+            x = if x >= (p.x0 + p.x1) / 2.0 { p.x1 + w / 2.0 + 4.0 } else { p.x0 - w / 2.0 - 4.0 }
+        } else {
+            y = if y >= (p.y0 + p.y1) / 2.0 { p.y1 + h / 2.0 + 4.0 } else { p.y0 - h / 2.0 - 4.0 }
+        }
+    }
+    d.bounds.grow(x - w / 2.0, y - h / 2.0, x + w / 2.0, y + h / 2.0)
+    edge_label_svg(id, label, x, y, "")
+}
+
+/// Draws an edge, and gives its label apart.
+fn ArchDrawing.edge(mut d: ArchDrawing, k: u64, label: Label) -> (str, str) {
+    let edge = d.db.edges[k].clone()
+    let s = d.port(edge.a)
+    let e = d.port(edge.b)
+    if s.x == e.x && s.y == e.y && s.dx == e.dx {
+        // An edge from a side back to the same side: part the two ends so that it shows as a loop.
+        s.x -= 8.0 * s.dy.abs()
+        s.y -= 8.0 * s.dx.abs()
+        e.x += 8.0 * s.dy.abs()
+        e.y += 8.0 * s.dx.abs()
+    }
+    let routed: Vec<f64> = []
+    if s.wire {
+        let (x, y) = d.center(d.db.node(edge.a.id))
+        routed.push(x)
+        routed.push(y)
+    }
+    routed.append_move(arch_route(s, e))
+    if e.wire {
+        let (x, y) = d.center(d.db.node(edge.b.id))
+        routed.push(x)
+        routed.push(y)
+    }
+    let points = joined_runs(routed)
+    if points.len() < 4 { return ("", "") }
+    let trim = marker_trim("arrow_point")
+    let id = "${edge.a.id}-${edge.b.id}"
+    let out = "<g class=\"pele-edge\" data-id=\"${esc_text(id)}\"><path d=\"${arch_path(points, if edge.a.into && !s.wire { trim + s.gap } else { 0.0 }, if edge.b.into && !e.wire { trim + e.gap } else { 0.0 })}\"/>"
+    for (end, p) in [(edge.a.clone(), s), (edge.b.clone(), e)] { if end.into { out.push(marker("arrow_point", p.x + p.dx * p.gap, p.y + p.dy * p.gap, -p.dx, -p.dy, "var(--_l)")) } }
+    out.push("</g>")
+    for i in 0..points.len() / 2 { d.bounds.grow(points[2 * i] - 4.0, points[2 * i + 1] - 4.0, points[2 * i] + 4.0, points[2 * i + 1] + 4.0) }
+    for i in 0..points.len() / 2 - 1 {
+        let (y0, y1) = (points[2 * i + 1], points[2 * i + 3])
+        if (y0 - y1).abs() >= 0.01 { d.runs.push((points[2 * i], geo.js.min(y0, y1), geo.js.max(y0, y1))) }
+    }
+    (out, if label.width > 0.0 { d.edge_label(id, label, points, [s, e]) } else { "" })
+}
+
+/// A group with its title at the left, or after the edges that come down through that corner.
+fn ArchDrawing.cluster(d: ArchDrawing, g: u64) -> str {
+    let group = d.db.groups[g]
+    let b = d.group_box(g)
+    let own = d.boxes[g]
+    let w = b.x1 - b.x0
+    let head = ""
+    if own.head_w > 0.0 {
+        let crossings: Vec<f64> = []
+        for (x, y0, y1) in d.runs { if y0 < b.y0 + own.head_h + 12.0 && y1 > b.y0 && x > b.x0 && x < b.x0 + w { crossings.push(x) } }
+        crossings.sort_by { a, b => compare(a, b) }
+        crossings.push(b.x0 + w - 4.0)
+        let start = b.x0 + 10.0
+        for x in crossings {
+            if x - 6.0 - start >= own.head_w { break }
+            start = geo.js.max(start, x + 6.0)
+        }
+        if start + own.head_w > b.x0 + w - 4.0 { start = b.x0 + 10.0 }
+        let cy = b.y0 + 6.0 + own.head_h / 2.0
+        if !group.icon.is_empty() {
+            head.push(arch_icon(group.icon, start, cy - d.badge / 2.0, d.badge))
+            start += d.badge + 6.0
+        }
+        head.push(label_svg(own.label, start + own.label.width / 2.0, cy, " class=\"pele-cluster-label\" fill=\"var(--_m)\""))
+    }
+    "<g class=\"pele-cluster\" data-id=\"${esc_text(group.id)}\"><rect x=\"${num(b.x0)}\" y=\"${num(b.y0)}\" width=\"${num(w)}\" height=\"${num(b.y1 - b.y0)}\" fill=\"var(--_a)\" fill-opacity=\"0.5\" stroke=\"var(--_b)\"$ROUNDED/>$head</g>"
+}
+
+fn ArchDrawing.node(d: ArchDrawing, i: u64) -> str needs { Widths } {
+    let node = d.db.nodes[i]
+    let half = d.icon / 2.0
+    let place = "data-id=\"${esc_text(node.id)}\" transform=\"translate(${xy(d.center(i).0, d.y[d.cells[i].1])})\""
+    if node.junction { return "<g class=\"pele-node pele-junction\" $place><circle cy=\"${num(half)}\" r=\"3\" fill=\"var(--_l)\"/></g>" }
+    let inner = ""
+    if !node.icon.is_empty() {
+        let glyph = d.icon * 0.5
+        inner = arch_icon(node.icon, -glyph / 2.0, (d.icon - glyph) / 2.0, glyph)
+    } else if !node.icon_text.is_empty() {
+        let size = geo.js.max(6.0, geo.js.round(d.look.size * 0.75))
+        let text = layout_label(node.icon_text, false, d.look.face, size, d.icon - 8.0)
+        let lines = geo.js.max(1.0, std.f64.floor((d.icon - 4.0) / (if text.line_height == 0.0 { 1.0 } else { text.line_height })))
+        inner = label_svg(cut_label(text, d.icon - 8.0, lines.to_u64(), d.look.face), 0.0, half, " class=\"pele-icon-text\" font-size=\"${number_text(size)}\"")
+    }
+    let label = label_svg(d.labels[i], 0.0, d.icon + ARCH_LABEL_GAP + d.labels[i].height / 2.0, " class=\"pele-label\"")
+    "<g class=\"pele-node pele-service\" $place><rect x=\"${num(-half)}\" width=\"${num(d.icon)}\" height=\"${num(d.icon)}\" fill=\"var(--_s)\" stroke=\"var(--_b)\"$ROUNDED/>$inner$label</g>"
+}
+
+/// A setting brought between `min` and `max`.
+priv fn clamped_setting(conf: Conf, key: str, fallback: f64, min: f64, max: f64) -> f64 {
+    if conf.get(key) is .Number(x) && std.f64.is_finite(x) { geo.js.min(max, geo.js.max(min, x)) } else { fallback }
+}
+
+fn render_architecture(db: ArchitectureDb, config: Conf, base: Look) -> Drawing needs { Widths } {
+    let conf = config.get("architecture")
+    let look = base.clone()
+    look.size = clamped_setting(conf, "fontSize", base.size, 4.0, 128.0)
+    let small = geo.js.round(look.size * 0.875)
+    let d = ArchDrawing { db: db.clone(), look: look.clone(), icon: clamped_setting(conf, "iconSize", 48.0, 8.0, 512.0), pad: clamped_setting(conf, "padding", 20.0, 0.0, 256.0), badge: geo.js.round(look.size * 1.25)
+                          grid: place_on_grid(db), bounds: no_bounds() }
+    let edge_labels: Vec<Label> = []
+    for e in db.edges { edge_labels.push(layout_label(e.title, true, look.face, small, 160.0)) }
+    d.size_grid(edge_labels)
+    d.place_lines()
+    let edges = ""
+    let labels = ""
+    for k in 0..db.edges.len() {
+        let (line, label) = d.edge(k, edge_labels[k])
+        edges.push(line)
+        labels.push(label)
+    }
+    let clusters = ""
+    for g in 0..db.groups.len() { clusters.push(d.cluster(g)) }
+    let nodes = ""
+    for i in 0..db.nodes.len() { nodes.push(d.node(i)) }
+
+    let title = title_label(db.heading.title, look.face, look.size, 4000.0)
+    let title_h = if title.height > 0.0 { title.height + 12.0 } else { 0.0 }
+    let b = d.bounds
+    let width = std.f64.ceil(geo.js.max(b.x1 - b.x0, title.width) + 2.0 * PAD)
+    let body = cat([
+        group_svg("class=\"pele-clusters\"", clusters), group_svg("class=\"pele-edges\" fill=\"none\" stroke=\"var(--_l)\" stroke-linecap=\"round\" stroke-linejoin=\"round\"", edges)
+        group_svg("class=\"pele-edge-labels\" font-size=\"${number_text(small)}\"", labels), group_svg("class=\"pele-nodes\"", nodes)
+    ])
+    let shift = "transform=\"translate(${number_text(geo.js.round((width - (b.x1 - b.x0)) / 2.0 - b.x0))},${number_text(geo.js.round(PAD + title_h - b.y0))})\""
+    svg_document("architecture", width, std.f64.ceil(b.y1 - b.y0 + title_h + 2.0 * PAD), look, db.heading.acc, "${top_title(title, width)}${group_svg(shift, body)}")
+}

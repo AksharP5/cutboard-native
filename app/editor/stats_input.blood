@@ -8,7 +8,8 @@ pub enum StatsInput {
     /// A field got the keyboard: what is selected now is what it changes, also if the selection is another by the time
     /// the field is left.
     Focus(StatsProperty)
-    /// Enter, or the field was left or is gone. Only to be sent if the text was edited since the last time.
+    /// Enter, or the field was left, is gone, or is about something else now. Only to be sent if the text was edited
+    /// since the last time.
     Commit { property: StatsProperty, text: str, by_enter: bool }
     /// A press on the label of a field.
     DragStart(StatsProperty)
@@ -85,7 +86,13 @@ pub fn on_stats(mut e: Editor, move input: StatsInput) {
 
 priv fn commit_stats(mut e: Editor, property: StatsProperty, text: str, by_enter: bool) {
     let focused = std.mem.take(mut e.stats.focused)
-    let target = if by_enter { stats_target(mut e, property) } else { move focused } ?? return
+    let shown = stats_target(mut e, property)
+    if !by_enter {
+        if text == "" { return }
+        // The field stayed and is about another element by now, whose value took the place of the text.
+        if shown is .Some(now) && focused is .Some(was) { if now.is_single == was.is_single && now.elements != was.elements { return } }
+    }
+    let target = if by_enter { move shown } else { move focused } ?? return
     if target.property != property { return }
     // An emptied sweep stands for the whole ellipse.
     let blank = if property is .ArcSweep { arc_full_turn(e) } else { 0.0 }
