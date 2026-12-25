@@ -1,0 +1,92 @@
+/// The logos of LobeHub, whose list comes with Cutboard. Only the pictures themselves are downloaded.
+namespace assets
+
+pub struct Catalog { file: CatalogFile, names: Vec<EntryNames> }
+
+/// The words of an entry, and its two names without spaces.
+priv struct EntryNames { all: Vec<str>, id: str, title: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CatalogFile {
+    source: str
+    license: str
+    copyright: str
+    asset_version: str
+    entries: Vec<CatalogEntry>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CatalogEntry { id: str, full_title: str, docs_url: str, group: str, files: Vec<str> }
+
+/// `path` is where `lobe-logos.json` is.
+pub fn Catalog.read(path: str) -> Catalog needs { std.sys.Fs } fails { Refusal } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail refusal("UNAVAILABLE", "The logo catalog is missing at $path.") }
+    let file = std.json.decode<CatalogFile>(text) catch { _ => fail refusal("UNAVAILABLE", "The logo catalog at $path is damaged.") }
+    let names = [EntryNames { all: words("${x.id} ${x.full_title}"), id: std.text.join(words(x.id), ""), title: std.text.join(words(x.full_title), "") } for x in file.entries]
+    Catalog { file, names }
+}
+
+/// Whether this is the whole name, however it is spaced.
+priv fn EntryNames.is_exact(n: EntryNames, compact: str) -> bool { n.id == compact || n.title == compact }
+
+priv fn Catalog.matching(c: Catalog, query: Vec<str>) -> Vec<u64> {
+    let compact = std.text.join(query, "")
+    let out: Vec<u64> = []
+    for i in 0..c.names.len() { if query.all({ word => c.names[i].all.contains(word) }) || c.names[i].is_exact(compact) { out.push(i) } }
+    out
+}
+
+/// Whether the catalog has anything of this name, even if it is not clear which.
+fn Catalog.knows(c: Catalog, query: Vec<str>) -> bool { !c.matching(query).is_empty() }
+
+/// At most six files. Nothing when the name alone could mean several things.
+pub fn Catalog.search(c: Catalog, query: str, context: str) -> Vec<Candidate> {
+    let requested = words(query)
+    let names = naming_words(query)
+    let hints = [word.clone() for word in words(context) if !is_filler(word)]
+    if names.is_empty() || names.any({ word => namesakes(word).any({ other => requested.contains(other) || hints.contains(other) }) }) { return [] }
+    let compact = std.text.join(names, "")
+    let matches = c.matching(names)
+    let scores: Vec<u64> = []
+    for i in matches {
+        let score: u64 = 0
+        for word in hints { if c.names[i].all.contains(word) && !names.contains(word) { score += if word == "agent" || word == "cli" { 4 } else { 1 } } }
+        scores.push(score)
+    }
+    let best: u64 = 0
+    for score in scores { if score > best { best = score } }
+    let exact = [i for i in matches if c.names[i].is_exact(compact)]
+    // Part of a name, such as Hermes, must not silently pick a namesake.
+    let resolved = if best > 0 {
+        [matches[k] for k in 0..matches.len() if scores[k] == best]
+    } else if !exact.is_empty() { exact } else if names.len() > 1 && matches.len() == 1 { matches } else { [] }
+
+    let wants_text = requested.contains("wordmark") || requested.contains("text")
+    let out: Vec<Candidate> = []
+    for i in resolved {
+        for file in c.file.entries[i].files {
+            let is_text = file.contains("-text")
+            let has_color = file.contains("-color")
+            if is_text != wants_text || is_text && requested.contains("mark") || !has_color && requested.contains("color") || has_color && requested.contains("mono") { continue }
+            if out.len() < 6 { out.push(c.candidate(i, file, best > 0, if has_color { .None } else { .Some(if requested.contains("dark") { "#ffffff" } else { "#111315" }) })) }
+        }
+    }
+    out
+}
+
+priv fn Catalog.candidate(c: Catalog, at: u64, file: str, by_context: bool, move color: Option<str>) -> Candidate {
+    let title = c.file.entries[at].full_title.clone()
+    Candidate {
+        title: if color is .None { "$title color" } else { title.clone() }
+        entity: title
+        asset_url: "https://unpkg.com/@lobehub/icons-static-svg@${c.file.asset_version}/icons/$file"
+        source_page_url: "https://icons.lobehub.com/${c.file.entries[at].docs_url}"
+        source_kind: "reference"
+        rationale: "${if by_context { "Supplied context" } else { "Name" }} matched $title in the version-pinned LobeHub ${c.file.entries[at].group} catalog. Verify the preview before use."
+        license: .Some("${c.file.license}; ${c.file.copyright}. Trademarks remain owned by their respective owners.")
+        license_url: .Some("${c.file.source}/blob/master/LICENSE")
+        svg_color: color
+    }
+}

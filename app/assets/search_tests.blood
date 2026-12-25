@@ -1,0 +1,89 @@
+/// Which logos a request finds, and which pictures are taken, against the version of Cutboard before this one
+/// (`oracle/assets.ts`).
+namespace assets
+
+const CATALOG: str = "assets/catalog/lobe-logos.json"
+
+@derive(std.Json)
+struct Fixture { found: Vec<FoundCase>, index: std.json.Value, searched: Vec<SearchCase>, checked: Vec<SvgCase>, pictures: Vec<PictureCase> }
+
+@derive(std.Json) struct FoundCase { query: str, context: str, brief: Option<Vec<Vec<str>>>, candidates: Option<Vec<WantedCandidate>> }
+
+@derive(std.Json, Eq, Show) @std.Json(rename_all: "camelCase")
+struct WantedCandidate {
+    title: str, entity: str, asset_url: str, source_page_url: str, source_kind: str, rationale: str, license: Option<str>, license_url: Option<str>, svg_color: Option<str>, has_preview: bool = false
+}
+
+@derive(std.Json) struct SearchCase { query: str, context: str, kind: str, mode: str, urls: Vec<str>, warnings: Vec<str>, candidates: Vec<WantedCandidate> }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct SvgCase { svg: str, color: Option<str>, width: Option<str>, height: Option<str>, view_box: Option<str>, root_color: Option<str>, error: Option<str> }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct PictureCase { name: str, kind: str, bytes: str, mime_type: Option<str>, width: Option<f64>, height: Option<f64>, has_alpha: Option<bool>, preview: Option<Vec<u32>>, error: Option<str> }
+
+fn fixture() -> Fixture needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } { std.json.decode<Fixture>(std.sys.Fs.read_text("app/assets/fixtures/assets.json")?)? }
+
+fn as_wanted(c: Candidate) -> WantedCandidate {
+    WantedCandidate {
+        title: c.title.clone(), entity: c.entity.clone(), asset_url: c.asset_url.clone(), source_page_url: c.source_page_url.clone(), source_kind: c.source_kind.clone(), rationale: c.rationale.clone()
+        license: c.license.clone(), license_url: c.license_url.clone(), svg_color: c.svg_color.clone(), has_preview: c.preview.is_some()
+    }
+}
+
+fn no_codex() -> Codex { Codex { program: "/nowhere/codex", folder: "/tmp" } }
+
+const MARK: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"80\" height=\"40\"><path d=\"M10 10h60v20H10z\"/></svg>"
+
+fn answer(status: u16, body: str) -> http.StubReply { .Ok { status, body: std.bytes.of_str(body) } }
+fn route(start: str, move reply: http.StubReply) -> http.StubRoute { http.StubRoute.any(.Url { url: start.clone() }, move reply) }
+
+test "the catalog tells namesakes and styles apart" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let catalog = Catalog.read(CATALOG)?
+        let cases = fixture()?.found
+        assert cases.len() > 700
+        for c in cases {
+            let got = catalog.search(c.query, c.context)
+            if c.candidates is .Some(whole) { std.test.assert_eq("${c.query} | ${c.context}", [as_wanted(x) for x in got], whole) }
+            if c.brief is .Some(brief) {
+                let short: Vec<Vec<str>> = [[
+                    x.title.clone(), x.asset_url.split("/icons/")[1].clone(), x.svg_color.clone() ?? "", x.rationale.split(" ")[0].clone()
+                ] for x in got]
+                std.test.assert_eq("${c.query} | ${c.context}", short, brief)
+            }
+        }
+    }
+}
+
+test "a search asks the logo index only for what the catalog lacks, and says what went wrong" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let f = fixture()?
+        let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
+        defer fonts.close()
+        for c in f.searched {
+            let index = if c.mode == "index fails" { answer(503, "") } else { answer(200, f.index.encode()) }
+            let stub = http.ClientStubConfig { routes: [http.StubRoute.any(.Exact { path: "/" }, move index)], default_reply: .Some(if c.mode == "pictures fail" { answer(404, "") } else { answer(200, MARK) }) }
+            provide { http.Client.Stub(move stub) } {
+                let got = search(CATALOG, no_codex(), Wanted { query: c.query.clone(), context: c.context.clone(), kind: Kind.of(c.kind) }, mut fonts)?
+                let label = "${c.query} | ${c.context} | ${c.mode} | ${c.kind}"
+                std.test.assert_eq(label, [as_wanted(x) for x in got.candidates], c.candidates)
+                got.warnings.sort()
+                std.test.assert_eq(label, got.warnings, c.warnings)
+                std.test.assert_eq(label, http.ClientStubCtrl.request_count(), c.urls.len())
+            }
+        }
+    }
+}
+
+test "a search without Codex says what to do" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
+        defer fonts.close()
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let got = try search(CATALOG, no_codex(), Wanted { query: "Hermes", research: true }, mut fonts)
+            assert got is .Err(why) && why.code == "UNAVAILABLE" && why.message.contains("Install and sign in to Codex")
+            assert http.ClientStubCtrl.request_count() == 0
+        }
+    }
+}

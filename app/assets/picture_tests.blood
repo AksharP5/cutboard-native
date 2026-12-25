@@ -1,0 +1,64 @@
+/// Which pictures are taken and what is kept of them.
+namespace assets
+
+priv fn shown(value: Option<str>) -> str { value.clone() ?? "none" }
+
+test "an SVG that could run or load anything is refused, and the others get a size" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for c in fixture()?.checked {
+            let got = try safe_svg(std.bytes.of_str(c.svg), c.color)
+            if c.error is .Some(why) {
+                std.test.assert_eq(c.svg, if got is .Err(refused) { refused.message.clone() } else { "" }, why)
+                continue
+            }
+            let made = got?
+            let again = xml.Scanner.new()
+            again.push(made.text)
+            again.finish()
+            let step = again.next()?
+            assert step is .Token { .. }
+            let .Token { token: root } = step else { continue }
+            let buf = again.buffer()
+            std.test.assert_eq(c.svg, [shown(root_value(root, buf, name)) for name in ["width", "height", "viewBox", "color"]], [shown(c.width), shown(c.height), shown(c.view_box), shown(c.root_color)])
+        }
+    }
+}
+
+test "what the old version let through by mistake" {
+    for inside in ["<rect fill=\"url(' https://example.com/a')\"/>", "<x:script xmlns:x=\"http://www.w3.org/2000/svg\"/>", "<g></rect>", "<g>"] {
+        assert (try safe_svg(std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\">$inside</svg>"))).is_err()
+    }
+    assert (try safe_svg(std.bytes.of_str("<svg width=\"4\" height=\"4\"/><svg width=\"4\" height=\"4\"/>"))).is_err()
+}
+
+test "logos lose their transparent margins and large pictures get smaller" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
+        defer fonts.close()
+        for c in fixture()?.pictures {
+            let label = "${c.name} as ${c.kind}"
+            let got = try normalize(std.enc.base64_decode_vec(c.bytes, .Standard)?, Kind.of(c.kind), .None, mut fonts)
+            if c.error is .Some(why) {
+                std.test.assert_eq(label, if got is .Err(refused) { refused.message.clone() } else { "" }, why)
+                continue
+            }
+            let made = got?
+            std.test.assert_eq(label, (made.mime.clone(), made.width, made.height, made.has_alpha), (c.mime_type.clone() ?? "", c.width ?? 0.0, c.height ?? 0.0, c.has_alpha ?? false))
+            // Previews of an SVG are sharp here, where the old version never made them larger than the file says.
+            if made.mime == "image/png" { std.test.assert_eq(label, [made.preview.pixels.width, made.preview.pixels.height].to_vec(), c.preview ?? []) }
+            let kept = render.decode_image(made.bytes, made.mime, mut fonts)?
+            std.test.assert_eq(label, (kept.width, kept.height), (made.width, made.height))
+            assert image.probe(made.preview.png, image.Caps.default()).is_some()
+        }
+    }
+}
+
+test "a small SVG has a large preview in the colour that was asked for" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
+        defer fonts.close()
+        let made = normalize(std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" width=\"1em\" height=\"1em\" fill=\"currentColor\"><path d=\"M0 0h24v24H0z\"/></svg>"), .Logo, .Some("#ff8000"), mut fonts)?
+        assert made.width == 24.0 && made.preview.pixels.width == 160
+        assert made.preview.pixels.at(80, 80) == 0xff0080ff
+    }
+}

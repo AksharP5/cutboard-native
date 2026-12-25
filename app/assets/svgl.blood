@@ -1,0 +1,93 @@
+/// The logos of SVGL, asked over the web for names that the bundled catalog doesn't have.
+namespace assets
+
+priv struct SvglLogo {
+    title: str
+    category: str
+    url: str
+    brand_url: Option<str>
+    /// For light and for dark backgrounds.
+    route: (str, str)
+    wordmark: Option<(str, str)>
+}
+
+fn search_svgl(wanted: Wanted) -> Vec<Candidate> needs { http.Client } fails { Refusal } {
+    let names = [word.clone() for word in words(wanted.query) if !is_style(word)]
+    if names.is_empty() { return [] }
+    let answer = fetch_public("https://api.svgl.app/?search=${std.text.join(names, "+")}", "application/json", 3 * 1024 * 1024)?
+    pick_svgl(read_svgl(answer.bytes)?, wanted, names)
+}
+
+/// Entries of another shape than expected are left out.
+priv fn read_svgl(answer: [u8]) -> Vec<SvglLogo> fails { Refusal } {
+    let list = std.json.Value.parse(std.text.from_utf8_lossy(answer)) catch { _ => fail refusal("DOWNLOAD_FAILED", "The answer can't be read.") }
+    let out: Vec<SvglLogo> = []
+    for i in 0..list.len() {
+        let .Some(v) = list.at_view(i) else { continue }
+        let title = json_text(v, "title") ?? continue
+        let url = json_text(v, "url") ?? continue
+        let route = svgl_route(v, "route") ?? continue
+        if !is_web_address(url) || !is_web_address(route.0) || !is_web_address(route.1) { continue }
+        let category = json_text(v, "category") ?? {
+            let all = ""
+            if v.get_view("category") is .Some(names) { for k in 0..names.len() { if names.at_view(k) is .Some(.Str { value }) { all.push("$value ") } } }
+            all
+        }
+        out.push(SvglLogo { title, category, url, brand_url: json_text(v, "brandUrl"), route, wordmark: svgl_route(v, "wordmark") })
+    }
+    out
+}
+
+priv fn svgl_route(v: std.json.Value, name: str) -> Option<(str, str)> {
+    if json_text(v, name) is .Some(one) { return .Some((one.clone(), one)) }
+    let both = v.get_view(name) ?? return .None
+    .Some((json_text(both, "light") ?? return .None, json_text(both, "dark") ?? return .None))
+}
+
+priv fn pick_svgl(logos: [SvglLogo], wanted: Wanted, names: Vec<str>) -> Vec<Candidate> {
+    let hints = [word.clone() for word in words(wanted.context) if !names.contains(word) && !is_filler(word)]
+    let others: Vec<str> = []
+    for word in names { for other in namesakes(word) { if hints.contains(other) { others.push(other.clone()) } } }
+    let compact = std.text.join(names, "")
+    let matches: Vec<(u64, bool, u64)> = []
+    let best: u64 = 0
+    for i in 0..logos.len() {
+        let title = words(logos[i].title)
+        let is_exact = std.text.join(title, "") == compact
+        if !is_exact && !names.all({ word => title.contains(word) }) { continue }
+        let identity = words("${logos[i].title} ${logos[i].category} ${words_of_address(logos[i].url)} ${if logos[i].brand_url is .Some(url) { words_of_address(url) } else { "" }}")
+        if !others.is_empty() && !others.any({ word => identity.contains(word) }) { continue }
+        let score: u64 = 0
+        for word in hints { if identity.contains(word) { score += 1 } }
+        if score > best { best = score }
+        matches.push((i, is_exact, score))
+    }
+    let asked = words(wanted.query)
+    let out: Vec<Candidate> = []
+    for (i, is_exact, score) in matches {
+        if (if best > 0 { score != best } else { !is_exact }) || out.len() == 6 { continue }
+        let route = if asked.contains("wordmark") { logos[i].wordmark.clone() ?? logos[i].route.clone() } else { logos[i].route.clone() }
+        out.push(Candidate {
+            title: logos[i].title.clone()
+            entity: logos[i].title.clone()
+            asset_url: if asked.contains("dark") { route.1.clone() } else { route.0.clone() }
+            source_page_url: logos[i].brand_url.clone() ?? logos[i].url.clone()
+            source_kind: "reference"
+            rationale: "Exact identity or supplied context matched SVGL's curated record, which links to ${logos[i].url}. Verify the preview and published brand guidance before use."
+        })
+    }
+    out
+}
+
+/// The host without its last part, and the path.
+priv fn words_of_address(url: str) -> str {
+    let parsed = (try http.parse_url(url)).ok() ?? return ""
+    let host = parsed.host
+    let path = parsed.target
+    let end = path.find("?") ?? path.len()
+    "${host[..host.rfind(".") ?? 0]} ${path[..end]}"
+}
+
+fn json_text(v: std.json.Value, name: str) -> Option<str> { if v.get_view(name) is .Some(.Str { value }) { .Some(value.clone()) } else { .None } }
+
+pub fn is_web_address(url: str) -> bool { (try http.parse_url(url)).is_ok() }
