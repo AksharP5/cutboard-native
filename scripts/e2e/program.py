@@ -41,8 +41,13 @@ class Session:
         return windows and self.desktop.pixel(windows[0]["x"] + 3, windows[0]["y"] + 3) != EMPTY_DESKTOP
 
     def shot(self, name):
-        path = self.shots / f"{name}.png"
-        return self.desktop.shot(path)
+        """A picture once the last frame is there, which takes a while on a busy machine without a graphics card."""
+        end, before = time.monotonic() + 2, None
+        while (now := self.desktop.look()).bytes != before and time.monotonic() < end:
+            before = now.bytes
+            time.sleep(0.25)
+        now.save(self.shots / f"{name}.png")
+        return now
 
     def wait_for_question(self, is_there=True):
         """A question greys the canvas out, which is white in the light theme."""

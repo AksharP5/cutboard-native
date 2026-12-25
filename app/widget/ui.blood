@@ -455,14 +455,15 @@ fn Ui.compare(mut ui: Ui) {
     ui.compare_bars()
     for i in 0..ui.nodes.len() {
         let node = ui.nodes[i]
-        if node.what is .Box && node.style == NOBODY && !node.has(SCROLLS_X | SCROLLS_Y) { continue }
+        let is_bare = node.is_bare()
         let j: u64 = if i < ui.old_nodes.len() && ui.old_nodes[i].id == node.id { i } else {
             let at = ui.old_ids.get(node.id) ?? {
-                ui.touch(ui.places[i].reach)
+                if !is_bare { ui.touch(ui.places[i].reach) }
                 continue
             }
             at.to_u64()
         }
+        if is_bare && ui.old_nodes[j].is_bare() { continue }
         if j >= ui.old_places.len() {
             ui.touch(ui.places[i].reach)
             continue
@@ -479,6 +480,9 @@ fn Ui.compare(mut ui: Ui) {
         if ui.ids.get(ui.old_nodes[j].id) is .None && j < ui.old_places.len() { ui.touch(ui.old_places[j].reach) }
     }
 }
+
+/// A box that paints nothing of its own.
+priv fn Node.is_bare(n: Node) -> bool { n.what is .Box && n.style == NOBODY && !n.has(SCROLLS_X | SCROLLS_Y) }
 
 /// Whether a node paints the same as it did.
 fn Ui.is_alike(ui: Ui, now: Node, old: Node) -> bool {

@@ -118,3 +118,27 @@ test "a client can hand in a generated page for a frame" {
         })?
     }
 }
+
+fn mouse(phase: editor.Phase, at: f64, buttons: u32) -> editor.Pointer { editor.Pointer { phase, x: at, y: at, buttons } }
+
+test "an agent's change ends what the person is drawing, and each is undone by itself" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let _ = r.ask("set_tool", "{\"tool\":\"rectangle\"}")?
+            let _ = r.e.handle(.Pointer(mouse(.Down, 100.0, 1)), r.now + 1.0)
+            let _ = r.e.handle(.Pointer(mouse(.Move, 160.0, 1)), r.now + 2.0)
+            r.now += 3.0
+            let drawn = r.live()
+            let _ = r.ask("create_elements", "{\"elements\":[${box_at("agents", 400.0)}]}")?
+            // The button is still down in the window.
+            let _ = r.e.handle(.Pointer(mouse(.Move, 200.0, 1)), r.now + 1.0)
+            let _ = r.e.handle(.Pointer(mouse(.Up, 200.0, 0)), r.now + 2.0)
+            r.now += 3.0
+            assert r.live() == "$drawn agents" && r.field(drawn, "width") == "60"
+            let _ = r.ask("undo")?
+            assert r.live() == drawn
+            let _ = r.ask("undo")?
+            assert r.live() == ""
+        })?
+    }
+}

@@ -8,6 +8,7 @@ Runs on a private desktop (see desktop.py). Says what each step came to, and fai
 import http.server
 import json
 import os
+import signal
 import subprocess
 import threading
 import time
@@ -46,7 +47,8 @@ def draw_everything(s):
     s.desktop.choose(picture)
     h.move(400, 700)
     h.key("9")
-    time.sleep(0.8)
+    s.desktop.wait_for(lambda: s.desktop.pixel(800, 500) == (224, 49, 49), "picture")
+    time.sleep(0.3)
     h.key("Escape")
     s.shot("everything")
     elements = s.save(s.desktop.home / "everything.excalidraw")
@@ -65,15 +67,14 @@ def draw_everything(s):
 
 
 def open_again(s, before):
-    """What a second start reads and writes is what the first one wrote."""
+    """What a second start reads and writes is what the first one wrote. Opening turns no `boundElements` into an empty list, as upstream does."""
     after = s.read()
     s.hands.key("r")
     s.hands.drag((320, 800), (420, 880))
-    s.hands.key("Escape")
     s.save()
     s.hands.key("ctrl+z")
     after = s.save()
-    changed = [(a["type"], k, a[k], b.get(k)) for a, b in zip(before, after, strict=True) for k in a if a[k] != b.get(k)]
+    changed = [(a["type"], k, a[k], b.get(k)) for a, b in zip(before, after, strict=True) for k in a if a[k] != b.get(k) and (k, a[k], b.get(k)) != ("boundElements", None, [])]
     assert not changed, changed[:5]
     s.shot("opened-again")
 
@@ -313,6 +314,77 @@ def typing(s):
     assert s.save()[0]["text"].startswith("> Hello!\n"), s.read()[0]["text"]
 
 
+def typing_at_once(s):
+    """What is typed before the window has shown the caret is not lost."""
+    h, program = s.hands, s.program
+    h.key("t")
+    time.sleep(0.3)
+    program.send_signal(signal.SIGSTOP)
+    h.click(600, 430)
+    h.type("Fast")
+    program.send_signal(signal.SIGCONT)
+    time.sleep(0.5)
+    h.type("er")
+    h.key("Escape")
+    [text] = s.save(s.desktop.home / "fast.excalidraw")
+    assert text["text"] == "Faster", text["text"]
+
+
+def selecting_text(s):
+    """The mouse and the keys select in the text being edited, and undo there takes back what was typed."""
+    h, d = s.hands, s.desktop
+    h.key("t")
+    h.click(600, 430)
+    time.sleep(0.2)
+    h.type("one two")
+    # Sooner it would be the third press, which selects the line.
+    time.sleep(0.6)
+    h.click(620, 430, times=2)
+    s.shot("selected-word")
+    h.type("1")
+    h.key("End")
+    h.key("shift+ctrl+ArrowLeft")
+    h.type("2")
+    h.drag((601, 430), (720, 430))
+    s.shot("selected-by-mouse")
+    h.type("all")
+    h.key("ctrl+z")
+    s.shot("undone-while-typing")
+    h.key("Escape")
+    [text] = s.save(d.home / "selecting.excalidraw")
+    assert text["text"] == "1 2", text["text"]
+
+
+def labels(s):
+    """Text in a shape and on an arrow belongs to it, wraps in it and moves with it."""
+    h, d = s.hands, s.desktop
+    h.key("r")
+    h.drag((400, 300), (560, 420))
+    h.key("Enter")
+    time.sleep(0.2)
+    h.type("A label that wraps")
+    s.shot("label-typing")
+    h.key("Escape")
+    h.key("Escape")
+    h.key("a")
+    h.drag((700, 300), (1000, 300))
+    h.key("Escape")
+    h.click(850, 300, times=2)
+    time.sleep(0.2)
+    h.type("yes")
+    h.key("Escape")
+    h.key("Escape")
+    h.drag((400, 360), (400, 560))
+    s.shot("labels")
+    by_type = lambda kind: [e for e in made if e["type"] == kind]
+    made = s.save(d.home / "labels.excalidraw")
+    [box], [arrow], texts = by_type("rectangle"), by_type("arrow"), by_type("text")
+    inside, on = (next(t for t in texts if t["containerId"] == e["id"]) for e in (box, arrow))
+    assert inside["originalText"] == "A label that wraps" and "\n" in inside["text"], inside["text"]
+    assert near((inside["x"] + inside["width"] / 2, inside["y"] + inside["height"] / 2), (box["x"] + 80, box["y"] + box["height"] / 2)), inside
+    assert on["text"] == "yes" and near((on["x"] + on["width"] / 2, on["y"] + on["height"] / 2), (arrow["x"] + 150, arrow["y"])), on
+
+
 def input_method(s):
     """What an input method composes shows at the caret, and only becomes text once it is given."""
     h, d = s.hands, s.desktop
@@ -327,7 +399,6 @@ def input_method(s):
     s.shot("composing")
     writer.write(composing="日本")
     writer.write(text="日本語")
-    time.sleep(0.2)
     s.shot("composed")
     h.key("Escape")
     d.wait_for(lambda: not writer.is_wanted(), "end of typing")
@@ -382,6 +453,9 @@ if __name__ == "__main__":
     steps = Steps(__doc__)
     steps.run("draw everything", everything)
     steps.run("typing", alone(typing))
+    steps.run("typing at once", alone(typing_at_once))
+    steps.run("selecting text", alone(selecting_text))
+    steps.run("labels", alone(labels))
     steps.run("input method", alone(input_method))
     steps.run("undo and redo", alone(undo_all))
     steps.run("move with the mouse", alone(move_with_mouse))
