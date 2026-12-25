@@ -198,7 +198,7 @@ def changed_outside(d, start):
     time.sleep(1.1)
     write(path, box("theirs"), box("other", 300))
     close(d, "source")
-    time.sleep(0.6)
+    d.wait_for(lambda: d.look().ink(990, 440, 30, 120), "box that the other program added")
     draw(s)
     assert len(s.save()) == 3
 
