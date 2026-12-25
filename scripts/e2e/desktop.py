@@ -262,6 +262,14 @@ class Desktop:
             ["sway", "-c", str(self.folder / "config")], stdout=log, stderr=log, start_new_session=True,
             env=self.env | {"WLR_BACKENDS": "headless", "WLR_LIBINPUT_NO_DEVICES": "1"},
         )
+        self.dialogs = self.folder / "dialogs.log"
+        self.answer = self.folder / "answer"
+        tools = self.folder / "bin"
+        tools.mkdir()
+        # Stands in for the file dialog, which is a window of another program: gives the path in `answer`.
+        (tools / "zenity").write_text(f'#!/bin/sh\n[ "$1" = --version ] && {{ echo 4.0.0; exit 0; }}\necho "$@" >> {self.dialogs}\ncat {self.answer} 2>/dev/null\n')
+        os.chmod(tools / "zenity", 0o755)
+        self.env["PATH"] = f"{tools}:{self.env['PATH']}"
         display = self.wait_for(lambda: next((p for p in self.folder.glob("wayland-*") if p.suffix != ".lock"), None), "sway")
         self.wait_for(lambda: next(self.folder.glob("sway-ipc.*.sock"), None), "sway")
         self.env |= {"WAYLAND_DISPLAY": display.name, "SWAYSOCK": str(next(self.folder.glob("sway-ipc.*.sock")))}
@@ -307,6 +315,13 @@ class Desktop:
 
         walk(json.loads(self.run("swaymsg", "-t", "get_tree").stdout))
         return found
+
+    def choose(self, path):
+        """What the next file dialogs answer; `None` cancels them."""
+        self.answer.write_text(f"{path}\n" if path else "")
+
+    def title(self):
+        return next((w["name"] for w in self.windows()), None)
 
     def shot(self, path):
         done = self.run("grim", path)

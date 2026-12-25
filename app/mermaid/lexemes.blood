@@ -13,7 +13,7 @@ struct Terminal {
     first: str = ""
     /// The start of a construct that needs a closer. When this matches but the whole pattern doesn't, nothing further on closes it.
     opener: str = ""
-    /// The name of a later type that takes the token when it matches more text.
+    /// The names of later types, of which the first that matches more text takes the token.
     longer: str = ""
     /// What matches instead right after a token of the type `after`.
     after: str = ""
@@ -61,7 +61,7 @@ priv fn hidden_terminals() -> Vec<Terminal> {
 struct Lexeme { name: str, start: u64, end: u64 }
 
 /// The terminals of a grammar with their patterns compiled.
-struct Lexer { terminals: Vec<Terminal>, patterns: Vec<Rx> = [], after: Vec<Rx> = [], openers: Vec<Rx> = [], longer: Vec<u64> = [], dead: Vec<bool> = [] }
+struct Lexer { terminals: Vec<Terminal>, patterns: Vec<Rx> = [], after: Vec<Rx> = [], openers: Vec<Rx> = [], longer: Vec<Vec<u64>> = [], dead: Vec<bool> = [] }
 
 fn Lexer.of(move terminals: Vec<Terminal>) -> Lexer {
     let l = Lexer { terminals }
@@ -70,8 +70,8 @@ fn Lexer.of(move terminals: Vec<Terminal>) -> Lexer {
         l.after.push(rx(t.after_pattern))
         l.openers.push(rx(t.opener))
         l.dead.push(false)
-        let longer = NONE
-        if !t.longer.is_empty() { for k in 0..l.terminals.len() { if l.terminals[k].name == t.longer { longer = k } } }
+        let longer: Vec<u64> = []
+        if !t.longer.is_empty() { for name in split(t.longer, " ") { for k in 0..l.terminals.len() { if l.terminals[k].name == name { longer.push(k) } } } }
         l.longer.push(longer)
     }
     l
@@ -95,8 +95,7 @@ fn Lexer.next(mut l: Lexer, src: str, p: u64, previous: str) -> Option<(u64, u64
         if c < 128 && !l.terminals[k].first.is_empty() && !has_byte(l.terminals[k].first, c) { continue }
         let end = l.end(k, src, p, previous)
         if end <= p { continue }
-        let longer = l.longer[k]
-        if longer != NONE {
+        for longer in l.longer[k].clone() {
             let further = l.end(longer, src, p, previous)
             if further > end { return .Some((longer, further)) }
         }

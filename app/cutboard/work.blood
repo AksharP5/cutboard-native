@@ -1,0 +1,182 @@
+/// What takes long enough to be felt: files, pictures and exports. The window hands these over as jobs and goes on;
+/// the answers come back while it waits for events. Files are read and written in the order they were asked for, by one
+/// worker, so that a save can't overtake another; pictures have a worker of their own.
+namespace cutboard
+
+pub enum Job {
+    WriteFile { id: u32, path: str, bytes: Vec<u8>, replaces: bool }
+    /// A drawing or library named on the command line, or opened from another program.
+    Open { path: str }
+    /// Files that were chosen for `id`.
+    ReadChosen { id: u32, purpose: editor.OpenPurpose, paths: Vec<str> }
+    /// Files among what is pasted.
+    ReadPasted { id: u32, content: editor.ClipboardContent, paths: Vec<str> }
+    ReadDropped { drop: editor.Drop, paths: Vec<str> }
+    Export(editor.Export)
+    PrepareImage { id: u32, file_id: str, mime_type: str, bytes: Vec<u8>, max_side: Option<f64> }
+    ShowFile { file_id: str, mime_type: str, bytes: Vec<u8> }
+    /// The pictures of a pasted page.
+    FetchImages { id: u32, urls: Vec<str> }
+}
+
+/// What came of a job, for the thread of the window.
+pub struct Answer {
+    /// What the editor is told.
+    pub event: Option<editor.Event> = .None
+    /// Something to say, such as why a file can't be read.
+    pub trouble: str = ""
+    /// A picture for the canvas, by its file.
+    pub picture: Option<(str, render.DecodedImage)> = .None
+    pub copy: Option<Copied> = .None
+}
+
+/// A picture for the clipboard, which only the thread of the window may touch.
+pub struct Copied { pub id: u32, pub mime: str, pub bytes: Vec<u8> }
+
+/// No drawing or picture is this large, and reading more would fill the memory.
+priv const LARGEST_FILE: u64 = 512 * 1024 * 1024
+
+pub fn Job.is_picture(j: Job) -> bool { j is .Export(_) | .PrepareImage { .. } | .ShowFile { .. } }
+
+/// Does what is in the queue until it is closed and empty.
+pub fn work(jobs: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>, waker: platform.Waker) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client, platform.Sdl } {
+    while true {
+        let next = try jobs.recv()
+        let .Ok(job) = move next else { return }
+        let _ = answers.send(do_job(move job))
+        waker.wake(0)
+    }
+}
+
+pub fn do_job(move job: Job) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client, platform.Sdl } {
+    match move job {
+        .WriteFile { id, path, bytes, replaces } => Answer { event: .Some(.Reply(.Saved { id, outcome: write_file(path, bytes, replaces) })) }
+        .Open { path } => {
+            let (files, trouble) = read_files([path])
+            Answer { event: if files.is_empty() { .None } else { .Some(.OpenFile(files[0].clone())) }, trouble }
+        }
+        .ReadChosen { id, purpose, paths } => {
+            let (files, trouble) = read_files(paths)
+            Answer { event: .Some(.Reply(.Files { id, purpose, files })), trouble }
+        }
+        .ReadPasted { id, content, paths } => {
+            let (files, trouble) = read_files(paths)
+            content.files.append_move(files)
+            Answer { event: .Some(.Reply(.Clipboard { id, content })), trouble }
+        }
+        .ReadDropped { drop, paths } => {
+            let (files, trouble) = read_files(paths)
+            if files.is_empty() && drop.text == "" { return Answer { trouble } }
+            drop.files = move files
+            Answer { event: .Some(.Drop(drop)), trouble }
+        }
+        .Export(export) => finish_export(move export)
+        .PrepareImage { id, file_id, mime_type, bytes, max_side } => {
+            let fonts = open_fonts() catch { e => return Answer { event: .Some(.Reply(.Failed { id, error: e.reason })) } }
+            let made = editor.prepare_image(mime_type, move bytes, max_side, mut fonts)
+            fonts.close()
+            let editor.PreparedImage { mime_type, bytes, picture } = move made
+            let size: Option<geo.Size> = if picture is .Some(p) { .Some(geo.Size { width: p.width, height: p.height }) } else { .None }
+            Answer {
+                event: .Some(.Reply(.ImagePrepared { id, mime_type, bytes, size }))
+                picture: if move picture is .Some(p) { .Some((file_id, move p)) } else { .None }
+            }
+        }
+        .FetchImages { id, urls } => Answer { event: .Some(.Reply(.ImagesFetched { id, files: fetch_images(urls) })) }
+        .ShowFile { file_id, mime_type, bytes } => {
+            let picture = read_picture(mime_type, bytes)
+            let size: Option<geo.Size> = if picture is .Some(p) { .Some(geo.Size { width: p.width, height: p.height }) } else { .None }
+            Answer {
+                event: .Some(.Reply(.FileShown { file_id: file_id.clone(), size }))
+                picture: if move picture is .Some(p) { .Some((file_id, move p)) } else { .None }
+            }
+        }
+    }
+}
+
+priv fn read_picture(mime_type: str, bytes: [u8]) -> Option<render.DecodedImage> needs { std.sys.Fs, std.tasks.Tasks, platform.Sdl } {
+    let opened = try open_fonts()
+    let .Ok(fonts) = move opened else { return .None }
+    let read = try render.decode_image(bytes, mime_type, mut fonts)
+    fonts.close()
+    (move read).ok()
+}
+
+/// Reads what it can, and says why it could not read the rest.
+priv fn read_files(paths: [str]) -> (Vec<editor.File>, str) needs { std.sys.Fs } {
+    let files: Vec<editor.File> = []
+    let trouble = ""
+    for path in paths {
+        let read = try {
+            let found = std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?
+            if found.len > LARGEST_FILE { Option<Vec<u8>>.None } else { Option.Some(std.sys.Fs.read(path)?) }
+        }
+        let name = editor.file_name(path)
+        match move read {
+            .Ok(.Some(bytes)) => files.push(editor.File { mime_type: data.get_mime_type(name), name: name.clone(), path: .Some(path.clone()), bytes })
+            .Ok(.None) => { trouble = "$name is too large to open." }
+            .Err(e) => { trouble = "$e" }
+        }
+    }
+    (move files, trouble)
+}
+
+priv fn write_file(path: str, bytes: Vec<u8>, replaces: bool) -> editor.FileOutcome needs { std.sys.Fs } {
+    // Takes the name first, so that a file somebody else makes at this moment isn't lost.
+    let made = try std.sys.Fs.open(path, .CreateNew)
+    let is_new = made.is_ok()
+    match move made {
+        .Ok(fd) => { let _ = try std.sys.Fs.close(move fd) }
+        .Err(e) => {
+            if !(e.kind is .Exists) { return .Failed("$e") }
+            if !replaces { return .Exists }
+        }
+    }
+    // Through a link, the file it leads to is written and the link stays.
+    let done = try { std.sys.Fs.write(std.sys.Fs.resolve(path)?, bytes)? }
+    if done is .Err(e) {
+        if is_new { let _ = try std.sys.Fs.remove(path) }
+        return .Failed("$e")
+    }
+    .Done
+}
+
+/// Draws a picture and writes it, or gives it back for the clipboard.
+priv fn finish_export(move x: editor.Export) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, platform.Sdl } {
+    let id = x.id
+    let is_png = x.kind is .Png
+    let drawn = try draw_export(x)
+    let bytes = match move drawn {
+        .Ok(made) => move made
+        .Err(outcome) => return Answer { event: .Some(.Reply(.Saved { id, outcome: outcome.what })) }
+    }
+    if x.to is .File { path, replaces } { return Answer { event: .Some(.Reply(.Saved { id, outcome: write_file(path, bytes, replaces) })) } }
+    Answer { copy: .Some(Copied { id, mime: if is_png { "image/png" } else { "image/svg+xml" }, bytes }) }
+}
+
+priv struct Undrawn { what: editor.FileOutcome }
+
+priv fn draw_export(x: editor.Export) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, platform.Sdl } fails { Undrawn } {
+    let env = model.Env.new(entropy(), (std.sys.Clock.wall().ns / 1000).to_f64() / 1000.0)
+    let fonts = open_fonts() catch { e => fail Undrawn { what: .Failed(e.reason) } }
+    if x.kind is .Svg {
+        let letters = try std.sys.Fs.read(font_path())
+        let text = if letters is .Ok(file) { x.svg(mut env, mut fonts, file) } else { "" }
+        fonts.close()
+        if letters is .Err(e) { fail Undrawn { what: .Failed("$e") } }
+        return std.bytes.of_str(text)
+    }
+    let images = render.ImageCache.new()
+    for file in x.files.by_id.values_view() {
+        let read = try render.decode_image(file.bytes, file.mime_type, mut fonts)
+        if move read is .Ok(picture) { images.insert(file.id, move picture) }
+    }
+    let started = try x.start_png(mut env, mut fonts, mut images)
+    let made: Option<Vec<u8>> = .None
+    if move started is .Ok(drawing) {
+        while !drawing.step(fonts, images) {}
+        made = .Some(x.finish_png(move drawing))
+    }
+    fonts.close()
+    if move made is .Some(png) { png } else { fail Undrawn { what: .TooBig } }
+}

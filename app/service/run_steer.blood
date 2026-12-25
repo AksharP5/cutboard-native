@@ -1,0 +1,184 @@
+/// Carries out the commands that drive the editor rather than change elements.
+namespace service
+
+priv fn run_steer(mut s: Session, mut e: editor.Editor, client: u64, method: str, p: std.json.Value, now: f64, mut w: std.json.Writer)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Failure }
+{
+    match method {
+        "select" => {
+            let ids = texts_if(p, "ids") ?? []
+            if s.link.is_some() {
+                s.choose_link_target(mut e, ids, mut w)?
+                return
+            }
+            for id in ids { let _ = find_element(e, id)? }
+            s.finish_interaction(mut e, now)
+            select_ids(mut e, ids)
+            s.settle(mut e, now)
+            write_ids(mut w, "ids", ids)
+        }
+        "undo" | "redo" => {
+            s.refuse_while_typing(e)?
+            s.finish_interaction(mut e, now)
+            w.field_bool("changed", s.step_history(mut e, method == "undo", now))
+        }
+        "run_action" => run_action(mut s, mut e, client, p, now, mut w)?
+        "set_tool" => {
+            s.finish_typing(mut e, now)
+            s.finish_interaction(mut e, now)
+            let tool = tool_named(text_of_field(p, "tool")) ?? fail invalid("Unknown tool.")
+            if !editor.is_tool_supported(tool) { fail failure("UNAVAILABLE", "The tool ${tool_name(tool)} can't be chosen.") }
+            e.set_active_tool(tool, editor.ToolChoice { locked: flag_if(p, "locked") })
+            s.settle(mut e, now)
+            w.field_str("tool", tool_name(e.state.active_tool.ty))
+            w.field_bool("locked", e.state.active_tool.locked)
+        }
+        "set_tool_lock" => {
+            let locked = flag_of(p, "locked")
+            if locked != e.state.active_tool.locked {
+                e.toggle_lock()
+                s.settle(mut e, now)
+            }
+            w.field_bool("locked", e.state.active_tool.locked)
+        }
+        "set_interface" => {
+            set_interface(mut s, mut e, p, now)
+            put_interface(mut w, "interface", e)
+        }
+        "set_viewport" => {
+            set_viewport(mut s, mut e, p, now)
+            put_interface(mut w, "viewport", e)
+        }
+        "canvas_input" => run_canvas_input(mut s, mut e, client, p, now, mut w)?
+        "cancel_gesture" => {
+            let busy = e.press.is_some() || e.state.multi_element.is_some() || e.draw_shape.is_drawing
+            s.end_preview(mut e)
+            if e.press.is_some() {
+                let last = if e.pointers.moved is .Some(q) { q.clone() } else { e.pointers.down.clone() ?? editor.Pointer {} }
+                last.phase = .Cancel
+                last.samples = []
+                s.requests.append_move(e.handle(.Pointer(move last), now))
+            } else if busy {
+                s.requests.append_move(e.handle(.Key(editor.Key { key: "Escape", code: "Escape" }), now))
+            }
+            s.drawing = .None
+            w.field_bool("canceled", busy)
+        }
+        "finalize" => {
+            let was_typing = s.typing.is_some()
+            s.finish_typing(mut e, now)
+            s.finish_interaction(mut e, now)
+            if !was_typing && e.state.selected_linear_element is .Some(line) {
+                if line.is_editing { s.perform(mut e, .Finalize(editor.FinalizeInput {}), now)? }
+            }
+            w.field_bool("applied", true)
+        }
+        "begin_text_edit" => s.begin_typing(mut e, client, p, now, mut w)?
+        "update_text" => s.type_text(mut e, p, now, mut w)?
+        "finish_text_edit" => s.end_typing(mut e, client, p, now, mut w)?
+        "preview_font" => {
+            let font = number_if(p, "fontFamily")
+            s.end_preview(mut e)
+            if font is .Some(id) { s.preview_fields(mut e, client, "font", { mut f => f.set_number("fontFamily", id) }, { x => x.ty is .Text })? }
+            s.settle(mut e, now)
+            w.field_bool("active", font.is_some())
+        }
+        "preview_opacity" => {
+            let id = text_of_field(p, "previewId")
+            let opacity = number_if(p, "opacity")
+            s.preview_opacity(mut e, client, id, opacity, texts_if(p, "expectedSelection"))?
+            s.settle(mut e, now)
+            w.field_str("previewId", id)
+            w.key("opacity")
+            if opacity is .Some(n) { put_number(mut w, n) } else { w.null() }
+        }
+        "set_font_top_picks" => set_font_picks(mut e, p, mut w)
+        "set_language" => {
+            let code = text_of_field(p, "code")
+            if !chrome.languages().any({ l => l.code() == code }) { fail failure("NOT_FOUND", "Unknown language: $code. get_locales lists them.") }
+            s.language = chrome.Lang.of(code)
+            write_languages(mut w, s.language)
+        }
+        "select_link_target" => s.choose_link_target(mut e, texts_if(p, "ids") ?? [], mut w)?
+        "set_link_url" => s.set_link(mut e, text_if(p, "link"), now, mut w)?
+        "confirm_element_link" => s.confirm_link(mut e, now, mut w)?
+        "cancel_element_link" => {
+            s.close_link(mut e, now)
+            w.field_bool("canceled", true)
+        }
+        "follow_link" => s.follow_link(mut e, text_of_field(p, "id"), now, mut w)?
+        "chart_close" => {
+            let wanted = text_if(p, "dialogId")
+            if s.table is .Some(t) { if wanted is .Some(id) { if id != t.id { fail stale_table() } } } else if wanted.is_some() { fail stale_table() }
+            w.field_bool("closed", s.table.is_some())
+            s.table = .None
+        }
+        _ => run_file_command(mut s, mut e, client, method, p, now, mut w)?
+    }
+}
+
+/// Lets the editor take in what was changed directly, without making it an undo step.
+fn Session.settle(mut s: Session, mut e: editor.Editor, now: f64) { s.requests.append_move(e.tick(now)) }
+
+/// Runs an action for its effect.
+fn Session.perform(mut s: Session, mut e: editor.Editor, move action: editor.Action, now: f64) -> bool fails { Failure } {
+    let name = action.name()
+    let (outcome, asked) = e.run(move action, .Api, now)
+    s.requests.append_move(move asked)
+    match outcome {
+        .Done => true
+        .Refused => false
+        .Unavailable => fail failure("UNAVAILABLE", "The action ${name.id()} is not available in this version.")
+    }
+}
+
+/// Undoes or redoes one step. Returns whether there was one.
+fn Session.step_history(mut s: Session, mut e: editor.Editor, undoes: bool, now: f64) -> bool {
+    let left = if undoes { e.history.undo_stack.len() } else { e.history.redo_stack.len() }
+    if left == 0 { return false }
+    let done = try s.perform(mut e, .Do(if undoes { .Undo } else { .Redo }), now)
+    done.ok() ?? false
+}
+
+priv fn set_interface(mut s: Session, mut e: editor.Editor, p: std.json.Value, now: f64) {
+    if flag_if(p, "zenMode") is .Some(on) { e.state.zen_mode_enabled = on }
+    if flag_if(p, "viewMode") is .Some(on) {
+        if on { s.finish_interaction(mut e, now) }
+        e.state.view_mode_enabled = on
+    }
+    if flag_if(p, "statsOpen") is .Some(on) { e.state.stats.open = on }
+    if flag_if(p, "searchOpen") is .Some(on) {
+        if on { e.state.open_sidebar = .Some(model.OpenSidebar { tab: .Some(.Search) }) } else if is_search_open(e.state) { e.state.open_sidebar = .None }
+    }
+    if flag_if(p, "shortcutsOpen") is .Some(on) { show_dialog(mut e, .Help, on) }
+    if flag_if(p, "commandPaletteOpen") is .Some(on) { show_dialog(mut e, .CommandPalette, on) }
+    if flag_if(p, "hyperlinkOpen") is .Some(on) { e.state.show_hyperlink_popup = if on { .Editor } else { .Hidden } }
+    if flag_if(p, "shapeSwitchOpen") is .Some(on) { e.ui.shape_switch = on }
+    if flag_if(p, "fullscreen").is_some() { s.requests.push(.ToggleFullScreen) }
+    s.settle(mut e, now)
+}
+
+priv fn show_dialog(mut e: editor.Editor, move dialog: model.Dialog, on: bool) {
+    if on { e.state.open_dialog = .Some(move dialog) } else if e.state.open_dialog == .Some(dialog) { e.state.open_dialog = .None }
+}
+
+priv fn set_viewport(mut s: Session, mut e: editor.Editor, p: std.json.Value, now: f64) {
+    if number_if(p, "width") is .Some(n) { e.state.width = n }
+    if number_if(p, "height") is .Some(n) { e.state.height = n }
+    let view = e.view()
+    if has_field(p, "zoom") || has_field(p, "scrollX") || has_field(p, "scrollY") {
+        e.set_view(editor.View {
+            zoom: number_if(p, "zoom") ?? view.zoom, scroll_x: number_if(p, "scrollX") ?? view.scroll_x, scroll_y: number_if(p, "scrollY") ?? view.scroll_y
+        })
+    }
+    if text_if(p, "theme") is .Some(name) { e.state.theme = if name == "dark" { .Dark } else { .Light } }
+    if has_field(p, "gridSize") {
+        let size = number_if(p, "gridSize")
+        e.state.grid_mode_enabled = size.is_some()
+        if size is .Some(n) {
+            e.state.grid_size = n
+            e.state.objects_snap_mode_enabled = false
+        }
+    }
+    s.settle(mut e, now)
+}

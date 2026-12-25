@@ -1,0 +1,232 @@
+/// The process that has a drawing open, whether it has a window or not: it holds the drawing's lock, says where it can
+/// be reached, answers what comes through the `Door`, and tells subscribers what changed.
+namespace service
+
+pub linear struct Host {
+    pub session: Session
+    /// What clients ask of the window. Its owner takes them after every `turn`.
+    pub wishes: Vec<Wish> = []
+    /// Another process has the drawing now. Only a host without a window gives it away; it should end.
+    pub is_released: bool = false
+    /// The process should end.
+    pub is_ending: bool = false
+    priv claim: Option<Claim> = .None
+    priv path: Option<str> = .None
+    priv address: str = ""
+    priv is_window: bool
+    priv listeners: Vec<Listener> = []
+}
+
+pub enum Wish {
+    /// Come to the front. `token` is that of the program that asked (`XDG_ACTIVATION_TOKEN`).
+    Raise { token: Option<str> }
+}
+
+/// A client that wants to hear about changes, and what it knows.
+priv struct Listener { client: u64, revision: u64, versions: Map<str, u64> }
+
+/// How many requests to answer before the window gets a chance to draw.
+priv const PER_TURN: u64 = 32
+/// How long to wait for a process that is about to let go of a drawing.
+priv const PATIENCE_NS: u64 = 3_000_000_000
+
+/// `address` is that of the door. A window keeps its drawing; a host without one saves by itself and gives the drawing
+/// away when a window wants it.
+pub fn Host.new(places: Places, font_path: str, pid: u64, address: str, is_window: bool) -> Host needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    sweep_sockets(places)
+    Host { session: Session.new(places, font_path, pid), address: address.clone(), is_window }
+}
+
+/// Shows another drawing, or without a path the untitled one. What was open is saved or kept first. Fails `BUSY` when
+/// another window has it: `raise_other` brings that one to the front.
+pub fn Host.show(mut h: Host, mut e: editor.Editor, path: Option<str>, now: f64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } fails { Failure }
+{
+    let wanted = whole_path(path.clone() ?? h.session.places.untitled()) catch { why => fail failure("UNREADABLE", "$why") }
+    if h.path == .Some(wanted.clone()) { return }
+    let claim = h.session.open_patiently(mut e, path, wanted, now)?
+    h.let_go()
+    h.take_over(move claim, wanted)
+    if !h.is_window { h.session.file.saves_itself = true }
+}
+
+/// Opens a drawing, asking a host without a window for it if there is one.
+fn Session.open_patiently(mut s: Session, mut e: editor.Editor, path: Option<str>, wanted: str, now: f64) -> Claim
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } fails { Failure }
+{
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    while true {
+        let opened = try s.open(mut e, path, now)
+        match move opened {
+            .Ok(claim) => return move claim
+            .Err(why) => if why.code != "BUSY" || std.sys.Clock.now() > until { fail why }
+        }
+        if ask_other(s.places, .Some(wanted.clone()), "hand_over", "{}") is .Some(.Err(why)) { if why.code == "BUSY" { fail why } }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail failure("BUSY", "$wanted is open in another Cutboard.")
+}
+
+/// Asks the process that has a drawing something; nothing when there is none.
+priv fn ask_other(places: Places, path: Option<str>, method: str, params: str) -> Option<std.Result<str, Failure>> needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    let address = find_address(places, path) ?? return .None
+    let reached = try Wire.open(address)
+    let .Ok(wire) = move reached else { return .None }
+    let answer = try wire.ask(method, params, path)
+    wire.close()
+    if answer is .Err(why) { if why.code == "DISCONNECTED" { return .None } }
+    .Some(move answer)
+}
+
+/// Brings the window that has this drawing to the front, or without a path the window that was used last. Returns
+/// whether there is one. `link` is the element to show there.
+pub fn raise_other(places: Places, path: Option<str>, token: Option<str>, link: Option<str> = .None) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    let params = std.json.object()
+    if token is .Some(word) { params.push("token", .Str(word.clone())) }
+    if link is .Some(url) { params.push("link", .Str(url.clone())) }
+    ask_other(places, path, "raise", (move params).finish().encode()) is .Some(.Ok(_))
+}
+
+fn Host.take_over(mut h: Host, move claim: Claim, path: str) needs { std.sys.Fs } {
+    let old = std.mem.replace<Option<Claim>>(mut h.claim, .Some(move claim))
+    if move old is .Some(left) { left.release() }
+    h.path = .Some(path.clone())
+    write_address(h.session.places, h.path, h.address)
+    if h.is_window { write_address(h.session.places, .None, h.address) }
+}
+
+fn Host.let_go(mut h: Host) needs { std.sys.Fs } {
+    if h.path is .Some(_) { remove_address(h.session.places, h.path, h.address) }
+    h.path = .None
+    let old = std.mem.replace<Option<Claim>>(mut h.claim, .None)
+    if move old is .Some(left) { left.release() }
+}
+
+/// The window has the focus: commands without `--file` go to it from now on.
+pub fn Host.is_used(h: Host) needs { std.sys.Fs } { write_address(h.session.places, .None, h.address) }
+
+/// Answers what arrived, saves what is due, and tells subscribers. Call it whenever the doorbell rang, something was
+/// edited, or the time it returned has come, which is in milliseconds since 1970.
+pub fn Host.turn(mut h: Host, mut e: editor.Editor, door: Door, now: f64) -> Option<f64> needs { std.sys.Fs, std.tasks.Tasks } {
+    let done: u64 = 0
+    while done < PER_TURN && door.take() is .Some(a) {
+        h.meet(mut e, door, move a, now)
+        done += 1
+    }
+    let due = h.session.tick(mut e, now)
+    h.follow_file()
+    h.tell_listeners(e, door)
+    if done == PER_TURN { .Some(now) } else { due }
+}
+
+/// Saving can give the drawing a file.
+fn Host.follow_file(mut h: Host) needs { std.sys.Fs } {
+    let path = h.session.file.path.clone() ?? return
+    if h.path == .Some(path.clone()) || h.is_released { return }
+    let claimed = try claim_drawing(h.session.places, path)
+    let claim: Option<Claim> = match move claimed { .Ok(c) => move c, .Err(_) => .None }
+    if move claim is .Some(own) {
+        h.let_go()
+        h.take_over(move own, path)
+    } else {
+        h.session.file.error = .Some("$path is open in another Cutboard too.")
+    }
+}
+
+fn Host.meet(mut h: Host, mut e: editor.Editor, door: Door, move a: Arrival, now: f64) needs { std.sys.Fs, std.tasks.Tasks } {
+    match move a {
+        .Asked { client, id, method, params, file } => {
+            let done = try h.answer(mut e, client, method, move params, file, now)
+            let text = "{\"id\":${id.encode()},"
+            match move done {
+                .Ok(result) => { text.push("\"result\":$result}") }
+                .Err(why) => text.push("${error_json(why)}}")
+            }
+            door.answer(client, move text)
+        }
+        .Left { client } => {
+            h.listeners.retain { l => l.client != client }
+            h.session.forget_client(mut e, client, now)
+        }
+        .Stop => { h.is_ending = true }
+    }
+}
+
+priv fn error_json(why: Failure) -> str {
+    "\"error\":{\"code\":${std.json.Value.Str(why.code.clone()).encode()},\"message\":${std.json.Value.Str(why.message.clone()).encode()}}"
+}
+
+/// Carries out one call. Besides the commands of the session there are a few about the process itself.
+fn Host.answer(mut h: Host, mut e: editor.Editor, client: u64, method: str, move params: std.json.Value, file: Option<str>, now: f64) -> str
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Failure }
+{
+    if h.is_released { fail failure("RELEASED", "This process no longer has the drawing. Connect again.") }
+    if file is .Some(wanted) {
+        if h.path != file { fail failure("WRONG_DOCUMENT", "This Cutboard owns ${h.path.clone() ?? "a drawing without a file"}, not $wanted. Use --file without --socket, or another --socket.") }
+    }
+    match method {
+        "subscribe" => {
+            let state = h.session.call(mut e, Call { client, method: "get_state" }, now)?
+            h.listeners.retain { l => l.client != client }
+            h.listeners.push(Listener { client, revision: h.session.revision, versions: versions_of(e) })
+            state
+        }
+        "unsubscribe" => {
+            h.listeners.retain { l => l.client != client }
+            "{\"subscribed\":false}"
+        }
+        "raise" => {
+            if !h.is_window { fail failure("NO_WINDOW", "This Cutboard has no window.") }
+            if text_if(params, "link") is .Some(url) { let _ = h.session.go_to(mut e, url, now)? }
+            h.wishes.push(.Raise { token: text_if(params, "token") })
+            "{\"raised\":true}"
+        }
+        "hand_over" => {
+            if h.is_window { fail failure("BUSY", "${h.path.clone() ?? "This drawing"} is open in another window.") }
+            h.session.leave(mut e, now)
+            h.let_go()
+            h.is_released = true
+            "{\"released\":true}"
+        }
+        _ => h.session.call(mut e, Call { client, method: method.clone(), params: move params }, now)?
+    }
+}
+
+@overflow(wrap)
+priv fn versions_of(e: editor.Editor) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for x in e.scene.elements { if !x.is_deleted { out.insert(x.id.clone(), x.version * 4294967296 + x.version_nonce.to_u64()) } }
+    out
+}
+
+/// `{"event":"changed"}` with what is different: the ids of new and changed elements, and of those that are gone.
+fn Host.tell_listeners(mut h: Host, e: editor.Editor, door: Door) {
+    if h.listeners.all({ l => l.revision == h.session.revision }) { return }
+    let versions = versions_of(e)
+    for i in 0..h.listeners.len() {
+        if h.listeners[i].revision == h.session.revision { continue }
+        let changed = [x.id.clone() for x in e.scene.elements if !x.is_deleted && h.listeners[i].versions.get_cloned_str(x.id) != versions.get_cloned_str(x.id)]
+        let removed = [id.clone() for id in h.listeners[i].versions.keys_view() if versions.get_cloned_str(id).is_none()]
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("event", "changed")
+        w.field_u64("revision", h.session.revision)
+        write_ids(mut w, "elements", changed)
+        write_ids(mut w, "deleted", removed)
+        write_ids(mut w, "selection", [id.clone() for id in e.state.selected_element_ids.items_view()])
+        put_file_state(mut w, h.session, e)
+        w.end_object()
+        door.tell(h.listeners[i].client, (move w).finish())
+        h.listeners[i].revision = h.session.revision
+        h.listeners[i].versions = versions.clone()
+    }
+}
+
+/// Before the process ends: saves or keeps the drawing, and gives it back.
+pub fn Host.close(move h: Host, mut e: editor.Editor, now: f64) needs { std.sys.Fs } {
+    if !h.is_released { h.session.leave(mut e, now) }
+    h.let_go()
+    if h.is_window { remove_address(h.session.places, .None, h.address) }
+    let Host { claim, .. } = move h
+    if move claim is .Some(left) { left.release() }
+}

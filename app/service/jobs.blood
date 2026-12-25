@@ -1,0 +1,228 @@
+/// Turning a magic frame into code. The agent that asked writes the code itself; this keeps track of who writes which
+/// frame and puts the result into the drawing. Port of `onMagicFrameGenerate` in `components/App.tsx`.
+namespace service
+
+priv struct Job {
+    id: str
+    client: u64
+    frame: str
+    iframe: str
+    /// What was written so far, from its `<html>` on.
+    html: str = ""
+    sequence: u64 = 0
+}
+
+priv fn stale_job() -> Failure { failure("GENERATION_STALE", "This generation is no longer pending.") }
+
+/// The iframe that waits for a job's result. Nothing when it is gone or has one already.
+priv fn job_target(e: editor.Editor, job: Job) -> Option<u64> {
+    let i = e.scene.position(job.iframe) ?? return .None
+    let x = e.scene.elements[i]
+    if x.is_deleted || !(x.ty is .Iframe) { return .None }
+    if x.custom_data is .Some(custom) { if custom.get_view("generationData") is .Some(done) { if !done.is_null() { return .None } } }
+    .Some(i)
+}
+
+/// `get_generations`
+fn Session.list_jobs(s: Session, e: editor.Editor, client: u64, mut w: std.json.Writer) {
+    w.key("jobs")
+    w.begin_array()
+    for job in s.jobs {
+        if job_target(e, job).is_none() { continue }
+        w.begin_object()
+        put_job(mut w, job)
+        w.field_bool("owned", job.client == client)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn put_job(mut w: std.json.Writer, job: Job) {
+    w.field_str("jobId", job.id)
+    w.field_str("frameId", job.frame)
+    w.field_str("iframeId", job.iframe)
+}
+
+/// The place in the list of a job that this client writes.
+fn Session.own_job(s: Session, client: u64, id: str) -> u64 fails { Failure } {
+    let at = s.jobs.find_index({ job => job.id == id }) ?? fail stale_job()
+    if s.jobs[at].client != client { fail failure("BUSY", "This generation belongs to another connected client. Take it over with generation_claim.") }
+    at
+}
+
+priv fn run_job(mut s: Session, mut e: editor.Editor, client: u64, method: str, p: std.json.Value, now: f64, mut w: std.json.Writer) fails { Failure } {
+    let id = text_of_field(p, "jobId")
+    match method {
+        "generation_begin" => {
+            s.refuse_while_typing(e)?
+            s.finish_interaction(mut e, now)
+            s.begin_job(mut e, client, text_of_field(p, "frameId"), now, mut w)?
+        }
+        "select_magicframe_tool" => s.wrap_selection(mut e, client, now, mut w)?
+        "generation_partial" => {
+            let at = s.own_job(client, id)?
+            if job_target(e, s.jobs[at]).is_none() { fail stale_job() }
+            let html = from_document(text_of_field(p, "html"))
+            let changed = html.len() > s.jobs[at].html.len()
+            if changed {
+                if !html.starts_with(s.jobs[at].html) { fail failure("GENERATION_STREAM_CHANGED", "Partial HTML must start with what was sent before.") }
+                s.jobs[at].html = move html
+                s.jobs[at].sequence += 1
+                s.revision += 1
+            }
+            w.field_str("iframeId", s.jobs[at].iframe)
+            w.field_bool("changed", changed)
+            w.key("stream")
+            if s.jobs[at].sequence == 0 { w.null() } else {
+                w.begin_object()
+                w.field_u64("sequence", s.jobs[at].sequence)
+                w.field_str("html", s.jobs[at].html)
+                w.end_object()
+            }
+        }
+        "generation_claim" => {
+            let at = s.jobs.find_index({ job => job.id == id }) ?? fail stale_job()
+            if job_target(e, s.jobs[at]).is_none() { fail stale_job() }
+            s.jobs[at].client = client
+            s.revision += 1
+            put_job(mut w, s.jobs[at])
+            w.field_bool("owned", true)
+        }
+        _ => {
+            let at = s.own_job(client, id)?
+            let job = s.jobs[at].clone()
+            s.jobs.retain({ x => x.id != id })
+            let target = job_target(e, job) ?? fail stale_job()
+            let data = if method == "generation_finish" { result_data(p) } else { interrupted_data() }
+            set_generation_data(mut e, target, .Some(data.clone()))
+            s.settle(mut e, now)
+            w.field_str("jobId", id)
+            w.field_str("iframeId", job.iframe)
+            w.key("data")
+            w.raw(data.encode()) catch { _ => w.null() }
+        }
+    }
+}
+
+fn Session.begin_job(mut s: Session, mut e: editor.Editor, client: u64, frame: str, now: f64, mut w: std.json.Writer) fails { Failure } {
+    let i = e.scene.position(frame) ?? fail failure("INVALID_FRAME", "Choose an existing magic frame.")
+    let f = e.scene.elements[i].clone()
+    if f.is_deleted || !(f.ty is .MagicFrame) { fail failure("INVALID_FRAME", "Choose an existing magic frame.") }
+    let children = magic_children(e, f)
+    if children.is_empty() { fail failure("GENERATION_NOT_STARTED", "Cannot generate from an empty frame.") }
+    let x = e.styled_element(.Iframe, geo.get_grid_point(f.x + f.width + 30.0, f.y, e.grid_size()))
+    x.stroke_color = "transparent"
+    x.background_color = "transparent"
+    x.width = f.width
+    x.height = f.height
+    let made = model.new_iframe_element(move x, mut e.scene.env)
+    let iframe = made.clone()
+    e.insert_new_element(move made)
+    select_ids(mut e, [iframe.id.clone()])
+    e.store.schedule_capture()
+    s.settle(mut e, now)
+    let job = Job { id: e.scene.env.random_id(), client, frame: f.id.clone(), iframe: iframe.id.clone() }
+    w.field_str("jobId", job.id)
+    put_json(mut w, "iframe", element_json(iframe))
+    put_json(mut w, "frame", element_json(f))
+    put_elements(mut w, "children", e, children)
+    s.jobs.push(move job)
+}
+
+priv fn magic_children(e: editor.Editor, frame: model.Element) -> Vec<u64> {
+    let inside = shape.get_elements_overlapping_frame(e.scene, live_positions(e), frame)
+    inside.retain({ k => !(e.scene.elements[k].ty is .MagicFrame) })
+    inside
+}
+
+/// `onMagicframeToolSelect`: with a selection, the frame goes around it and the job starts at once.
+fn Session.wrap_selection(mut s: Session, mut e: editor.Editor, client: u64, now: f64, mut w: std.json.Writer) fails { Failure } {
+    s.refuse_while_typing(e)?
+    s.finish_interaction(mut e, now)
+    let chosen = targets_of(e, .None, false)?
+    let is_frame = chosen.len() == 1 && e.scene.elements[chosen[0]].ty is .MagicFrame
+    let has_frames = chosen.any({ i => e.scene.elements[i].is_frame_like() || e.scene.elements[i].frame_id.is_some() })
+    let chooses_tool = chosen.is_empty() || (!is_frame && has_frames)
+    if is_frame { chooses_tool = magic_children(e, e.scene.elements[chosen[0]]).is_empty() }
+    if chooses_tool {
+        e.set_active_tool(.MagicFrame)
+        s.settle(mut e, now)
+        w.field_str("tool", "magicframe")
+        return
+    }
+    let frame = e.scene.elements[chosen[0]].id.clone()
+    if !is_frame {
+        let b = shape.get_common_bounds(e.scene, chosen)
+        let around = model.Element {
+            ty: .MagicFrame, x: b.x1 - 50.0, y: b.y1 - 50.0, width: b.x2 - b.x1 + 100.0, height: b.y2 - b.y1 + 100.0
+            stroke_color: model.FRAME_STROKE_COLOR.clone(), stroke_width: model.FRAME_STROKE_WIDTH, stroke_style: .Solid, fill_style: .Solid
+            roughness: model.FRAME_ROUGHNESS, background_color: model.FRAME_BACKGROUND_COLOR.clone()
+        }
+        let made = model.new_magic_frame_element(move around, mut e.scene.env)
+        frame = made.id.clone()
+        let ids = ids_at(e, chosen)
+        e.insert_new_element(move made)
+        for id in ids {
+            if e.scene.position(id) is .Some(i) { let _ = e.scene.mutate(i, model.ElementUpdate { frame_id: .Some(.Some(frame.clone())) }) }
+        }
+    }
+    s.begin_job(mut e, client, frame, now, mut w)?
+}
+
+/// The jobs of a connection that closed end as interrupted.
+fn Session.release_jobs(mut s: Session, mut e: editor.Editor, client: u64, now: f64) {
+    let mine: Vec<Job> = [job.clone() for job in s.jobs if job.client == client]
+    if mine.is_empty() { return }
+    s.jobs.retain({ job => job.client != client })
+    for job in mine { if job_target(e, job) is .Some(i) { set_generation_data(mut e, i, .Some(interrupted_data())) } }
+    s.settle(mut e, now)
+}
+
+/// The result belongs to the frame that was made for it: undoing takes both away together.
+priv fn set_generation_data(mut e: editor.Editor, i: u64, data: Option<std.json.Value>) {
+    let custom = if e.scene.elements[i].custom_data is .Some(old) { Fields.of(old) } else { Fields {} }
+    if data is .Some(v) { custom.set("generationData", v.clone()) } else { custom.drop("generationData") }
+    e.scene.elements[i].custom_data = .Some((move custom).finish())
+    e.scene.touch(i)
+    e.store.schedule(.Never)
+}
+
+priv fn interrupted_data() -> std.json.Value {
+    let out = Fields {}
+    out.set_text("status", "error")
+    out.set_text("code", "ERR_GENERATION_INTERRUPTED")
+    (move out).finish()
+}
+
+priv fn result_data(p: std.json.Value) -> std.json.Value {
+    let out = Fields {}
+    let .Some(result) = p.get_view("result") else { return interrupted_data() }
+    let html = text_of_field(result, "html")
+    if text_of_field(result, "status") == "done" && model.js_trim(html) != "" {
+        out.set_text("status", "done")
+        out.set_text("html", whole_document(html))
+        return (move out).finish()
+    }
+    let message = text_of_field(result, "message")
+    out.set_text("status", "error")
+    out.set_text("code", "ERR_OAI")
+    out.set_text("message", if message == "" { "Nothing generated." } else { message })
+    (move out).finish()
+}
+
+/// What an agent wrote, without what it said before and after the page.
+priv fn whole_document(html: str) -> str {
+    let .Ok(start) = try html.find("<!DOCTYPE html>") else { return html.clone() }
+    let .Ok(end) = try html.find("</html>") else { return html.clone() }
+    if end < start { return html.clone() }
+    html[start..end + 7].clone()
+}
+
+priv fn from_document(html: str) -> str {
+    let lower = std.text.lower(html)
+    let start = html.len()
+    for mark in ["<!doctype html", "<html>", "<html ", "<html\n"] {
+        if (try lower.find(mark)) is .Ok(at) { if at < start { start = at } }
+    }
+    html[start..].clone()
+}

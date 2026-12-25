@@ -9,12 +9,12 @@ priv extern service Hook {
     fn resized() -> std.ffi.CFn<fn(u64, u64) -> bool>;
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns } {
     let started = std.sys.Clock.now()
     let words: Vec<str> = []
     while std.sys.Env.arg(words.len()) is .Some(word) { words.push(move word) }
     let failure: Option<platform.Error> = .None
-    provide { platform.Sdl, Hook, std.tasks.PoolTasks } {
+    provide { platform.Sdl, Hook, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true }) } {
         failure = if words.len() > 0 && words[0] == "--measure" {
             let counts = [n.parse_u64() ?? 0 for n in words[1..]]
             if counts.is_empty() { counts = [0, 1000, 10_000] }
@@ -31,11 +31,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
 }
 
 /// The window from its start to its end.
-priv fn run(file: Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, platform.Sdl, Hook } fails { platform.Error } {
+priv fn run(file: Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client, platform.Sdl, Hook } fails { platform.Error } {
     let app = platform.App.open(platform.AppInfo { name: "Cutboard", version: VERSION, id: APP_ID })?
     let window = app.open_window(platform.WindowOptions { title: "Cutboard" })?
     let desk = Desk.open(move window)?
-    if file is .Some(path) { desk.open_file(path) }
+    if file is .Some(path) { desk.jobs.push(.Open { path: path.clone() }) }
     let board: u64 = 0
     match move std.hot.try_box_new<Desk>(move desk) {
         .Ok(handle) => { board = handle }
@@ -45,42 +45,70 @@ priv fn run(file: Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, s
         }
     }
     let _ = platform.Sdl.add_event_watch(Hook.resized(), board)
-    let next: Next = .Frame
-    let failure: Option<platform.Error> = .None
-    let questions = std.sync.Channel.unbounded<Question>()
+    let files = std.sync.Channel.unbounded<Job>()
+    let pictures = std.sync.Channel.unbounded<Job>()
     let answers = std.sync.Channel.unbounded<Answer>()
-    let places = typeface.font_directories()
-    let index = font_index()
-    let waker = app.waker()
-    scope {
-        let searching = fork { answer_font_questions(questions, answers, places, index, waker) }
-        while !(next is .Quit) {
-            // The box is full while this waits, so that a resize can be drawn.
-            let first: Option<platform.Event> = if next is .Wait { .Some(app.next()) } else { app.poll() }
-            let desk = std.hot.box_take<Desk>(board)
-            match (try desk.turn(mut app, questions, answers, move first)) {
-                .Ok(then) => { next = then }
-                .Err(e) => {
-                    failure = .Some(e)
-                    next = .Quit
-                }
-            }
-            std.hot.box_put(board, move desk)
-        }
-        std.tasks.Task.cancel(move searching)
-    }
-    std.sync.Channel.release(move questions)
-    std.sync.Channel.close_drain(move answers) { move answer => answer.close() }
+    let wanted = std.sync.Channel.unbounded<WantedFonts>()
+    let found = std.sync.Channel.unbounded<FoundFonts>()
+    let failure = work_and_wait(mut app, board, files, pictures, answers, wanted, found, installed_fonts())
+    std.sync.Channel.release(move files)
+    std.sync.Channel.release(move pictures)
+    std.sync.Channel.release(move answers)
+    std.sync.Channel.release(move wanted)
+    std.sync.Channel.close_drain(move found) { move fonts => fonts.close() }
     platform.Sdl.remove_event_watch(Hook.resized(), board)
     std.hot.box_into_inner<Desk>(board).close()
     app.close()
     if failure is .Some(e) { fail e }
 }
 
-/// The file that remembers which installed font has which characters. Without a home directory nothing is remembered.
-priv fn font_index() -> Option<str> needs { std.sys.Env } {
-    let .Ok(dirs) = try platform.app_dirs("cutboard") else { return .None }
-    .Some(std.path.join(dirs.cache, "fonts"))
+/// The loop of the window, with the workers beside it. Files that are still to be written when it ends are.
+priv fn work_and_wait(
+    mut app: platform.App, board: u64, files: std.sync.Channel<Job>, pictures: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>,
+    wanted: std.sync.Channel<WantedFonts>, found: std.sync.Channel<FoundFonts>, installed: InstalledFonts,
+) -> Option<platform.Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client, platform.Sdl } {
+    let waker = app.waker()
+    scope {
+        let clerk = fork { work(files, answers, waker) }
+        let painter = fork { work(pictures, answers, waker) }
+        let librarian = fork { find_fonts(wanted, found, installed, waker) }
+        let failure = loop_until_closed(mut app, board, files, pictures, answers, wanted, found)
+        std.tasks.Task.cancel(move librarian)
+        while pictures.try_recv() is .Ok(_) {}
+        std.sync.Channel.close(pictures)
+        std.sync.Channel.close(files)
+        std.tasks.Task.join_ok(move clerk)
+        std.tasks.Task.join_ok(move painter)
+        failure
+    }
+}
+
+priv fn loop_until_closed(
+    mut app: platform.App, board: u64, files: std.sync.Channel<Job>, pictures: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>,
+    wanted: std.sync.Channel<WantedFonts>, found: std.sync.Channel<FoundFonts>,
+) -> Option<platform.Error> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, platform.Sdl } {
+    let next: Next = .Frame
+    while true {
+        // The box is full while this waits, so that a resize can be drawn.
+        // The turn before may have taken the event that came with an answer.
+        let can_wait = next is .Wait && answers.len() == 0 && found.len() == 0
+        let first: Option<platform.Event> = if can_wait { .Some(app.next()) } else { app.poll() }
+        let desk = std.hot.box_take<Desk>(board)
+        while answers.try_recv() is .Ok(answer) { desk.take_answer(mut app, move answer) }
+        while found.try_recv() is .Ok(fonts) { desk.take_fonts(move fonts) }
+        let turned = try desk.turn(mut app, move first)
+        desk.ask_for_fonts(wanted)
+        for job in move std.mem.take(mut desk.jobs) {
+            let _ = if job.is_picture() { pictures.send(move job) } else { files.send(move job) }
+        }
+        std.hot.box_put(board, move desk)
+        match move turned {
+            .Ok(.Quit) => return .None
+            .Ok(then) => { next = then }
+            .Err(e) => return .Some(e.clone())
+        }
+    }
+    .None
 }
 
 /// The system's own resize loop, on Windows and macOS, only comes back here until the button is released.

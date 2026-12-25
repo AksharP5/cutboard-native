@@ -1,0 +1,167 @@
+/// Links to an element or group of a drawing on this computer: `cutboard-native://element?document=PATH&id=ID&type=element`.
+/// The name is that of the first version, so that links people already have keep working.
+namespace service
+
+pub struct DeepLink { pub document: str, pub id: str, pub is_group: bool }
+
+priv const LINK_SCHEME: str = "cutboard-native:"
+
+pub fn DeepLink.text(l: DeepLink) -> str {
+    let out = "cutboard-native://element?document="
+    std.enc.push_percent(mut out, l.document, .Component)
+    out.push("&id=")
+    std.enc.push_percent(mut out, l.id, .Component)
+    out.push(if l.is_group { "&type=group" } else { "&type=element" })
+    out
+}
+
+pub fn is_deep_link(text: str) -> bool { std.text.lower(text).starts_with(LINK_SCHEME) }
+
+/// Reads a link. Anything about it that isn't expected is refused, because links come from anywhere.
+pub fn parse_deep_link(text: str) -> DeepLink fails { Failure } {
+    let wrong = failure("INVALID_LINK", "Expected cutboard-native://element?document=ABSOLUTE_PATH&id=ID&type=element|group.")
+    let lower = std.text.lower(text)
+    let query = if lower.starts_with("cutboard-native://element?") { text[26..].clone() } else if lower.starts_with("cutboard-native://element/?") { text[27..].clone() } else { fail wrong }
+    if query.contains("#") { fail wrong }
+    let document: Option<str> = .None
+    let id: Option<str> = .None
+    let kind: Option<str> = .None
+    for pair in query.split("&") {
+        let at = pair.find("=") ?? fail wrong
+        let value = ""
+        std.enc.push_percent_decode_form(mut value, pair[at + 1..]) catch { _ => fail wrong }
+        if value == "" || value.contains("\0") { fail wrong }
+        match pair[..at] {
+            "document" if document.is_none() => { document = .Some(move value) }
+            "id" if id.is_none() => { id = .Some(move value) }
+            "type" if kind.is_none() => { kind = .Some(move value) }
+            _ => fail wrong
+        }
+    }
+    let path = document ?? fail wrong
+    if !std.path.is_abs(path) { fail failure("INVALID_LINK", "The document of a link must be an absolute path.") }
+    let word = kind ?? fail wrong
+    if word != "element" && word != "group" { fail wrong }
+    DeepLink { document: move path, id: id ?? fail wrong, is_group: word == "group" }
+}
+
+/// Choosing what the link of an element points to.
+priv struct LinkChoice { source: str, link: Option<str>, targets: Vec<str> }
+
+priv fn no_link_session() -> Failure { failure("NO_LINK_SESSION", "Start with run_action linkToElement, with the element that gets the link selected.") }
+
+/// `linkToElement`: from now on, selecting chooses a target.
+fn Session.start_link(mut s: Session, mut e: editor.Editor, now: f64) fails { Failure } {
+    if s.file.path.is_none() { fail failure("NEEDS_PATH", "Save the drawing before creating a local element link.") }
+    let chosen = targets_of(e, .None, false)?
+    if chosen.len() != 1 { fail invalid("Select one element to give a link.") }
+    let x = e.scene.elements[chosen[0]]
+    let source = x.id.clone()
+    s.link = .Some(LinkChoice { source: source.clone(), link: x.link.clone(), targets: [] })
+    e.state.open_dialog = .Some(.ElementLinkSelector { source_element_id: move source })
+    e.clear_selection()
+    s.settle(mut e, now)
+}
+
+/// A link to what is at these positions, when that is one element or one group.
+fn Session.link_to(s: Session, e: editor.Editor, chosen: [u64]) -> (DeepLink, str) fails { Failure } {
+    let document = s.file.path.clone() ?? fail failure("NEEDS_PATH", "Save the drawing before copying a deep link.")
+    let state = state_selecting(e, chosen)
+    let wrong = failure("INVALID_LINK_TARGET", "Choose one element or elements in the same group.")
+    if chosen.is_empty() { fail wrong }
+    let found = shape.get_link_id_and_type_from_selection(e.scene, chosen, state) ?? fail wrong
+    let link = DeepLink { document: move document, id: found.id.clone(), is_group: found.kind is .Group }
+    let text = link.text()
+    (move link, move text)
+}
+
+fn Session.choose_link_target(mut s: Session, mut e: editor.Editor, ids: [str], mut w: std.json.Writer) fails { Failure } {
+    if s.link.is_none() { fail no_link_session() }
+    let chosen = targets_of(e, .Some(ids.to_vec()), false)?
+    let (link, text) = s.link_to(e, chosen)?
+    if s.link is .Some(choice) {
+        s.link = .Some(LinkChoice { source: choice.source.clone(), link: .Some(text.clone()), targets: ids_at(e, chosen) })
+    }
+    w.key("target")
+    w.begin_object()
+    w.field_str("id", link.id)
+    w.field_str("type", if link.is_group { "group" } else { "element" })
+    w.end_object()
+    w.field_str("link", text)
+}
+
+/// `set_link_url`: the address the link being chosen has, or else that of the selected element.
+fn Session.set_link(mut s: Session, mut e: editor.Editor, link: Option<str>, now: f64, mut w: std.json.Writer) fails { Failure } {
+    if s.link is .Some(choice) {
+        s.link = .Some(LinkChoice { source: choice.source.clone(), link: link.clone(), targets: [] })
+    } else {
+        s.refuse_while_typing(e)?
+        let chosen = targets_of(e, .None, false)?
+        if chosen.len() != 1 { fail invalid("Select one element to give a link.") }
+        write_link(mut e, chosen[0], link)
+        e.store.schedule_capture()
+        s.settle(mut e, now)
+    }
+    w.key("link")
+    if link is .Some(url) { w.str(url) } else { w.null() }
+}
+
+priv fn write_link(mut e: editor.Editor, i: u64, link: Option<str>) {
+    let clean: Option<str> = if link is .Some(url) { .Some(model.normalize_link(url)) } else { .None }
+    if e.scene.elements[i].link == clean { return }
+    e.scene.elements[i].link = move clean
+    e.scene.touch(i)
+}
+
+fn Session.confirm_link(mut s: Session, mut e: editor.Editor, now: f64, mut w: std.json.Writer) fails { Failure } {
+    let choice = std.mem.take(mut s.link) ?? fail no_link_session()
+    let i = find_element(e, choice.source)?
+    let changed = e.scene.elements[i].link != choice.link
+    write_link(mut e, i, choice.link)
+    e.store.schedule_capture()
+    s.close_link(mut e, now)
+    w.field_str("sourceId", choice.source)
+    w.key("link")
+    if choice.link is .Some(url) { w.str(url) } else { w.null() }
+    w.field_bool("changed", changed)
+}
+
+fn Session.close_link(mut s: Session, mut e: editor.Editor, now: f64) {
+    s.link = .None
+    if e.is_linking() { e.state.open_dialog = .None }
+    e.clear_selection()
+    s.settle(mut e, now)
+}
+
+/// Goes to what the link of an element points to when that is in this drawing. Other addresses are only returned.
+fn Session.follow_link(mut s: Session, mut e: editor.Editor, id: str, now: f64, mut w: std.json.Writer) needs { std.sys.Fs } fails { Failure } {
+    let i = find_element(e, id)?
+    let url = model.normalize_link(e.scene.elements[i].link.clone() ?? "")
+    if url == "" { fail failure("NO_LINK", "This element has no link.") }
+    if !s.go_to(mut e, url, now)? {
+        w.field_str("kind", "external")
+        w.field_str("url", url)
+        return
+    }
+    w.field_str("kind", "internal")
+    write_ids(mut w, "ids", e.state.selected_element_ids.items_view())
+    w.field_str("url", url)
+}
+
+/// Shows and selects what a link points to. `false` when the link leads somewhere else than this drawing.
+pub fn Session.go_to(mut s: Session, mut e: editor.Editor, url: str, now: f64) -> bool needs { std.sys.Fs } fails { Failure } {
+    if !is_deep_link(url) { return false }
+    let link = parse_deep_link(url)?
+    let here = s.file.path.clone() ?? return false
+    let there = whole_path(link.document) catch { _ => return false }
+    if here != there { return false }
+    s.refuse_while_typing(e)?
+    let found = e.scene.get_elements_from_id(link.id)
+    if found.is_empty() { fail failure("NOT_FOUND", "The linked element or group no longer exists.") }
+    let ids = [e.scene.elements[k].id.clone() for k in found if e.scene.elements[k].container_id.is_none()]
+    s.finish_interaction(mut e, now)
+    select_ids(mut e, ids)
+    e.set_viewport(editor.SetViewport { target: .Elements(move ids), animation: .None, offsets: e.ui_offsets() })
+    s.settle(mut e, now)
+    true
+}

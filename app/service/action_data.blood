@@ -1,0 +1,104 @@
+/// The values that some of the editor's actions take, as JSON.
+namespace service
+
+priv const ARROWHEADS: [str; 14] = [
+    "arrow", "bar", "circle", "circle_outline", "triangle", "triangle_outline", "diamond", "diamond_outline", "cardinality_one"
+    "cardinality_many", "cardinality_one_or_many", "cardinality_exactly_one", "cardinality_zero_or_one", "cardinality_zero_or_many"
+]
+
+priv fn font_kind() -> Kind { .Code([1, 2, 3, 5, 6, 7, 8, 9, 10]) }
+
+/// What an action takes as `data`, or nothing for one that takes none.
+priv fn action_data(name: editor.ActionName) -> Option<Kind> {
+    match name {
+        .ChangeStrokeColor | .ChangeBackgroundColor => .Some(shape_of([may("color", text())]))
+        .ChangeBucketFillBackgroundColor => .Some(shape_of([need("currentItemBackgroundColor", text())]))
+        .ChangeViewBackgroundColor => .Some(shape_of([need("viewBackgroundColor", text())]))
+        .ChangeFillStyle => .Some(choice(["solid", "hachure", "cross-hatch", "zigzag"]))
+        .ChangeStrokeWidth => .Some(choice(["thin", "medium", "bold"]))
+        .ChangeSloppiness => .Some(number_in(0.0, 2.0))
+        .ChangeFreedrawMode => .Some(choice(["variable", "constant"]))
+        .ChangeStrokeStyle => .Some(choice(["solid", "dashed", "dotted"]))
+        .ChangeOpacity => .Some(number_in(0.0, 100.0))
+        .ChangeFontSize => .Some(number_above(0.0, 10000.0))
+        .ChangeFontFamily => .Some(shape_of([need("currentItemFontFamily", font_kind()), may("currentHoveredFontFamily", nullable(font_kind()))]))
+        .ChangeTextAlign => .Some(choice(["left", "center", "right"]))
+        .ChangeVerticalAlign => .Some(choice(["top", "middle", "bottom"]))
+        .ChangeRoundness => .Some(choice(["round", "sharp"]))
+        .ChangeArrowType => .Some(choice(["sharp", "round", "elbow"]))
+        .ChangeArrowhead => .Some(shape_of([need("position", choice(["start", "end"])), need("type", nullable(choice(ARROWHEADS)))]))
+        .ChangeProjectName => .Some(text())
+        .ChangeExportScale => .Some(number_in(0.1, 10.0))
+        .ChangeExportFileType => .Some(choice(["png", "svg"]))
+        .ChangeExportBackground | .ChangeExportEmbedScene | .ExportWithDarkMode => .Some(flag())
+        .ToggleTheme => .Some(choice(["light", "dark"]))
+        _ => .None
+    }
+}
+
+/// Switching the theme works without being told which.
+priv fn action_needs_data(name: editor.ActionName) -> bool { !(name is .ToggleTheme) && action_data(name).is_some() }
+
+/// The action with its value, which is checked here.
+priv fn action_with(name: editor.ActionName, data: Option<std.json.Value>) -> editor.Action fails { Failure } {
+    let .Some(kind) = action_data(name) else {
+        if data is .Some(v) { if !v.is_null() { fail invalid("Action ${name.id()} takes no data.") } }
+        return .Do(name)
+    }
+    let .Some(v) = data else {
+        if action_needs_data(name) { fail invalid("Action ${name.id()} needs data.") }
+        return if name is .ToggleTheme { .ToggleTheme(.None) } else { .Do(name) }
+    }
+    kind.check(v) catch {
+        Misfit { path, what } => fail invalid(if path == "" { "data $what." } else if path.starts_with("[") { "data$path $what." } else { "data.$path $what." })
+    }
+    let word = v.as_str() ?? ""
+    let n = v.as_f64() ?? 0.0
+    let on = v.as_bool() ?? false
+    let wrong = invalid("data is not a value ${name.id()} takes.")
+    match name {
+        .ChangeStrokeColor => .ChangeStrokeColor(editor.ColorChange { color: text_if(v, "color") })
+        .ChangeBackgroundColor => .ChangeBackgroundColor(editor.ColorChange { color: text_if(v, "color") })
+        .ChangeBucketFillBackgroundColor => .ChangeBucketFillBackgroundColor { color: text_of_field(v, "currentItemBackgroundColor") }
+        .ChangeViewBackgroundColor => .ChangeViewBackgroundColor(editor.ColorChange { color: text_if(v, "viewBackgroundColor") })
+        .ChangeFillStyle => .ChangeFillStyle(model.FillStyle.parse(word) ?? fail wrong)
+        .ChangeStrokeWidth => .ChangeStrokeWidth(model.StrokeWidthKey.parse(word) ?? fail wrong)
+        .ChangeSloppiness => .ChangeSloppiness(n)
+        .ChangeFreedrawMode => .ChangeFreedrawMode(if word == "constant" { .Constant } else { .Variable })
+        .ChangeStrokeStyle => .ChangeStrokeStyle(model.StrokeStyle.parse(word) ?? fail wrong)
+        .ChangeOpacity => .ChangeOpacity(n)
+        .ChangeFontSize => .ChangeFontSize(n)
+        .ChangeFontFamily => {
+            let hovered = number_if(v, "currentHoveredFontFamily")
+            .ChangeFontFamily(editor.FontFamilyChange {
+                family: .Some(.BuiltIn(number_of(v, "currentItemFontFamily").to_u32()))
+                hovered: if hovered is .Some(id) { .Some(.BuiltIn(id.to_u32())) } else { .None }
+            })
+        }
+        .ChangeTextAlign => .ChangeTextAlign(model.TextAlign.parse(word) ?? fail wrong)
+        .ChangeVerticalAlign => .ChangeVerticalAlign(model.VerticalAlign.parse(word) ?? fail wrong)
+        .ChangeRoundness => .ChangeRoundness(if word == "sharp" { .Sharp } else { .Round })
+        .ChangeArrowType => .ChangeArrowType(model.ArrowType.parse(word) ?? fail wrong)
+        .ChangeArrowhead => .ChangeArrowhead {
+            end: if text_of_field(v, "position") == "start" { .Start } else { .End }
+            arrowhead: model.Arrowhead.parse(text_of_field(v, "type"))
+        }
+        .ChangeProjectName => .ChangeProjectName { name: word }
+        .ChangeExportScale => .ChangeExportScale(n)
+        .ChangeExportFileType => .ChangeExportFileType(if word == "svg" { .Svg } else { .Png })
+        .ChangeExportBackground => .ChangeExportBackground(on)
+        .ChangeExportEmbedScene => .ChangeExportEmbedScene(on)
+        .ExportWithDarkMode => .ExportWithDarkMode(on)
+        .ToggleTheme => .ToggleTheme(.Some(if word == "dark" { .Dark } else { .Light }))
+        _ => .Do(name)
+    }
+}
+
+/// Actions that this package carries out by itself, whether or not the editor does.
+priv fn has_own_command(name: editor.ActionName) -> bool {
+    match name {
+        .Undo | .Redo | .Copy | .Cut | .Paste | .CopyText | .CopyAsSvg | .CopyAsPng | .CopyElementLink
+            | .SaveToActiveFile | .SaveFileToDisk | .LoadScene | .AddToLibrary => true
+        _ => false
+    }
+}
