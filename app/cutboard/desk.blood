@@ -140,14 +140,14 @@ pub fn Desk.turn(mut d: Desk, mut app: platform.App, door: service.Door, move fi
     if d.show(mut app)? { .Frame } else { .Wait }
 }
 
-priv fn Desk.answer_eye_dropper(mut d: Desk, mut app: platform.App) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } {
+priv fn Desk.answer_eye_dropper(mut d: Desk, mut app: platform.App) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
     let at = d.chrome.wants_pixel() ?? return
     let color = d.view.color_at(at) ?? return
     let asked = d.chrome.give_pixel(mut d.editor, color, d.time.now())
     for request in move asked { d.fulfil(mut app, move request) }
 }
 
-pub fn Desk.close(move d: Desk) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } {
+pub fn Desk.close(move d: Desk) needs { std.sys.Fs, platform.Sdl, web.Native } {
     d.settings.keep(d.current_settings())
     let now = d.time.now()
     let Desk { window, editor, chrome, host, pages, .. } = move d
@@ -162,7 +162,7 @@ pub fn Desk.close(move d: Desk) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, s
 priv fn Desk.set_time_zone(mut d: Desk) needs { std.sys.Clock } { d.editor.ui.utc_offset = (std.sys.Clock.zone_offset(std.sys.Clock.wall()) catch { _ => 0 }).to_f64() }
 
 /// Tells the editor how large the window is.
-pub fn Desk.fit_window(mut d: Desk, mut app: platform.App) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } fails { platform.Error } {
+pub fn Desk.fit_window(mut d: Desk, mut app: platform.App) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } fails { platform.Error } {
     let size = d.window.metrics()
     if d.window.state() is .Normal { d.size = geo.Size { width: size.width, height: size.height } }
     d.view.fit(mut d.window, size)?
@@ -172,7 +172,7 @@ pub fn Desk.fit_window(mut d: Desk, mut app: platform.App) needs { std.sys.Fs, s
     d.arrive_again()
 }
 
-pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Event) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } fails { platform.Error } {
+pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Event) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } fails { platform.Error } {
     if d.pages.handle(mut app, mut d.window, event, d.time.now())? {
         // The pointer is no longer over the interface.
         if event is .Pointer(_) { d.send(mut app, .PointerLeave) }
@@ -217,7 +217,8 @@ pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Even
         .DragOver { x, y, .. } => d.send(mut app, .DragOver { x, y })
         .DragLeave { .. } => d.send(mut app, .DragLeave)
         .Drop(drop) => d.on_drop(mut app, move drop)
-        .OpenFile { path } => d.jobs.push(.Open { path })
+        // macOS hands links over like files.
+        .OpenFile { path } => if service.is_library_link(path) { d.fetch_library(path) } else { d.jobs.push(.Open { path }) }
         .Theme(theme) => {
             d.chrome.parts.is_system_dark = theme is .Dark
             d.chrome.invalidate()
@@ -228,7 +229,7 @@ pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Even
     }
 }
 
-pub fn Desk.send(mut d: Desk, mut app: platform.App, move event: editor.Event) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } {
+pub fn Desk.send(mut d: Desk, mut app: platform.App, move event: editor.Event) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
     if d.editor.waits_for_fonts(event) || !d.held.is_empty() {
         d.held.push(move event)
         return
@@ -237,14 +238,14 @@ pub fn Desk.send(mut d: Desk, mut app: platform.App, move event: editor.Event) n
     for request in move asked { d.fulfil(mut app, move request) }
 }
 
-pub fn Desk.run(mut d: Desk, mut app: platform.App, move action: editor.Action) -> editor.Outcome needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } {
+pub fn Desk.run(mut d: Desk, mut app: platform.App, move action: editor.Action) -> editor.Outcome needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
     let (outcome, asked) = d.editor.run(move action, .Ui, d.time.now())
     d.chrome.invalidate()
     for request in move asked { d.fulfil(mut app, move request) }
     outcome
 }
 
-pub fn Desk.tick(mut d: Desk, mut app: platform.App) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } {
+pub fn Desk.tick(mut d: Desk, mut app: platform.App) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
     let before = d.active_page()
     let asked = d.editor.tick(d.time.now())
     // The first click on a page also starts or stops its video. It becomes active after a delay, by the clock.
@@ -271,6 +272,7 @@ priv fn Desk.serve_pages(mut d: Desk) needs { platform.Sdl, web.Native } {
 pub fn Desk.show(mut d: Desk, mut app: platform.App) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } fails { platform.Error } {
     // What fell due during a slow frame gets no timer of its own any more.
     if d.editor.is_animating() || (d.editor.next_deadline() ?? std.f64.INFINITY) <= d.time.now() { d.tick(mut app) }
+    d.name_window()
     let asked = d.chrome.frame(mut d.editor, d.time.now())
     for request in move asked { d.fulfil(mut app, move request) }
     d.follow_pages(app)
@@ -278,7 +280,6 @@ pub fn Desk.show(mut d: Desk, mut app: platform.App) -> bool needs { std.sys.Fs,
     let cursor = if d.chrome.cursor() is .Some(c) { interface_cursor(c) } else if d.pages.cursor() is .Some(c) { c } else { d.cursors.get(mut app, d.cursor, d.window.metrics().scale, mut d.editor.fonts) }
     if cursor != app.current_cursor() { app.set_cursor(cursor) }
     d.follow_caret(mut app)
-    d.name_window()
     app.clear_timer(NEXT_FRAME)
     if d.editor.is_animating() { return true }
     let due = std.f64.INFINITY

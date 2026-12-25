@@ -1,11 +1,13 @@
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, delimiter, join } from "node:path";
 
 /** Existing local layout host used by Mermaid import and browser reference tests. */
 export function chromiumExecutable(): string | null {
-  return Bun.which("chromium") ?? Bun.which("chromium-browser") ?? Bun.which("google-chrome");
+  const folders = (process.env.PATH ?? "").split(delimiter);
+  return ["chromium", "chromium-browser", "google-chrome"].flatMap(name => folders.map(folder => join(folder, name))).find(existsSync) ?? null;
 }
 
 export async function chromiumScratchDirectory(executable: string, prefix: string) {

@@ -22,7 +22,7 @@ fn open_recorded(c: std.json.Cursor) -> Editor needs { std.sys.Fs } fails { std.
     text.x = 300.0
     text.y = 260.0
     if width > 0.0 { text.width = width }
-    let elements = [move text]
+    let elements: Vec<model.Element> = [move text]
     if box > 0.0 {
         let around = model.Element { id: "box", ty: .Rectangle, x: 300.0, y: 200.0, width: box, height: 180.0, index: .Some("a0") }
         around.bound_elements = .Some([model.BoundElement { ty: .Text, id: "text" }])
@@ -69,7 +69,11 @@ fn play_step(mut e: Editor, mut clipboard: CopiedText, step: std.json.Cursor) fa
             clipboard.text = step.index(1)?.as_str()?
             play_key(mut e, mut clipboard, "ctrl+v")
         }
-        "select" => e.text_editor.select(step.index(1)?.as_f64()?.to_u64(), step.index(2)?.as_f64()?.to_u64())
+        "select" => {
+            let head = step.index(2)?.as_f64()?.to_u64()
+            e.text_editor.field.go(step.index(1)?.as_f64()?.to_u64(), false)
+            e.text_editor.field.go(head, true)
+        }
         "compose" => {
             let text = step.index(1)?.as_str()?
             let cursor = step.index(2)?.as_f64()?
@@ -104,7 +108,7 @@ fn state_of(e: Editor) -> str {
 }
 
 /// Replays the recorded cases whose names have `kind` in them.
-fn check_recorded(kind: str) fails { std.sys.IoError, std.json.Bad } {
+fn check_recorded(kind: str) fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     provide { std.sys.SystemFs } {
         let source = std.sys.Fs.read_text("app/editor/fixtures/text_area.json")?
         let cases = std.json.Cursor.new(source)
@@ -126,8 +130,10 @@ fn check_recorded(kind: str) fails { std.sys.IoError, std.json.Bad } {
                 let .Ok(said) = try row.index(1) else { continue }
                 let text = said.as_str()?
                 steps_seen += 1
-                let want = with_marks(text, row.index(2)?.as_f64()?.to_u64(), row.index(3)?.as_f64()?.to_u64())
-                let now = state_of(e)
+                let anchor = row.index(2)?.as_f64()?
+                let is_only_text = anchor < 0.0
+                let want = if is_only_text { text } else { with_marks(text, anchor.to_u64(), row.index(3)?.as_f64()?.to_u64()) }
+                let now = if is_only_text { e.text_editor.field.shown().0 } else { state_of(e) }
                 let i = e.find(.Some("text")) ?? 0
                 let shown = (try row.index(4)?.as_str()).ok() ?? text
                 let width = row.index(5)?.as_f64()?

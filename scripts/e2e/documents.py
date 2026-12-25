@@ -5,6 +5,7 @@
 Runs on a private desktop (see desktop.py). Says what each step came to, and fails when any did.
 """
 
+import hashlib
 import json
 import signal
 import sys
@@ -88,11 +89,15 @@ def named(d, start):
 
 
 def closing(d, start):
-    """Cancel, don't save and save, when there is unsaved work."""
+    """Cancel, don't save and save, when there is unsaved work, which the menu button has a dot for."""
     path = write(d.home / "work here/plan.excalidraw", box("a"))
     s = start(path)
     s.path = path
+    has_dot = lambda: d.pixel(45, 23) == (105, 101, 219)
+    d.wait_for(lambda: d.pixel(30, 23) != (255, 255, 255), "menu button")
+    assert not has_dot()
     draw(s)
+    d.wait_for(has_dot, "dot for unsaved work")
     d.wait_for(lambda: d.title() == "plan.excalidraw (unsaved) - Cutboard", "unsaved title")
     close(d)
     s.wait_for_question()
@@ -332,6 +337,31 @@ def old_drawings(d, start):
     assert first["id"] == "old" and second["strokeColor"] == "#e03131", (first["id"], second["strokeColor"])
 
 
+def old_unsaved_work(d, start):
+    """What the Cutboard before this one kept of a drawing that wasn't saved comes back, and its copy stays as it was."""
+    path = write(d.home / "plan.excalidraw", box("saved"))
+    name = lambda data: hashlib.sha256(data).hexdigest()
+    journal = d.home / "state/cutboard-native/recovery" / f"{name(str(path).encode())}.json"
+    journal.parent.mkdir(parents=True)
+    document = json.loads(path.read_text())
+    document["elements"].append(box("unsaved", 300))
+    disk = name(path.read_bytes())
+    journal.write_text(json.dumps({"version": 1, "filePath": str(path), "diskHash": disk, "savedHash": disk, "document": document, "updatedAt": 1}))
+    before = journal.read_bytes()
+    s = start(path)
+    s.path = path
+    d.wait_for(lambda: d.title() == "plan.excalidraw (unsaved) - Cutboard", "unsaved work of the old version")
+    s.shot("old-unsaved-work")
+    assert ids(path) == ["saved"]
+    assert [e["id"] for e in s.save()] == ["saved", "unsaved"]
+    assert journal.read_bytes() == before
+    assert s.quit() == 0
+    # It was brought over once: saving is not undone by the next start.
+    s = start(path)
+    assert d.title() == "plan.excalidraw - Cutboard", d.title()
+    assert s.quit() == 0
+
+
 def no_permission(d, start):
     """A file that can't be written: says so, keeps the work, and the file."""
     path = write(d.home / "locked/plan.excalidraw", box("a"))
@@ -387,13 +417,24 @@ def library(d, start):
     d.wait_for(lambda: kept.exists() and len(json.loads(kept.read_text())["libraryItems"]) == 1, "item in the library")
 
 
+def library_link(d, start):
+    """A link of the libraries website goes to the open window. One that names another website is refused, unfetched."""
+    s = start(write(d.home / "one.excalidraw", box("only")))
+    cli(d, s.program.args[0], "cutboard-native://library#addLibrary=https%3A%2F%2Fexample.com%2Fa.excalidrawlib&token=t")
+    s.wait_for_question()
+    s.shot("library-link-refused")
+    s.hands.key("Escape")
+    s.wait_for_question(False)
+    assert not (d.home / "data/cutboard/library.excalidrawlib").exists()
+
+
 def main():
     steps = Steps(__doc__)
     for name, do in [
         ("untitled keeps itself", keeps_itself), ("naming the untitled one", named), ("closing", closing), ("recovers", recovers),
         ("quits while saving", quits_while_saving), ("ended by the system", ended_by_system), ("conflict", conflict), ("changed outside", changed_outside), ("two windows", two_windows),
-        ("opens another", opens_other), ("commands", commands), ("agent without variables", agent_without_variables), ("centred", centred), ("links", links), ("settings", settings), ("old drawings", old_drawings),
-        ("no permission", no_permission), ("unreadable", unreadable), ("picture with a scene", picture_with_scene), ("library", library),
+        ("opens another", opens_other), ("commands", commands), ("agent without variables", agent_without_variables), ("centred", centred), ("links", links), ("settings", settings), ("old drawings", old_drawings), ("unsaved work of the old version", old_unsaved_work),
+        ("no permission", no_permission), ("unreadable", unreadable), ("picture with a scene", picture_with_scene), ("library", library), ("link of a library", library_link),
     ]:
         steps.run(name, do)
     steps.end()

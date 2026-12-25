@@ -32,7 +32,7 @@ Everything below `platform` is pure: no FFI, no clock, no randomness, no files. 
 
 ## Port rules
 
-- Numbers are `f64`, as in JavaScript. Use `geo.js` for `Math.round`, `Math.max`, `Math.min` and `Math.sign`, which differ from Blood's.
+- Numbers are `f64`, as in JavaScript. Use `geo.js` for `Math.round`, `Math.max`, `Math.min`, `Math.sign`, `Math.hypot` and all trigonometry, which differ from Blood's, and `std.f64.pow(x, 3.0)` for `x ** 3`, which is not `x * x * x`.
 - Keep upstream's constants, branch order and tie-breaking. Name functions after upstream's in snake_case so the two can be read side by side. Mention the upstream file once at the top of each Blood file.
 - `Element` is a flat struct because `match` copies enum payloads. Read `e.points`, `e.container_id` and so on directly, after checking `e.ty`.
 - Pass `Scene` or `[Element]` slices as read borrows. Mutating code takes `mut Scene`, changes `scene.elements[i]` in place and bumps versions through `Scene.touch`-style helpers in `model`.
@@ -169,6 +169,7 @@ To record, set `EXCALIDRAW_APP` to a copy of upstream with its dependencies inst
 - **Fonts.** A call waits for its fonts as an event of the editor does. `Session.look_for_fonts` goes through the parameters and, when the drawing changed, its texts. A window keeps the call in `Host.waiting`; without a window `Session.load_fonts` searches before the call goes on.
 - **`Door`** is the socket. `Door.work` runs in its own fork and only moves lines, so a slow client never holds up drawing. `Host.turn` takes what arrived and answers. One JSON object per line: `{"id":1,"method":"get_scene","params":{}}`. Linux and macOS use a Unix socket (0600, in a folder that is 0700). Windows uses a port on the loopback address whose first line must be a secret, so no web page gets an answer.
 - **Files.** `places.blood` says where everything is; `CUTBOARD_HOME` moves it all, for tests. Locks and sockets are in a folder that only depends on `HOME`, so that an MCP server started without the variables of the desktop still finds the window. The untitled drawing saves itself. For other drawings a copy of unsaved work is kept, and comes back at the next start. Saving never writes over what something else wrote to the file. What is saved by itself while a window is open is written beside the file by a worker, and the window only moves it into place (`Draft`), so that drawing never waits for the disk. The first start copies what the version before this one kept, and leaves the originals alone.
+- **Links.** The installed program answers `cutboard-native:` links. One to an element shows it in its drawing. One from the libraries website goes to the window that was used last, which gets the library, from the addresses that upstream allows, and asks before adding it.
 
 `app/service_dev` is the same program without a window, for trying things and for `processes.test.ts`, which starts real processes and uses the official MCP client. Its `stand_in` shows all that a window has to do for the service.
 
@@ -200,6 +201,13 @@ state.is_menu_open = ui.menu(state.is_menu_open, anchor, name: "Main menu") { ui
 ## Oracle
 
 `bun --tsconfig-override=oracle/tsconfig.json oracle/<suite>.ts` writes `app/<package>/fixtures/<suite>.json` through `oracle/fixture.ts`. Use its seeded `rng`; cover ordinary cases, edge cases, and a few hundred random ones. Keep each fixture under about 1 MB. Compare floats with a relative tolerance of 1e-9 unless upstream's result is exact, and say why when a looser one is needed.
+
+The last digit of `Math.sin` and its like is the engine's own, and a number a digit off can turn a corner or a bound arrow another way. Chrome is the reference: since V8 15.1 its `sin`, `cos` and `tan` are the nearest doubles, which `app/geo/trig.blood` computes too. Node 26 and older, and Bun, give other digits. So record whatever depends on angles, lengths or curves with Node 27 or later:
+
+- `CUTBOARD_NODE=<node 27> bun --tsconfig-override=oracle/tsconfig.json oracle/v8.ts geo shape` runs those suites in it.
+- For `oracle/editor/run.ts`, put the folder of Node 27 first in `PATH`.
+
+Do not write `sort(() => r.next() - 0.5)` in a suite: engines sort differently, so the cases would too. Use `r.shuffle`.
 
 ## Commands
 

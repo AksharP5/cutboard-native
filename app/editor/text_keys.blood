@@ -90,13 +90,7 @@ priv fn text_changed(mut e: Editor) {
 /// Text typed or committed by an input method.
 pub fn text_editor_input(mut e: Editor, text: str) {
     if !e.text_editor.is_open { return }
-    e.text_editor.field.preedit = .None
-    let words = plain_text(text)
-    if words == "" {
-        text_changed(mut e)
-        return
-    }
-    e.text_editor.field.insert(words, .Type)
+    e.text_editor.field.write(plain_text(text))
     text_changed(mut e)
 }
 
@@ -130,8 +124,9 @@ pub fn text_editor_focus(mut e: Editor, gained: bool) {
 
 /// What is being composed becomes text, as when the text area loses the keyboard.
 priv fn keep_composition(mut e: Editor) {
-    let .Some(p) = std.mem.take(mut e.text_editor.field.preedit) else { return }
-    e.text_editor.field.insert(p.text, .Type)
+    let .Some(p) = e.text_editor.field.preedit else { return }
+    let text = p.text.clone()
+    e.text_editor.field.write(text)
     text_changed(mut e)
 }
 
@@ -235,29 +230,29 @@ priv fn indent(mut f: widget.Field) {
     f.remember(.None)
     for at in starts { f.text = "${f.text[0..at]}${TAB}${f.text[at..]}" }
     set_range(mut f, from + TAB.len(), to + TAB.len() * starts.len(), is_backward)
-    f.has_changed = true
+    f.note_edit()
 }
 
 /// Takes up to four spaces off the start of each line.
 priv fn outdent(mut f: widget.Field) {
     let (from, to) = f.range()
     let is_backward = f.head < f.anchor
-    f.remember(.None)
-    // The first line that lost some, and how many did.
+    // The first line that loses some, and how many do.
     let first: Option<u64> = .None
     let count: u64 = 0
     for at in selected_line_starts(f) {
         let spaces: u64 = 0
         while spaces < TAB.len() && at + spaces < f.text.len() && f.text.byte(at + spaces) == ' ' { spaces += 1 }
         if spaces == 0 { continue }
+        if count == 0 { f.remember(.None) }
         f.text = "${f.text[0..at]}${f.text[at + spaces..]}"
         first = .Some(at)
         count += 1
     }
-    f.has_changed = true
     let .Some(line) = first else { return }
     let start = if from > line { std.num.max(from.saturating_sub(TAB.len()), line) } else { from }
     set_range(mut f, start, std.num.max(start, to.saturating_sub(TAB.len() * count)), is_backward)
+    f.note_edit()
 }
 
 priv fn set_range(mut f: widget.Field, from: u64, to: u64, is_backward: bool) {

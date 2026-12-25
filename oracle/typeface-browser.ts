@@ -1,6 +1,8 @@
+import { execFile } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { promisify } from "node:util";
 import { chromiumExecutable, onlyFonts } from "./chromium";
 import { FONT_FAMILY } from "@excalidraw/common";
 import { CascadiaFontFaces } from "@excalidraw/excalidraw/fonts/Cascadia/index";
@@ -60,10 +62,9 @@ const faces = ${JSON.stringify(faces)};
   document.title = "done";
 })().catch(e => { out.textContent = JSON.stringify({ error: String(e.stack) }); });
 </script>`);
-    const process = Bun.spawn([executable, "--headless=new", "--enable-blink-features=ExtendedTextMetrics", "--no-sandbox", "--disable-gpu", "--allow-file-access-from-files",
+    const { stdout: dom } = await promisify(execFile)(executable, ["--headless=new", "--enable-blink-features=ExtendedTextMetrics", "--no-sandbox", "--disable-gpu", "--allow-file-access-from-files",
       "--force-device-scale-factor=2", `--user-data-dir=${join(directory, "profile")}`, "--virtual-time-budget=60000", "--dump-dom", ...flags,
-      `file://${join(directory, "page.html")}`], { stdout: "pipe", stderr: "ignore", env: { ...Bun.env, ...onlyFonts(directory, systemFonts) } });
-    const dom = await new Response(process.stdout).text();
+      `file://${join(directory, "page.html")}`], { maxBuffer: 2 ** 30, env: { ...process.env, ...onlyFonts(directory, systemFonts) } });
     const text = dom.match(/<pre id="out">([\s\S]*?)<\/pre>/)?.[1]?.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&nbsp;", "\u00a0").replaceAll("&amp;", "&");
     if (!text) throw new Error(`Chromium returned no result: ${dom.slice(0, 500)}`);
     const result = JSON.parse(text);

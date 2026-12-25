@@ -62,7 +62,7 @@ const alt = 1, ctrl = 2, shift = 8;
 const codes: Record<string, number> = { ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Home: 36, End: 35, PageUp: 33, PageDown: 34, Backspace: 8, Delete: 46, Enter: 13, Tab: 9, Insert: 45, " ": 32 };
 type Step = ["key", string] | ["type", string] | ["down" | "move" | "up", number, number, number, string] | ["compose", string, number] | ["paste", string] | ["select", number, number];
 
-async function play({ send, evaluate }: Page, step: Step) {
+export async function play({ send, evaluate }: Page, step: Step) {
   const [kind, ...rest] = step as [string, ...any[]];
   const press = async (combination: string) => {
     const key = combination.replace(/^((ctrl|alt|shift)\+)*/, ""), held = combination.slice(0, combination.length - key.length);
@@ -74,6 +74,7 @@ async function play({ send, evaluate }: Page, step: Step) {
     await send("Input.dispatchKeyEvent", { type: "keyUp", ...event });
   };
   if (kind === "key" || kind === "type") await press(rest[0]);
+  if (kind === "select") await evaluate(`area().setSelectionRange(...[${rest}].map(units))`);
   if (kind === "paste") { await evaluate(`navigator.clipboard.writeText(${JSON.stringify(rest[0])})`); await press("ctrl+v"); }
   if (kind === "paste" || /ctrl\+[vx]$/.test(rest[0])) await Bun.sleep(30);
   if (kind === "compose") {
@@ -87,7 +88,7 @@ async function play({ send, evaluate }: Page, step: Step) {
   }
 }
 
-const pasted = ["pasted", "two\nlines", "a\tb", "CR\r\nLF", " ", "שלום", "👍"];
+const pasted = ["pasted", "two\nlines", "CR\r\nLF", " ", "שלום", "👍"];
 async function record(page: Page, seed: number, { name, ...c }: TextCase, kind: string, count: number) {
   const r = rng(seed), { send, evaluate } = page, steps: unknown[] = [];
   await evaluate(`open(${JSON.stringify({ name, ...c })})`);
@@ -97,12 +98,12 @@ async function record(page: Page, seed: number, { name, ...c }: TextCase, kind: 
     await evaluate(`document.querySelector(".excalidraw").focus()`);
     await play(page, ["key", "Enter"]);
   }
-  const take = async (step: Step) => {
+  const take = async (step: Step, onlyText = false) => {
     await play(page, step);
     const { isOver, text, shown, scene, anchor, head, width, scroll } = await evaluate("frame().then(read)");
     if (isOver) throw new Error(`${name} ${kind} ${seed} ended at ${JSON.stringify(step)} after ${JSON.stringify(steps)}`);
     if (scene !== text) throw new Error(`${name}: the scene has another text after ${JSON.stringify(step)}`);
-    steps.push([step, text, anchor, head, shown === text ? 0 : shown, Math.round(width * 1000) / 1000, ...(scroll[0] || scroll[1] ? [scroll] : [])]);
+    steps.push([step, text, onlyText ? -1 : anchor, head, shown === text ? 0 : shown, Math.round(width * 1000) / 1000, ...(scroll[0] || scroll[1] ? [scroll] : [])]);
   };
   const point = async (): Promise<[number, number]> => ((await evaluate(`at(${r.range(0.01, 0.99)}, ${r.range(0.02, 0.98)})`)) as number[]).map(v => Math.round(v * 10) / 10) as [number, number];
   const move = () => {
@@ -130,7 +131,7 @@ async function record(page: Page, seed: number, { name, ...c }: TextCase, kind: 
   if (kind === "keys" || kind === "mouse") { const at = r.int(0, c.text.length); await evaluate(`{ const all = [...new Intl.Segmenter().segment(area().value)].map(s => s.index), at = all.findLast(i => i <= ${at}); area().setSelectionRange(at, at) }`); steps.push([["select", ...(await evaluate("(({ anchor, head }) => [anchor, head])(read())") as [number, number])]]); }
   for (let n = 0; n < count; n++) {
     const roll = r.next();
-    if (kind === "keys") await take(roll < 0.85 ? ["key", move()] : roll < 0.9 ? ["type", r.pick(["x", " ", "Enter"])] : roll < 0.97 ? ["key", r.pick(["Backspace", "Delete", "ctrl+Backspace", "ctrl+Delete"])] : ["key", "ctrl+a"]);
+    if (kind === "keys") await take(roll < 0.85 ? ["key", move()] : roll < 0.9 ? ["type", r.pick(["x", " ", "Enter"])] : roll < 0.97 ? ["key", r.pick(["Backspace", "Delete", "ctrl+Backspace", "ctrl+Delete"])] : r.pick<Step>([["key", "ctrl+a"], ["key", "Tab"], ["key", "shift+Tab"], ["paste", "a\tb"]]));
     if (kind === "mouse") { if (roll < 0.8) await mouse(); else await take(["key", move()]); }
     if (kind === "undo") {
       if (roll < 0.3) for (let k = r.int(1, 3); k > 0; k--) await take(["type", r.pick(["a", "b", "c", " ", "Enter"])]);
@@ -138,7 +139,6 @@ async function record(page: Page, seed: number, { name, ...c }: TextCase, kind: 
       else if (roll < 0.52) await take(["key", move()]);
       else if (roll < 0.58) await take(["paste", r.pick(pasted)]);
       else if (roll < 0.62) await take(["key", r.pick(["ctrl+x", "ctrl+c", "ctrl+v"])]);
-      else if (roll < 0.66) await take(["key", r.pick(["Tab", "shift+Tab"])]);
       else if (roll < 0.7) { const [x, y] = await point(); await take(["down", x, y, 1, ""]); await take(["up", x, y, 1, ""]); }
       else await take(["key", r.pick(["ctrl+z", "ctrl+z", "ctrl+z", "ctrl+shift+Z", "ctrl+y"])]);
     }
@@ -149,7 +149,12 @@ async function record(page: Page, seed: number, { name, ...c }: TextCase, kind: 
         await take(["compose", whole, r.int(0, whole.length)]);
         await take(["compose", r.next() < 0.3 ? "" : whole, r.next() < 0.5 ? 0 : -1]);
         if ((steps.at(-1) as any)[0][2] === 0 && (steps.at(-1) as any)[0][1]) await take(["compose", whole, -1]);
-      } else await take(roll < 0.8 ? ["key", r.pick(["ctrl+z", "ctrl+z", "ctrl+shift+Z"])] : roll < 0.9 ? ["type", "a"] : ["key", move()]);
+      } else if (roll < 0.8) {
+        // Undoing a composition, Chromium selects as much of the text after it. Nobody can want that: only the text is compared.
+        await take(["key", r.pick(["ctrl+z", "ctrl+z", "ctrl+shift+Z"])], true);
+        const { anchor, head } = await evaluate("read()");
+        await take(["select", Math.min(anchor, head), Math.min(anchor, head)]);
+      } else await take(roll < 0.9 ? ["type", "a"] : ["key", move()]);
     }
   }
   return { name: `${name} ${kind} ${seed}`, ...c, steps };
@@ -158,9 +163,9 @@ async function record(page: Page, seed: number, { name, ...c }: TextCase, kind: 
 if (import.meta.main) {
   const plan = Object.entries(texts).flatMap(([name, c], t) => ["keys", "keys", "mouse", "undo", "undo", "compose"].map((kind, n) => ({ c: { name, ...c }, kind, seed: t * 100 + n + 1 })))
     .filter(({ c, kind, seed }) => new RegExp(process.argv[2] ?? "").test(`${c.name} ${kind} ${seed}`));
-  const parts = await withApp(2, async (page, part) => {
+  const parts = await withApp(3, async (page, part) => {
     const out = [];
-    for (const [n, { c, kind, seed }] of plan.entries()) if (n % 2 === part) {
+    for (const [n, { c, kind, seed }] of plan.entries()) if (n % 3 === part) {
       out.push([n, await record(page, seed, c, kind, kind === "keys" ? 40 : 24)] as const);
       console.error(`${c.name} ${kind} ${seed}`);
     }

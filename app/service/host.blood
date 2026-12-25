@@ -22,6 +22,8 @@ pub linear struct Host {
 pub enum Wish {
     /// Come to the front. `token` is that of the program that asked (`XDG_ACTIVATION_TOKEN`).
     Raise { token: Option<str> }
+    /// Add the library that this link is about (`is_library_link`).
+    AddLibrary { link: str }
 }
 
 /// A client that wants to hear about changes, and what it knows.
@@ -45,7 +47,7 @@ pub fn Host.new(places: Places, font_path: str, pid: u64, address: str, is_windo
 /// Shows another drawing, or without a path the untitled one. What was open is saved or kept first. Fails `BUSY` when
 /// another window has it: `raise_other` brings that one to the front.
 pub fn Host.show(mut h: Host, mut e: editor.Editor, path: Option<str>, now: f64)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock } fails { Failure }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks } fails { Failure }
 {
     let wanted = whole_path(path.clone() ?? h.session.places.untitled()) catch { why => fail failure("UNREADABLE", "$why") }
     if h.path == .Some(wanted.clone()) { return }
@@ -192,7 +194,9 @@ fn Host.answer(mut h: Host, mut e: editor.Editor, client: u64, method: str, move
         }
         "raise" => {
             if !h.is_window { fail failure("NO_WINDOW", "This Cutboard has no window.") }
-            if text_if(params, "link") is .Some(url) { let _ = h.session.go_to(mut e, url, now)? }
+            if text_if(params, "link") is .Some(url) {
+                if is_library_link(url) { h.wishes.push(.AddLibrary { link: url }) } else { let _ = h.session.go_to(mut e, url, now)? }
+            }
             h.wishes.push(.Raise { token: text_if(params, "token") })
             "{\"raised\":true}"
         }

@@ -39,7 +39,7 @@ fn Desk.arrive_again(mut d: Desk) needs { std.sys.Fs, platform.Sdl } {
 }
 
 /// Shows a drawing instead of the one that is there, or without a path the untitled one. Says why when it can't.
-fn Desk.show_drawing(mut d: Desk, path: Option<str>) -> Shown needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } {
+fn Desk.show_drawing(mut d: Desk, path: Option<str>) -> Shown needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
     let shown = try d.host.show(mut d.editor, path, d.time.now())
     if shown is .Err(why) {
         if why.code == "BUSY" && service.raise_other(d.host.session.places, path, .None) { return .Elsewhere }
@@ -69,7 +69,7 @@ priv fn Desk.tell_about_import(mut d: Desk) {
 }
 
 /// Opens another drawing in this window, after asking about unsaved work.
-fn Desk.open_drawing(mut d: Desk, path: str) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } {
+fn Desk.open_drawing(mut d: Desk, path: str) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
     let wanted = (try service.whole_path(path)).ok() ?? path
     let is_given_up = std.mem.take(mut d.given_up) == .Some(d.drawing)
     if d.host.session.file.path == .Some(wanted.clone()) { return d.window.raise() }
@@ -77,7 +77,7 @@ fn Desk.open_drawing(mut d: Desk, path: str) needs { std.sys.Fs, std.sys.Net, st
 }
 
 /// Goes on with `plan` once nothing can get lost.
-fn Desk.leave_for(mut d: Desk, move plan: Plan) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } {
+fn Desk.leave_for(mut d: Desk, move plan: Plan) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
     if d.asking.is_some() { return }
     if !d.host.has_unsaved_work(mut d.editor, d.time.now()) { return d.go_on(move plan, false) }
     d.chrome.ask(.Unsaved { name: d.drawing_name() })
@@ -85,7 +85,7 @@ fn Desk.leave_for(mut d: Desk, move plan: Plan) needs { std.sys.Fs, std.sys.Net,
 }
 
 /// `forgets` when the person chose not to save.
-priv fn Desk.go_on(mut d: Desk, move plan: Plan, forgets: bool) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } {
+priv fn Desk.go_on(mut d: Desk, move plan: Plan, forgets: bool) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
     match move plan {
         .Close => {
             if forgets { d.host.forget_changes() }
@@ -101,7 +101,7 @@ priv fn Desk.go_on(mut d: Desk, move plan: Plan, forgets: bool) needs { std.sys.
 }
 
 /// Acts on the answer to the question on the screen.
-fn Desk.take_choice(mut d: Desk, mut app: platform.App) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } {
+fn Desk.take_choice(mut d: Desk, mut app: platform.App) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
     let choice = d.chrome.take_choice() ?? return
     let asked = std.mem.take(mut d.asking) ?? return
     match move asked {
@@ -128,7 +128,7 @@ fn Desk.take_choice(mut d: Desk, mut app: platform.App) needs { std.sys.Fs, std.
 }
 
 /// The editor's questions.
-fn Desk.confirm(mut d: Desk, mut app: platform.App, id: u32, question: editor.Question) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } {
+fn Desk.confirm(mut d: Desk, mut app: platform.App, id: u32, question: editor.Question) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
     if question is .OverwriteFile { name } {
         d.chrome.ask(if d.changed_file == .Some(id) { .FileChanged { name: name.clone() } } else { .OverwriteFile { name: name.clone() } })
         d.asking = .Some(.Overwriting { id })
@@ -141,7 +141,7 @@ fn Desk.confirm(mut d: Desk, mut app: platform.App, id: u32, question: editor.Qu
 }
 
 /// Writes the drawing to `path`, which is its file from then on.
-fn Desk.save_drawing(mut d: Desk, mut app: platform.App, id: u32, path: str, replaces: bool) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } {
+fn Desk.save_drawing(mut d: Desk, mut app: platform.App, id: u32, path: str, replaces: bool) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
     let is_sure = d.changed_file == .Some(id)
     d.changed_file = .None
     let saved = try d.host.save_to(mut d.editor, path, replaces, is_sure, d.time.now())
@@ -170,7 +170,7 @@ fn Desk.serve(mut d: Desk, mut app: platform.App, door: service.Door) needs { st
     d.due = d.host.turn(mut d.editor, door, d.time.now())
     for draft in move std.mem.take(mut d.host.session.drafts) { d.jobs.push(.WriteDraft { places: d.host.session.places.clone(), draft }) }
     for request in move std.mem.take(mut d.host.session.requests) { d.fulfil(mut app, move request) }
-    for wish in move std.mem.take(mut d.host.wishes) { match wish { .Raise { .. } => d.window.raise() } }
+    for wish in move std.mem.take(mut d.host.wishes) { match move wish { .Raise { .. } => d.window.raise(), .AddLibrary { link } => d.fetch_library(link) } }
     if d.host.is_ending { d.is_closing = true }
     if d.host.session.revision != before { d.chrome.invalidate() }
     d.follow_language()
@@ -204,10 +204,15 @@ fn Desk.drawing_name(d: Desk) -> str {
     if file.path is .Some(path) { editor.file_name(path) } else { "Untitled" }
 }
 
-/// The name of the window, after the drawing in it.
+/// The name of the window, after the drawing in it, and whether that is saved.
 fn Desk.name_window(mut d: Desk) needs { platform.Sdl, web.Native } {
     let file = d.host.session.file
-    let title = if file.is_dirty && !file.saves_itself { "${d.drawing_name()} (unsaved) - Cutboard" } else { "${d.drawing_name()} - Cutboard" }
+    let is_unsaved = file.is_dirty && !file.saves_itself
+    if is_unsaved != d.chrome.parts.is_unsaved {
+        d.chrome.parts.is_unsaved = is_unsaved
+        d.chrome.invalidate()
+    }
+    let title = if is_unsaved { "${d.drawing_name()} (unsaved) - Cutboard" } else { "${d.drawing_name()} - Cutboard" }
     if title == d.title { return }
     d.window.set_title(title)
     d.title = move title

@@ -5,7 +5,7 @@ namespace cutboard
 @derive(Copy)
 enum Asked { Files { id: u32, purpose: editor.OpenPurpose }, Path { id: u32, drawing: u32 } }
 
-pub fn Desk.fulfil(mut d: Desk, mut app: platform.App, move request: editor.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } {
+pub fn Desk.fulfil(mut d: Desk, mut app: platform.App, move request: editor.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
     match move request {
         .SetCursor(cursor) => { d.cursor = move cursor }
         .ReadClipboard { id } => d.read_clipboard(mut app, id)
@@ -56,7 +56,7 @@ pub fn Desk.say(mut d: Desk, trouble: str) {
     d.chrome.invalidate()
 }
 
-fn Desk.on_dialog(mut d: Desk, mut app: platform.App, move answer: platform.DialogResult) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } {
+fn Desk.on_dialog(mut d: Desk, mut app: platform.App, move answer: platform.DialogResult) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
     let .Some(at) = d.dialogs.find_index({ x => x.0 == answer.id }) else { return }
     let .Ok((_, asked)) = try d.dialogs.remove(at) else { return }
     if answer.error is .Some(reason) { d.say(reason) }
@@ -79,14 +79,17 @@ fn Desk.on_dialog(mut d: Desk, mut app: platform.App, move answer: platform.Dial
 }
 
 /// Files are read first; text can go straight to the editor.
-fn Desk.on_drop(mut d: Desk, mut app: platform.App, move drop: platform.Drop) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } {
+fn Desk.on_drop(mut d: Desk, mut app: platform.App, move drop: platform.Drop) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
     let given = editor.Drop { x: drop.x, y: drop.y, mods: mods_of(app.mods()), text: drop.text.clone() }
     if drop.files.is_empty() { d.send(mut app, .Drop(move given)) } else { d.jobs.push(.ReadDropped { drop: move given, paths: drop.files.clone() }) }
 }
 
+/// Gets the library that a link of the libraries website is about.
+pub fn Desk.fetch_library(mut d: Desk, link: str) { if data.parse_library_link(link) is .Some(asked) { d.jobs.push(.FetchLibrary { link: asked }) } }
+
 /// What a job came to.
-pub fn Desk.take_answer(mut d: Desk, mut app: platform.App, move answer: Answer) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, platform.Sdl, web.Native } {
-    let Answer { event, trouble, picture, copy, opens, library, library_stamp, progress, draft } = move answer
+pub fn Desk.take_answer(mut d: Desk, mut app: platform.App, move answer: Answer) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
+    let Answer { event, trouble, picture, copy, opens, library, library_stamp, progress, draft, found } = move answer
     if trouble != "" { d.say(trouble) }
     if progress is .Some((id, done)) { if !d.chrome.export_progress(id, done) { d.stopped_export = id } }
     if draft is .Some((aside, why)) { d.host.session.place_draft(d.editor, aside, why) }
@@ -99,6 +102,10 @@ pub fn Desk.take_answer(mut d: Desk, mut app: platform.App, move answer: Answer)
     if move library is .Some(items) {
         d.editor.library = shape.restore_library_items(move items, mut d.editor.scene.env, mut d.editor.fonts)
         d.chrome.invalidate()
+    }
+    if move found is .Some(FoundLibrary { text, token }) {
+        let asked = d.chrome.install_library(mut d.editor, text, token, d.time.now())
+        for request in move asked { d.fulfil(mut app, move request) }
     }
     if move event is .Some(e) { d.send(mut app, move e) }
     if opens is .Some(path) { d.open_drawing(path) }

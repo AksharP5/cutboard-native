@@ -85,10 +85,16 @@ def drop(s, kind, *things):
     d.run("swaymsg", "[title=source] floating enable, move position 20 300")
     time.sleep(0.5)
     s.shot("before-drop")
-    s.hands.drag((100, 400), (300, 450), (900, 500), steps=20)
-    time.sleep(0.8)
-    source.terminate()
-    source.wait(5)
+    s.hands.move(100, 400)
+    time.sleep(0.03)
+    s.hands.button(True)
+    for stop in ((300, 450), (900, 500)):
+        s.hands.glide(*stop, steps=20)
+    # What dropping does is said over the greyed canvas, like a question.
+    s.wait_for_question()
+    s.shot("dragging")
+    s.hands.button(False)
+    source.wait(30)
 
 
 class Steps:

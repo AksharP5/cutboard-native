@@ -21,6 +21,7 @@ pub enum Job {
     KeepSettings { settings: Settings, current: std.json.Value }
     /// What the drawing saves by itself, up to where only the last step is left for the window.
     WriteDraft { places: service.Places, draft: service.Draft }
+    FetchLibrary { link: data.LibraryLink }
     /// The pictures of a pasted page.
     FetchImages { id: u32, urls: Vec<str> }
 }
@@ -43,6 +44,7 @@ pub struct Answer {
     pub progress: Option<(u32, f64)> = .None
     /// A draft that was written, and what went wrong if anything did.
     pub draft: Option<(str, Option<str>)> = .None
+    pub found: Option<FoundLibrary> = .None
 }
 
 /// A picture for the clipboard, which only the thread of the window may touch.
@@ -51,7 +53,7 @@ pub struct Copied { pub id: u32, pub mime: str, pub bytes: Vec<u8> }
 /// No drawing or picture is this large, and reading more would fill the memory.
 priv const LARGEST_FILE: u64 = 512 * 1024 * 1024
 
-pub fn Job.is_picture(j: Job) -> bool { j is .Export(_) | .PrepareImage { .. } | .ShowFile { .. } | .FetchImages { .. } }
+pub fn Job.is_picture(j: Job) -> bool { j is .Export(_) | .PrepareImage { .. } | .ShowFile { .. } | .FetchImages { .. } | .FetchLibrary { .. } }
 
 /// How often the interface hears how far an export is.
 priv const REPORT_EVERY_NS: u64 = 50_000_000
@@ -126,6 +128,7 @@ fn do_job(move job: Job, answers: std.sync.Channel<Answer>, stopped: std.sync.At
                 picture: if move picture is .Some(p) { .Some((file_id, move p)) } else { .None }
             }
         }
+        .FetchLibrary { link } => Answer { found: .Some(FoundLibrary { text: fetch_library(link), token: link.id_token.clone() }) }
         .FetchImages { id, urls } => Answer { event: .Some(.Reply(.ImagesFetched { id, files: fetch_images(urls) })) }
         .ShowFile { file_id, mime_type, bytes } => {
             let picture = read_picture(mime_type, bytes, places)

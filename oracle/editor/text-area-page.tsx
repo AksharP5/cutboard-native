@@ -42,6 +42,8 @@ const at = (u: number, v: number) => {
   return [(e.x + e.width / 2 + x * Math.cos(e.angle) - y * Math.sin(e.angle) + h.state.scrollX) * z, (e.y + e.height / 2 + x * Math.sin(e.angle) + y * Math.cos(e.angle) + h.state.scrollY) * z];
 };
 const bytes = (value: string, offset: number) => new TextEncoder().encode(value.slice(0, offset)).length;
+/** The other way around: UTF-16 units before a byte offset of the text. */
+const units = (offset: number) => new TextDecoder().decode(new TextEncoder().encode(area()!.value).slice(0, offset)).length;
 const read = () => {
   const f = area(), e = h.elements.find(({ id }) => id === "text") as any;
   if (!f) return { text: e.originalText, isOver: true };
@@ -50,4 +52,4 @@ const read = () => {
   return { text: f.value, shown: e.text, scene: e.originalText, anchor, head, width: e.width, height: e.height, scroll: [h.state.scrollX, h.state.scrollY] };
 };
 
-Object.assign(globalThis, { open, isEditing, area, at, read, frame });
+Object.assign(globalThis, { open, isEditing, area, at, units, read, frame });
