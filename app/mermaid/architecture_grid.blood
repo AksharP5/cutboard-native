@@ -1,0 +1,295 @@
+/// Puts the services and junctions of an architecture diagram on a grid. Port of Pele's `diagrams/architecture/layout.ts`.
+///
+/// Every node takes a cell, an edge `a:R -- L:b` puts b in the cell to the right of a, and a group is a solid rectangle of cells, so a group
+/// never encloses a node that is not in it. Each container, the diagram and every group, is laid out on its own, innermost first, and a
+/// finished group is placed in its parent as one block.
+namespace mermaid
+
+const SIDE_X: [i64; 4] = [-1, 1, 0, 0]
+const SIDE_Y: [i64; 4] = [0, 0, -1, 1]
+
+/// A rectangle of cells.
+@derive(Copy, Default)
+struct Cells { x: i64 = 0, y: i64 = 0, w: i64 = 1, h: i64 = 1 }
+
+/// Asks for one node to sit beside another. `item_a` and `item_b` are the children of the innermost container of both nodes that the nodes are in.
+@derive(Copy)
+struct GridLink { a: u64, b: u64, side_a: u64, side_b: u64, item_a: u64, item_b: u64 }
+
+/// Items are nodes, then groups. Containers are groups, then the diagram itself.
+struct Grid {
+    nodes: u64
+    groups: u64
+    /// Where each item is in its container, and its size. In the end places are those in the diagram.
+    at: Vec<Cells>
+    parent: Vec<u64>
+    depth: Vec<u64>
+    kids: Vec<Vec<u64>>
+    links: Vec<GridLink> = []
+    /// The links of each item, those of alignments and those of edges.
+    hint_links: Vec<Vec<u64>>
+    edge_links: Vec<Vec<u64>>
+    placed: Vec<bool>
+    order: Vec<u64> = []
+    /// The items in the way, by cell.
+    cells: Map<i64, u64>
+}
+
+priv fn cell_key(x: i64, y: i64) -> i64 { (x + 0x200_0000) * 0x400_0000 + y + 0x200_0000 }
+
+fn Grid.link(mut g: Grid, a: u64, b: u64, side_a: u64, side_b: u64, hint: bool) {
+    if a == b { return }
+    let item_a = a
+    let item_b = b
+    let ca = g.parent[a]
+    let cb = g.parent[b]
+    while ca != cb {
+        if g.depth[ca] >= g.depth[cb] {
+            item_a = g.nodes + ca
+            ca = g.parent[item_a]
+        } else {
+            item_b = g.nodes + cb
+            cb = g.parent[item_b]
+        }
+    }
+    let k = g.links.len()
+    g.links.push(GridLink { a, b, side_a, side_b, item_a, item_b })
+    for item in [item_a, item_b] { if hint { g.hint_links[item].push(k) } else { g.edge_links[item].push(k) } }
+}
+
+/// Where a node is within an item that holds it.
+fn Grid.anchor(g: Grid, node: u64, item: u64) -> (i64, i64) {
+    let x: i64 = 0
+    let y: i64 = 0
+    let cur = node
+    while cur != item {
+        x += g.at[cur].x
+        y += g.at[cur].y
+        cur = g.nodes + g.parent[cur]
+    }
+    (x, y)
+}
+
+fn Grid.put(mut g: Grid, item: u64, x: i64, y: i64) {
+    g.at[item].x = x
+    g.at[item].y = y
+    g.placed[item] = true
+    g.order.push(item)
+    let c = g.at[item]
+    for cy in c.y..c.y + c.h { for cx in c.x..c.x + c.w { g.cells.insert(cell_key(cx, cy), item) } }
+}
+
+/// An item in the way of a block, or none.
+fn Grid.collide(g: Grid, x: i64, y: i64, w: i64, h: i64) -> u64 {
+    for cy in y..y + h { for cx in x..x + w { if g.cells.lookup(cell_key(cx, cy)) is .Some(item) { return item } } }
+    NONE
+}
+
+/// How far a block must slide along (sx, sy) to be clear. Each step jumps past what it hit.
+fn Grid.slide(g: Grid, x: i64, y: i64, size: Cells, sx: i64, sy: i64) -> i64 {
+    let k: i64 = 0
+    while true {
+        let hit = g.collide(x + k * sx, y + k * sy, size.w, size.h)
+        if hit == NONE { break }
+        let c = g.at[hit]
+        k = if sx > 0 { c.x + c.w - x } else if sx < 0 { x + size.w - c.x } else if sy > 0 { c.y + c.h - y } else { y + size.h - c.y }
+    }
+    k
+}
+
+/// When several placed nodes reach an item through the same pair of sides, it lines up with the middle one, not with whichever was visited first.
+fn Grid.middle(g: Grid, to: u64, sp: u64, sq: u64, across: bool) -> Option<i64> {
+    let list = g.edge_links[to].clone()
+    if list.len() <= 1 { return .None }
+    let wanted: Vec<i64> = []
+    for j in list {
+        let l = g.links[j]
+        let to_is_b = l.item_b == to
+        let other = if to_is_b { l.item_a } else { l.item_b }
+        if !g.placed[other] || (if to_is_b { l.side_a } else { l.side_b }) != sp || (if to_is_b { l.side_b } else { l.side_a }) != sq { continue }
+        let (ox, oy) = g.anchor(if to_is_b { l.a } else { l.b }, other)
+        let (tx, ty) = g.anchor(if to_is_b { l.b } else { l.a }, to)
+        wanted.push(if across { g.at[other].y + oy - ty } else { g.at[other].x + ox - tx })
+    }
+    if wanted.len() <= 1 { return .None }
+    wanted.sort_by { a, b => a.cmp(b) }
+    .Some(wanted[(wanted.len() - 1) / 2])
+}
+
+/// Places the item at the other end of a link from a placed one.
+fn Grid.follow(mut g: Grid, from: u64, k: u64) {
+    let l = g.links[k]
+    let forward = l.item_a == from
+    let to = if forward { l.item_b } else { l.item_a }
+    if g.placed[to] { return }
+    let sp = if forward { l.side_a } else { l.side_b }
+    let sq = if forward { l.side_b } else { l.side_a }
+    let (pax, pay) = g.anchor(if forward { l.a } else { l.b }, from)
+    let (ax, ay) = g.anchor(if forward { l.b } else { l.a }, to)
+    let dx = SIDE_X[sp]
+    let dy = SIDE_Y[sp]
+    let shift_x: i64 = 0
+    let shift_y: i64 = 0
+    let facing = SIDE_X[sp] + SIDE_X[sq] == 0 && SIDE_Y[sp] + SIDE_Y[sq] == 0
+    if sp == sq {
+        // Like sides: the edge loops around, so the nodes stack across the direction it leaves in.
+        dx = if SIDE_X[sp] == 0 { 1 } else { 0 }
+        dy = 1 - dx
+    } else if !facing {
+        // A bend: one step along the side the edge leaves, and one step back from the side it enters.
+        shift_x = -SIDE_X[sq]
+        shift_y = -SIDE_Y[sq]
+    }
+    let f = g.at[from]
+    let size = g.at[to]
+    let bx = if dx == 0 { f.x + pax + shift_x - ax } else if dx > 0 { f.x + f.w } else { f.x - size.w }
+    let by = if dx != 0 { f.y + pay + shift_y - ay } else if dy > 0 { f.y + f.h } else { f.y - size.h }
+    if facing {
+        if g.middle(to, sp, sq, dx != 0) is .Some(m) { if dx != 0 { by = m } else { bx = m } }
+        // Taken: move sideways, to whichever side is nearer, so the edge can still leave straight.
+        let px: i64 = if dx == 0 { 1 } else { 0 }
+        let py = 1 - px
+        let forth = g.slide(bx, by, size, px, py)
+        let back = if forth == 0 { 0 } else { g.slide(bx, by, size, -px, -py) }
+        let near = if forth <= back { forth } else { -back }
+        bx += px * near
+        by += py * near
+    } else {
+        let far = g.slide(bx, by, size, dx, dy)
+        bx += dx * far
+        by += dy * far
+    }
+    g.put(to, bx, by)
+}
+
+/// Places everything that is linked to an item. Alignments are followed as soon as a node is placed, ahead of any edge.
+fn Grid.spread(mut g: Grid, start: u64) {
+    let hint_at = g.order.len()
+    let edge_at = hint_at
+    let link_at: u64 = 0
+    g.cells = Map.new()
+    g.put(start, 0, 0)
+    while true {
+        if hint_at < g.order.len() {
+            let from = g.order[hint_at]
+            hint_at += 1
+            for k in g.hint_links[from].clone() { g.follow(from, k) }
+            continue
+        }
+        if edge_at >= g.order.len() { break }
+        let from = g.order[edge_at]
+        if link_at >= g.edge_links[from].len() {
+            edge_at += 1
+            link_at = 0
+            continue
+        }
+        g.follow(from, g.edge_links[from][link_at])
+        link_at += 1
+    }
+}
+
+/// Lays out one container. Parts without a link between them go side by side, wrapping into rows that keep the whole roughly square.
+fn Grid.layout(mut g: Grid, container: u64) {
+    if g.kids[container].is_empty() { return }
+    g.order = []
+    let starts: Vec<u64> = []
+    for start in g.kids[container].clone() {
+        if g.placed[start] { continue }
+        starts.push(g.order.len())
+        g.spread(start)
+    }
+    starts.push(g.order.len())
+    let parts: Vec<Cells> = []
+    let area: i64 = 0
+    let widest: i64 = 0
+    for p in 0..starts.len() - 1 {
+        let first = g.at[g.order[starts[p]]]
+        let (x0, y0) = (first.x, first.y)
+        let (x1, y1) = (first.x + first.w, first.y + first.h)
+        for i in starts[p]..starts[p + 1] {
+            let c = g.at[g.order[i]]
+            x0 = std.num.min<i64>(x0, c.x)
+            y0 = std.num.min<i64>(y0, c.y)
+            x1 = std.num.max<i64>(x1, c.x + c.w)
+            y1 = std.num.max<i64>(y1, c.y + c.h)
+        }
+        parts.push(Cells { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+        area += (x1 - x0) * (y1 - y0)
+        widest = std.num.max<i64>(widest, x1 - x0)
+    }
+    let limit = std.num.max<i64>(widest, std.f64.ceil(std.f64.sqrt((area * 2).to_f64())).to_i64())
+    let cx: i64 = 0
+    let cy: i64 = 0
+    let shelf: i64 = 0
+    let width: i64 = 0
+    for p in 0..parts.len() {
+        if cx > 0 && cx + parts[p].w > limit {
+            cy += shelf
+            cx = 0
+            shelf = 0
+        }
+        for i in starts[p]..starts[p + 1] {
+            let item = g.order[i]
+            g.at[item].x += cx - parts[p].x
+            g.at[item].y += cy - parts[p].y
+        }
+        cx += parts[p].w
+        shelf = std.num.max<i64>(shelf, parts[p].h)
+        width = std.num.max<i64>(width, cx)
+    }
+    if container < g.groups {
+        g.at[g.nodes + container].w = width
+        g.at[g.nodes + container].h = cy + shelf
+    }
+}
+
+fn place_on_grid(db: ArchitectureDb) -> Grid {
+    let n = db.nodes.len()
+    let count = db.groups.len()
+    let g = Grid { nodes: n, groups: count, at: std.Vec.filled(n + count, Cells {}), parent: std.Vec.filled(n + count, count), depth: std.Vec.filled(count + 1, 0), kids: [], hint_links: [], edge_links: []
+                   placed: std.Vec.filled(n + count, false), cells: Map.new() }
+    for _ in 0..count + 1 { g.kids.push([]) }
+    for _ in 0..n + count {
+        g.hint_links.push([])
+        g.edge_links.push([])
+    }
+    for i in 0..count {
+        let p = db.group(db.groups[i].parent)
+        g.depth[i] = 1
+        if p != NONE {
+            g.parent[n + i] = p
+            g.depth[i] = g.depth[p] + 1
+        }
+    }
+    let index: Map<str, u64> = Map.new()
+    for i in 0..n {
+        index.insert(db.nodes[i].id.clone(), i)
+        let p = db.group(db.nodes[i].parent)
+        if p != NONE { g.parent[i] = p }
+        g.kids[g.parent[i]].push(i)
+    }
+    for i in 0..count { g.kids[g.parent[n + i]].push(n + i) }
+    for a in db.alignments {
+        for i in 1..a.members.len() { g.link(index.lookup(a.members[i - 1]) ?? 0, index.lookup(a.members[i]) ?? 0, if a.row { 1 } else { 3 }, if a.row { 0 } else { 2 }, true) }
+    }
+    // An edge between two like sides says least about where its ends go, so those come last.
+    for like in [false, true] {
+        for e in db.edges { if (e.a.side == e.b.side) == like { g.link(index.lookup(e.a.id) ?? 0, index.lookup(e.b.id) ?? 0, e.a.side, e.b.side, false) } }
+    }
+    for k in 0..count { g.layout(count - 1 - k) }
+    g.layout(count)
+    // A group comes after the one it is in.
+    for i in 0..count {
+        let p = g.parent[n + i]
+        if p == count { continue }
+        g.at[n + i].x += g.at[n + p].x
+        g.at[n + i].y += g.at[n + p].y
+    }
+    for i in 0..n {
+        let p = g.parent[i]
+        if p == count { continue }
+        g.at[i].x += g.at[n + p].x
+        g.at[i].y += g.at[n + p].y
+    }
+    g
+}

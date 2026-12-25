@@ -1,0 +1,345 @@
+/// What a requirement diagram says, and reading its text. Port of Pele's `diagrams/requirement/lexer.ts`, `parser.ts` and `db.ts`.
+namespace mermaid
+
+/// A requirement or an element. `fields` are the names and values under its head.
+struct RequirementNode { name: str, kind: str, element: bool, fields: Vec<(str, str)>, styles: Vec<str> = [], classes: Vec<str> = ["default"] }
+
+struct RequirementRelation { kind: str, from: str, to: str }
+
+struct RequirementDb { title: str = "", acc: Accessible = Accessible {}, dir: str = "TB", nodes: Vec<RequirementNode> = [], relations: Vec<RequirementRelation> = [], classes: Vec<(str, Vec<str>)> = [], copies: u64 = 0 }
+
+/// Each keyword in lower case, its token, and what it stands for.
+const REQUIREMENT_WORDS: [(str, str, str); 31] = [
+    ("requirementdiagram", "RD", ""), ("id", "ID", "ID"), ("text", "TEXT", "Text"), ("risk", "RISK", "Risk"), ("verifymethod", "VERIFYMTHD", "Verification"), ("requirement", "REQUIREMENT", "Requirement")
+    ("functionalrequirement", "FUNCTIONAL_REQUIREMENT", "Functional Requirement"), ("interfacerequirement", "INTERFACE_REQUIREMENT", "Interface Requirement")
+    ("performancerequirement", "PERFORMANCE_REQUIREMENT", "Performance Requirement"), ("physicalrequirement", "PHYSICAL_REQUIREMENT", "Physical Requirement"), ("designconstraint", "DESIGN_CONSTRAINT", "Design Constraint")
+    ("low", "LOW_RISK", "Low"), ("medium", "MED_RISK", "Medium"), ("high", "HIGH_RISK", "High"), ("analysis", "VERIFY_ANALYSIS", "Analysis"), ("demonstration", "VERIFY_DEMONSTRATION", "Demonstration")
+    ("inspection", "VERIFY_INSPECTION", "Inspection"), ("test", "VERIFY_TEST", "Test"), ("element", "ELEMENT", ""), ("contains", "CONTAINS", "contains"), ("copies", "COPIES", "copies"), ("derives", "DERIVES", "derives")
+    ("satisfies", "SATISFIES", "satisfies"), ("verifies", "VERIFIES", "verifies"), ("refines", "REFINES", "refines"), ("traces", "TRACES", "traces"), ("type", "TYPE", "Type"), ("docref", "DOCREF", "Doc Ref")
+    ("style", "STYLE", ""), ("classdef", "CLASSDEF", ""), ("class", "CLASS", "")
+]
+
+const REQUIREMENT_KINDS: str = "'REQUIREMENT', 'FUNCTIONAL_REQUIREMENT', 'INTERFACE_REQUIREMENT', 'PERFORMANCE_REQUIREMENT', 'PHYSICAL_REQUIREMENT', 'DESIGN_CONSTRAINT'"
+const REQUIREMENT_ACC: str = "'acc_title', 'acc_descr', 'acc_descr_multiline_value'"
+
+fn MarkScan.requirement_direction(mut l: MarkScan) -> bool {
+    let end = l.p
+    while end < l.src.len() && !is_line_end(l.src, end) { end += char_len(l.src, end) }
+    if !std.text.lower(l.src[l.p..end]).contains("direction") { return false }
+    for name in ["tb", "bt", "rl", "lr"] {
+        let e = l.past(".*direction\\s+$name[^\\n]*")
+        if e > 0 {
+            l.emit("direction_$name", e)
+            return true
+        }
+    }
+    false
+}
+
+fn MarkScan.requirement_word(mut l: MarkScan) {
+    let q = l.p + 1
+    while is_word(at(l.src, q)) { q += 1 }
+    let word = std.text.lower(l.src[l.p..q])
+    for (text, name, _) in REQUIREMENT_WORDS {
+        if text != word { continue }
+        if name is "STYLE" | "CLASSDEF" | "CLASS" { l.push("style") }
+        l.emit(name, q)
+        return
+    }
+    while q < l.src.len() && !(at(l.src, q) is ':' | ',' | '\r' | '\n' | '{' | '<' | '>' | '-' | '=') { q += 1 }
+    l.out.push(Mark { name: "unqString", text: trim(l.src[l.p..q]), start: l.p })
+    l.p = q
+}
+
+/// Reads a token, or gives false where there is none. A line that holds a direction statement anywhere is one token.
+fn MarkScan.requirement_token(mut l: MarkScan) -> bool {
+    let c = l.byte()
+    if l.sees_word("title") && is_space(l.src, l.p + 5) {
+        let from = l.p + 5 + space_len(l.src, l.p + 5)
+        let q = journey_text_end(l.src, from, false)
+        if q > from {
+            l.emit("title", q)
+            return true
+        }
+    }
+    if l.accessibility() { return true }
+    if !is_line_end(l.src, l.p) && l.requirement_direction() { return true }
+    if c == '\n' || c == '\r' && l.byte(1) == '\n' {
+        l.emit("NEWLINE", l.past("(?:\\r?\\n)+"))
+        return true
+    }
+    if is_space(l.src, l.p) {
+        l.p = skip_space(l.src, l.p)
+        return true
+    }
+    if c == '#' || c == '%' {
+        l.p = index_or_end(l.src, "\n", l.p)
+        return true
+    }
+    if is_word(c) {
+        l.requirement_word()
+        return true
+    }
+    if c == '"' {
+        l.push("string")
+        l.p += 1
+        return true
+    }
+    for (sign, name) in [("{", "STRUCT_START"), ("}", "STRUCT_STOP"), (":::", "STYLE_SEPARATOR"), (":", "COLONSEP"), ("<-", "END_ARROW_L"), ("->", "END_ARROW_R"), ("-", "LINE"), (",", "COMMA")] {
+        if starts_at(l.src, sign, l.p) {
+            l.emit(name, l.p + sign.len())
+            return true
+        }
+    }
+    false
+}
+
+fn MarkScan.requirement_style(mut l: MarkScan) -> bool {
+    let c = l.byte()
+    if is_word(c) {
+        l.emit_run("ALPHA", is_word)
+        return true
+    }
+    match c {
+        ':' => l.emit("COLON", l.p + 1)
+        ';' => l.emit("SEMICOLON", l.p + 1)
+        '%' => l.emit("PERCENT", l.p + 1)
+        '-' => l.emit("MINUS", l.p + 1)
+        '#' => l.emit("BRKT", l.p + 1)
+        ',' => l.emit("COMMA", l.p + 1)
+        ' ' => l.p += 1
+        '"' => {
+            l.push("string")
+            l.p += 1
+        }
+        '\n' => {
+            l.pop()
+            l.p += 1
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn tokenize_requirement(src: str) -> Vec<Mark> {
+    let l = MarkScan.of(src)
+    while !l.done() {
+        if l.state == "string" {
+            if l.byte() == '"' {
+                l.pop()
+                l.p += 1
+            } else {
+                l.emit_until("qString", "\"")
+            }
+            continue
+        }
+        if !(if l.state == "style" { l.requirement_style() } else { l.requirement_token() }) {
+            l.emit("", l.p)
+            return std.mem.take(mut l.out)
+        }
+    }
+    if l.state == "string" { l.emit("qString", l.p) }
+    let closed = l.out.is_empty() || l.out[l.out.len() - 1].start < src.len()
+    if l.state.is_empty() && closed { l.emit("EOF", l.p) }
+    l.emit("$$end", l.p)
+    std.mem.take(mut l.out)
+}
+
+/// What a keyword stands for.
+priv fn requirement_value(name: str) -> str {
+    for (_, token, value) in REQUIREMENT_WORDS { if token == name { return value.clone() } }
+    ""
+}
+
+/// The value of the next token, which must be among `names`, a list as messages show it.
+fn MarkReader.requirement_keyword(mut r: MarkReader, names: str) -> str fails { Fault } {
+    let name = r.name()
+    if name.is_empty() || !names.contains("'$name'") { fail r.wrong(names) }
+    r.i += 1
+    requirement_value(name)
+}
+
+fn MarkReader.string(mut r: MarkReader) -> str fails { Fault } { if r.name() is "unqString" | "qString" { r.next() } else { fail r.wrong("'qString', 'unqString'") } }
+
+fn MarkReader.id_list(mut r: MarkReader) -> Vec<str> fails { Fault } {
+    let out: Vec<str> = []
+    while true {
+        if !(r.name() is "ALPHA" | "unqString" | "qString") { fail r.wrong("'qString', 'unqString', 'ALPHA'") }
+        out.push(r.next())
+        if !r.eat("COMMA") { break }
+    }
+    out
+}
+
+fn MarkReader.style_part(r: MarkReader) -> bool { r.name() is "ALPHA" | "COLON" | "BRKT" | "MINUS" | "SEMICOLON" }
+
+fn MarkReader.style_list(mut r: MarkReader) -> Vec<str> fails { Fault } {
+    let out: Vec<str> = []
+    while true {
+        if !r.style_part() { fail r.wrong("'ALPHA', 'COLON', 'SEMICOLON', 'MINUS', 'BRKT'") }
+        let style = r.next()
+        while r.style_part() { style.push(r.next()) }
+        out.push(style)
+        if !r.eat("COMMA") { break }
+    }
+    out
+}
+
+/// A requirement or an element, from its name to its closing brace. The first of two repeated fields wins.
+fn MarkReader.requirement_node(mut r: MarkReader, kind: str, element: bool) -> (RequirementNode, Vec<str>) fails { Fault } {
+    let name = r.string()?
+    let classes: Vec<str> = []
+    if r.eat("STYLE_SEPARATOR") {
+        classes = r.id_list()?
+        r.take("STRUCT_START")?
+    } else if !r.eat("STRUCT_START") {
+        fail r.wrong("'STRUCT_START', 'STYLE_SEPARATOR'")
+    }
+    r.take("NEWLINE")?
+    let expected = if element { "'TYPE', 'DOCREF', 'NEWLINE', 'STRUCT_STOP'" } else { "'ID', 'TEXT', 'RISK', 'VERIFYMTHD', 'NEWLINE', 'STRUCT_STOP'" }
+    let fields: Vec<(str, str)> = if element { [("Type", ""), ("Doc Ref", "")] } else { [("ID", ""), ("Text", ""), ("Risk", ""), ("Verification", "")] }
+    let seen: Vec<str> = []
+    while !r.eat("STRUCT_STOP") {
+        if r.eat("NEWLINE") { continue }
+        let token = r.name()
+        let field = r.requirement_keyword(expected)?
+        r.take("COLONSEP")?
+        let value = match token {
+            "RISK" => r.requirement_keyword("'LOW_RISK', 'MED_RISK', 'HIGH_RISK'")?
+            "VERIFYMTHD" => r.requirement_keyword("'VERIFY_ANALYSIS', 'VERIFY_DEMONSTRATION', 'VERIFY_INSPECTION', 'VERIFY_TEST'")?
+            _ => r.string()?
+        }
+        r.take("NEWLINE")?
+        if contains_text(seen, field) { continue }
+        for i in 0..fields.len() { if fields[i].0 == field { fields[i].1 = value.clone() } }
+        seen.push(field)
+    }
+    (RequirementNode { name, kind: kind[..].clone(), element, fields }, classes)
+}
+
+/// The place of a requirement, or else of an element, by its name.
+fn RequirementDb.find(db: RequirementDb, name: str) -> u64 {
+    for element in [false, true] { for i in 0..db.nodes.len() { if db.nodes[i].element == element && db.nodes[i].name == name { return i } } }
+    NONE
+}
+
+/// Applying a class copies its styles onto each node, so a short text can ask for hundreds of millions of copies. Past a million the diagram is
+/// refused.
+fn RequirementDb.style(mut db: RequirementDb, i: u64, styles: [str]) fails { Fault } {
+    db.copies += styles.len()
+    if db.copies > 1_000_000 { fail plain_fault("Requirement diagram applies too many style declarations.", .Limit) }
+    for s in styles { db.nodes[i].styles.push(s.clone()) }
+}
+
+fn RequirementDb.set_class(mut db: RequirementDb, ids: [str], names: [str]) fails { Fault } {
+    for id in ids {
+        let i = db.find(id)
+        if i == NONE { continue }
+        for name in names {
+            db.nodes[i].classes.push(name.clone())
+            let styles: Vec<str> = []
+            for (class, own) in db.classes { if class == name { styles = own.clone() } }
+            db.style(i, styles)?
+        }
+    }
+}
+
+fn RequirementDb.define_class(mut db: RequirementDb, ids: [str], styles: [str]) fails { Fault } {
+    for id in ids {
+        let known = false
+        for k in 0..db.classes.len() {
+            if db.classes[k].0 != id { continue }
+            known = true
+            for s in styles { db.classes[k].1.push(s.clone()) }
+        }
+        if !known { db.classes.push((id.clone(), std.slice.to_vec(styles))) }
+        for i in 0..db.nodes.len() { if contains_text(db.nodes[i].classes, id) { db.style(i, styles)? } }
+    }
+}
+
+fn RequirementDb.add(mut db: RequirementDb, move node: RequirementNode, classes: [str]) fails { Fault } {
+    let name = node.name.clone()
+    let known = false
+    for n in db.nodes { if n.element == node.element && n.name == name { known = true } }
+    if !known { db.nodes.push(node) }
+    db.set_class([name], classes)?
+}
+
+fn MarkReader.requirement_acc(mut r: MarkReader, mut acc: Accessible) -> bool fails { Fault } {
+    if r.eat("acc_title") {
+        acc.title = trim(r.take("acc_title_value")?)
+    } else if r.eat("acc_descr") {
+        set_accessible_descr(mut acc, trim(r.take("acc_descr_value")?))
+    } else if r.sees("acc_descr_multiline_value") {
+        set_accessible_descr(mut acc, trim(r.next()))
+    } else {
+        return false
+    }
+    true
+}
+
+fn RequirementDb.statement(mut db: RequirementDb, mut r: MarkReader) fails { Fault } {
+    let name = r.name()
+    if name.starts_with("direction_") {
+        r.i += 1
+        db.dir = std.text.upper(name[10..])
+        return
+    }
+    if name == "ELEMENT" || !name.is_empty() && REQUIREMENT_KINDS.contains("'$name'") {
+        r.i += 1
+        let (node, classes) = r.requirement_node(requirement_value(name), name == "ELEMENT")?
+        db.add(node, classes)?
+        return
+    }
+    match name {
+        "STYLE" => {
+            r.i += 1
+            let ids = r.id_list()?
+            let styles = r.style_list()?
+            // Mermaid stops at the first unknown name, leaving the rest of the list unstyled.
+            for id in ids {
+                let i = db.find(id)
+                if i == NONE { return }
+                db.style(i, styles)?
+            }
+        }
+        "CLASSDEF" => {
+            r.i += 1
+            let ids = r.id_list()?
+            db.define_class(ids, r.style_list()?)?
+        }
+        "CLASS" => {
+            r.i += 1
+            let ids = r.id_list()?
+            db.set_class(ids, r.id_list()?)?
+        }
+        "unqString" | "qString" => {
+            let id = r.next()
+            if r.eat("STYLE_SEPARATOR") {
+                db.set_class([id], r.id_list()?)?
+                return
+            }
+            let back = r.sees("END_ARROW_L")
+            if !back && !r.sees("LINE") { fail r.wrong("'STYLE_SEPARATOR', 'END_ARROW_L', 'LINE'") }
+            r.i += 1
+            let kind = r.requirement_keyword("'CONTAINS', 'COPIES', 'DERIVES', 'SATISFIES', 'VERIFIES', 'REFINES', 'TRACES'")?
+            r.take(if back { "LINE" } else { "END_ARROW_R" })?
+            let other = r.string()?
+            db.relations.push(if back { RequirementRelation { kind, from: other, to: id } } else { RequirementRelation { kind, from: id, to: other } })
+        }
+        _ => fail r.wrong("'NEWLINE', 'EOF', $REQUIREMENT_ACC, 'direction_tb', 'direction_bt', 'direction_rl', 'direction_lr', $REQUIREMENT_KINDS, 'ELEMENT', 'CLASSDEF', 'CLASS', 'STYLE', 'unqString', 'qString'")
+    }
+}
+
+fn parse_requirement(source: str, title: str) -> RequirementDb fails { Fault } {
+    let r = MarkReader { marks: tokenize_requirement(source) }
+    let db = RequirementDb { title: title.clone() }
+    while r.requirement_acc(mut db.acc)? { r.eat("NEWLINE") }
+    if !r.eat("RD") { fail r.wrong("'RD', $REQUIREMENT_ACC") }
+    r.take("NEWLINE")?
+    while !r.sees("EOF") {
+        if r.eat("NEWLINE") || r.requirement_acc(mut db.acc)? { continue }
+        db.statement(mut r)?
+    }
+    db
+}

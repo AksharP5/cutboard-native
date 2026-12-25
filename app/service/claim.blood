@@ -1,0 +1,31 @@
+/// Locks between processes. The system lets go of one when its process ends, however that happens.
+namespace service
+
+/// A held lock. The file it is on stays: removing it would let two processes hold different locks of the same name.
+pub linear struct Claim { priv fd: std.os.Fd }
+
+/// Takes the lock, or returns nothing when another process has it. With `waits`, comes back once it is free.
+priv fn take_lock(runtime: str, name: str, waits: bool) -> Option<Claim> needs { std.sys.Fs } fails { Failure } {
+    let path = join(runtime, "$name.lock")
+    let opened = try {
+        make_private_folder(runtime)?
+        std.sys.Fs.open(path, .ReadWriteCreate)?
+    }
+    let fd = match move opened {
+        .Ok(fd) => fd
+        .Err(why) => fail failure("LOCK_FAILED", "Could not make a lock file: $why")
+    }
+    let locked = try std.sys.Fs.lock(fd, if waits { .Exclusive } else { .ExclusiveNonBlocking })
+    if locked is .Ok(_) { return .Some(Claim { fd: move fd }) }
+    let _ = try std.sys.Fs.close(move fd)
+    if locked is .Err(why) { if !(why.kind is .WouldBlock) { fail failure("LOCK_FAILED", "Could not lock $path: $why") } }
+    .None
+}
+
+/// The right to have a drawing open. Nothing when another process has it.
+pub fn claim_drawing(places: Places, path: str) -> Option<Claim> needs { std.sys.Fs } fails { Failure } { take_lock(places.runtime, file_key(path), false)? }
+
+pub fn Claim.release(move c: Claim) needs { std.sys.Fs } {
+    let Claim { fd } = move c
+    let _ = try std.sys.Fs.close(move fd)
+}

@@ -1,0 +1,223 @@
+/// What an event model says, and reading its text. Port of Pele's `diagrams/eventmodeling/parser.ts` and `model.ts`.
+namespace mermaid
+
+/// `index` orders the lanes: 0 for UI and automation, 100 for commands and read models, 200 for events, and the next free number after those for
+/// each namespace.
+struct EventLane { index: i64, label: str }
+
+/// A frame. `id` is its number as written, `kind` is `ui`, `processor`, `command`, `readmodel` or `event`, and `data` is its example data.
+struct EventBox { id: str, kind: str, name: str, lane: u64, reset: bool, data: str }
+
+struct EventNote { frame: str, text: str }
+
+struct EventSpec { frame: str, given: Vec<str>, when: Vec<str>, then: Vec<str> }
+
+/// Relations are pairs of boxes, from and to.
+struct EventModelDb { heading: Heading = Heading {}, lanes: Vec<EventLane> = [], boxes: Vec<EventBox> = [], relations: Vec<(u64, u64)> = [], notes: Vec<EventNote> = [], specs: Vec<EventSpec> = [] }
+
+const EVENT_WORDS: str = "resetframe readmodel processor timeframe command entity event jsobj figma given json salt html text data note when then rmo cmd evt pcr uri"
+const EVENT_ENTITIES: str = " rmo readmodel ui cmd command evt event pcr processor "
+const EVENT_DATA_TYPES: str = " json jsobj figma salt uri md html text "
+
+priv fn event_terminals() -> Vec<Terminal> {
+    let name = "EM_ID"
+    let out: Vec<Terminal> = [keyword_terminal("eventmodeling", name)]
+    for word in split(EVENT_WORDS, " ") { out.push(literal_terminal(word, name)) }
+    out.push(literal_terminal("->>"))
+    for word in ["gwt", "ui", "md", "tf"] { out.push(literal_terminal(word, name)) }
+    out.append_move([literal_terminal("[["), literal_terminal("]]"), literal_terminal("rf", name), literal_terminal("`"), literal_terminal("."), terminal(name, "[_a-zA-Z][\\w_]*")])
+    out.append_move([terminal("EM_FID", "\\d{1,3}", "0123456789"), terminal("EM_DATA_INLINE", "\\{(.*)\\}|\"(.*)\"|'(.*)'", "{\"'"), terminal("EM_DATA_BLOCK", "\\{[\\t ]*\\r?\\n(?:[\\S\\s]*?\\r?\\n)?\\}(?:\\r?\\n|(?!\\S))", "{")])
+    out.append_move(acc_terminals())
+    out.push(title_terminal("\\w"))
+    let hidden = hidden_terminals()
+    hidden[0] = hidden_terminal("EM_WS", "\\s+", "")
+    out.append_move(move hidden)
+    out.append_move([hidden_terminal("EM_ML_COMMENT", "/\\*[\\s\\S]*?\\*/", "/"), hidden_terminal("EM_SL_COMMENT", "//[^\\n\\r]*", "/")])
+    out
+}
+
+/// The text between the outer braces, without the indentation its lines share.
+priv fn event_block(raw: str) -> str {
+    let open = index_of(raw, "{")
+    let close = last_index_of(raw, "}")
+    let inner = if open >= 0 && close > open { raw[(open + 1).to_u64()..close.to_u64()].clone() } else if open < 0 && raw.len() >= 2 { raw[1..raw.len() - 1].clone() } else { "" }
+    let lines = split(inner.replace("\r", ""), "\n")
+    let first: u64 = 0
+    let last = lines.len()
+    while first < last && is_blank_text(lines[first]) { first += 1 }
+    while last > first && is_blank_text(lines[last - 1]) { last -= 1 }
+    let indent = NONE
+    for line in lines[first..last] {
+        if is_blank_text(line) { continue }
+        indent = std.num.min<u64>(indent, units(line[..skip_space(line, 0)]))
+    }
+    let out: Vec<str> = []
+    for line in lines[first..last] {
+        let from: u64 = 0
+        let k: u64 = 0
+        while k < indent && from < line.len() {
+            from += char_len(line, from)
+            k += 1
+        }
+        out.push(trim_end(line[from..]))
+    }
+    join(out, "\n")
+}
+
+fn Lexemes.one_of(mut r: Lexemes, words: str, expected: str) -> str fails { Fault } { if is_word_in(words, r.name()) { r.take() } else { fail r.wrong(expected) } }
+
+fn Lexemes.event_name(mut r: Lexemes) -> str fails { Fault } {
+    let name = r.expect("EM_ID")?
+    while r.eat(".") { name = "$name.${r.expect("EM_ID")?}" }
+    name
+}
+
+fn Lexemes.event_data_type(mut r: Lexemes) fails { Fault } {
+    if !r.eat("`") { return }
+    r.one_of(EVENT_DATA_TYPES, "a data type")?
+    let _ = r.expect("`")?
+}
+
+fn Lexemes.event_entities(mut r: Lexemes) -> Vec<str> fails { Fault } {
+    let out: Vec<str> = []
+    while true {
+        r.one_of(EVENT_ENTITIES, "an entity type")?
+        out.push(r.expect("EM_ID")?)
+        if !is_word_in(EVENT_ENTITIES, r.name()) { break }
+    }
+    out
+}
+
+struct EventFrame { place: u64, id: str, kind: str, name: str, reset: bool, sources: Vec<str> = [], data_name: str = "", data: str = "" }
+
+fn Lexemes.event_frame(mut r: Lexemes) -> EventFrame fails { Fault } {
+    let place = r.list[r.i].start
+    let reset = r.take() is "rf" | "resetframe"
+    let id = r.expect("EM_FID")?
+    let kind = r.one_of(EVENT_ENTITIES, "an entity type")?
+    let f = EventFrame { place, id, kind, name: r.event_name()?, reset }
+    while r.eat("->>") { f.sources.push(r.expect("EM_FID")?) }
+    if r.eat("[[") {
+        f.data_name = r.expect("EM_ID")?
+        r.expect("]]")?
+    }
+    if r.name() is "`" | "EM_DATA_INLINE" {
+        r.event_data_type()?
+        f.data = r.expect("EM_DATA_INLINE")?
+    }
+    f
+}
+
+fn EventModelDb.lane(mut db: EventModelDb, kind: str, space: Option<str>, mut taken: Map<i64, i64>) -> u64 {
+    let (first, label, prefix) = match kind {
+        "ui" | "processor" => (0i64, "UI/Automation", "UI/A: ")
+        "event" => (200i64, "Events", "Stream: ")
+        _ => (100i64, "Command/Read Model", "C/RM: ")
+    }
+    let shown = if space is .Some(s) { "$prefix$s" } else { label[..].clone() }
+    for i in 0..db.lanes.len() { if db.lanes[i].label == shown && db.lanes[i].index / 100 == first / 100 { return i } }
+    let index: i64 = first
+    if space is .Some(_) {
+        index = taken.lookup(first) ?? (first + 1)
+        taken.insert(first, index + 1)
+    }
+    db.lanes.push(EventLane { index, label: shown })
+    db.lanes.len() - 1
+}
+
+/// Sources connect in frame order, and only those before the frame. Without any, the nearest earlier frame in another lane feeds this one.
+fn EventModelDb.relate(mut db: EventModelDb, frame: EventFrame) {
+    let target = db.boxes.len() - 1
+    if !frame.sources.is_empty() {
+        for i in 0..db.boxes.len() { if contains_text(frame.sources, db.boxes[i].id) { db.relations.push((i, target)) } }
+        return
+    }
+    if frame.reset { return }
+    let i = target
+    while i > 0 {
+        i -= 1
+        if db.boxes[i].lane != db.boxes[target].lane {
+            db.relations.push((i, target))
+            return
+        }
+    }
+}
+
+fn EventModelDb.sort_lanes(mut db: EventModelDb) {
+    let order: Vec<u64> = []
+    for i in 0..db.lanes.len() { order.push(i) }
+    order.sort_by { a, b => db.lanes[a].index.cmp(db.lanes[b].index) }
+    let place: Vec<u64> = std.Vec.filled(order.len(), 0)
+    let sorted: Vec<EventLane> = []
+    for i in 0..order.len() {
+        place[order[i]] = i
+        sorted.push(db.lanes[order[i]].clone())
+    }
+    db.lanes = sorted
+    for i in 0..db.boxes.len() { db.boxes[i].lane = place[db.boxes[i].lane] }
+}
+
+fn parse_event_model(source: str, title: str) -> EventModelDb fails { Fault } {
+    let r = read_lexemes(source, event_terminals())?
+    let db = EventModelDb {}
+    let frames: Vec<EventFrame> = []
+    let blocks: Map<str, str> = Map.new()
+    r.expect("eventmodeling")?
+    while !r.done() {
+        if r.heading(mut db.heading) { continue }
+        match r.name() {
+            "tf" | "timeframe" | "rf" | "resetframe" => frames.push(r.event_frame()?)
+            "entity" => {
+                r.i += 1
+                r.event_name()?
+            }
+            "data" => {
+                r.i += 1
+                let name = r.expect("EM_ID")?
+                r.event_data_type()?
+                let block = r.expect("EM_DATA_BLOCK")?
+                if !blocks.contains(name) { blocks.insert(name, block) }
+            }
+            "note" => {
+                r.i += 1
+                let frame = r.expect("EM_FID")?
+                r.event_data_type()?
+                db.notes.push(EventNote { frame, text: event_block(r.expect("EM_DATA_BLOCK")?) })
+            }
+            "gwt" => {
+                r.i += 1
+                let frame = r.expect("EM_FID")?
+                r.expect("given")?
+                let given = r.event_entities()?
+                let when: Vec<str> = if r.eat("when") { r.event_entities()? } else { [] }
+                r.expect("then")?
+                db.specs.push(EventSpec { frame, given, when, then: r.event_entities()? })
+            }
+            _ => fail r.wrong("a frame, an entity, a data block, a note, or a specification")
+        }
+    }
+    for i in 0..frames.len() {
+        for k in 0..i { if frames[k].id == frames[i].id { fail filled_fault(frames[i].place, "Duplicate event modeling frame ID \"${frames[i].id}\" on line $LINE_HERE", .Semantic) } }
+    }
+    let taken: Map<i64, i64> = Map.new()
+    for f in frames {
+        // Only a name of two parts has a namespace.
+        let parts = split(f.name, ".")
+        let kind = match f.kind {
+            "ui" => "ui"
+            "pcr" | "processor" => "processor"
+            "rmo" | "readmodel" => "readmodel"
+            "cmd" | "command" => "command"
+            _ => "event"
+        }
+        let two = parts.len() == 2
+        let lane = db.lane(kind, if two { .Some(parts[0].clone()) } else { .None }, mut taken)
+        let data = f.data.clone()
+        if blocks.lookup(f.data_name) is .Some(block) { data = block.clone() }
+        db.boxes.push(EventBox { id: f.id.clone(), kind: kind[..].clone(), name: if two { parts[1].clone() } else { f.name.clone() }, lane, reset: f.reset, data: event_block(data) })
+        db.relate(f)
+    }
+    db.sort_lanes()
+    db.heading = db.heading.or(title)
+    db
+}

@@ -1,0 +1,368 @@
+/// Tokens of block diagrams. Port of Pele's `diagrams/block/lexer.ts`.
+namespace mermaid
+
+/// A token whose text differs from what is written.
+fn MarkScan.put(mut l: MarkScan, name: str, text: str, end: u64) {
+    l.out.push(Mark { name: name[..].clone(), text: text[..].clone(), start: l.p })
+    l.p = end
+}
+
+fn MarkScan.fail_here(mut l: MarkScan) -> Vec<Mark> {
+    l.put("", "", l.p)
+    l.out.clone()
+}
+
+priv fn skip_digits(src: str, from: u64) -> u64 {
+    let q = from
+    while is_digit(at(src, q)) { q += 1 }
+    q
+}
+
+priv fn skip_word(src: str, from: u64) -> u64 {
+    let q = from
+    while is_word(at(src, q)) { q += 1 }
+    q
+}
+
+/// Whether `word` is at `q` and isn't the start of a longer one.
+priv fn is_whole_word(src: str, word: str, q: u64) -> bool { starts_at(src, word, q) && !is_word(at(src, q + word.len())) }
+
+/// The end of `.+-[xo>]?` at `from`, or 0.
+priv fn dotted_link_end(src: str, from: u64) -> u64 {
+    let q = from
+    while at(src, q) == '.' { q += 1 }
+    if q == from || at(src, q) != '-' { return 0 }
+    if at(src, q + 1) is 'x' | 'o' | '>' { q + 2 } else { q + 1 }
+}
+
+/// The end of a complete link at `from`, before the white space after it, or 0.
+priv fn block_link_end(src: str, from: u64) -> u64 {
+    let q = if at(src, from) is 'x' | 'o' | '<' { from + 1 } else { from }
+    let line = at(src, q)
+    if line == '.' { return dotted_link_end(src, q) }
+    if line != '-' && line != '=' { return 0 }
+    let k = q + 1
+    while at(src, k) == line { k += 1 }
+    if k - q == 1 { return if line == '-' { dotted_link_end(src, k) } else { 0 } }
+    if at(src, k) is 'x' | 'o' | '>' { return k + 1 }
+    if k - q >= 3 { k } else { 0 }
+}
+
+fn MarkScan.block_quote(mut l: MarkScan) {
+    let markdown = l.byte(1) == '`'
+    l.push(if markdown { "md_string" } else { "string" })
+    l.p += if markdown { 2 } else { 1 }
+}
+
+fn MarkScan.block_link(mut l: MarkScan) -> bool {
+    let e = block_link_end(l.src, l.p)
+    if e > 0 {
+        l.emit("LINK", skip_space(l.src, e))
+        return true
+    }
+    let q: u64 = if l.byte() == '<' { 1 } else { 0 }
+    let (a, b) = (l.byte(q), l.byte(q + 1))
+    if !(a == '-' && b is '-' | '.' || a == '=' && b == '=') { return false }
+    l.push("link_label")
+    l.emit("START_LINK", skip_space(l.src, l.p + q + 2))
+    true
+}
+
+/// `\w+(,\s*\w+)*`
+fn MarkScan.block_ids(mut l: MarkScan, name: str, next: str) -> bool {
+    let k = skip_word(l.src, l.p)
+    if k == l.p { return false }
+    while at(l.src, k) == ',' {
+        let from = skip_space(l.src, k + 1)
+        let to = skip_word(l.src, from)
+        if to == from { break }
+        k = to
+    }
+    l.state = next[..].clone()
+    l.emit(name, k)
+    true
+}
+
+/// The rest of the line.
+fn MarkScan.block_line(mut l: MarkScan, name: str) {
+    l.pop()
+    l.emit_until(name, "\n")
+}
+
+/// A keyword and the white space it needs after it, which starts a state of its own.
+fn MarkScan.block_statement(mut l: MarkScan, word: str, name: str, state: str) -> bool {
+    if !starts_at(l.src, word, l.p) { return false }
+    let from = l.p + word.len()
+    let q = skip_space(l.src, from)
+    if q == from { return false }
+    l.push(state)
+    l.emit(name, q)
+    true
+}
+
+/// A statement's first word, a node's id or a link's line; false when nothing of these is here.
+fn MarkScan.block_word(mut l: MarkScan) -> bool {
+    let src = l.src.clone()
+    let p = l.p
+    match l.byte() {
+        'b' => {
+            if is_whole_word(src, "block-beta", p) {
+                l.emit("BLOCK_DIAGRAM_KEY", p + 10)
+                return true
+            }
+            if starts_at(src, "block:", p) {
+                l.emit("id-block", p + 6)
+                return true
+            }
+            if is_whole_word(src, "block", p) {
+                l.emit("BLOCK_DIAGRAM_KEY", p + 5)
+                return true
+            }
+        }
+        'c' => {
+            if starts_at(src, "columns", p) {
+                let q = skip_space(src, p + 7)
+                if q > p + 7 {
+                    if is_whole_word(src, "auto", q) {
+                        l.put("COLUMNS", "-1", q + 4)
+                        return true
+                    }
+                    let e = skip_digits(src, q)
+                    if e > q {
+                        l.put("COLUMNS", src[q..e], e)
+                        return true
+                    }
+                }
+            } else if starts_at(src, "classDef", p) {
+                if l.block_statement("classDef", "classDef", "classdef") { return true }
+            } else if l.block_statement("class", "class", "class") {
+                return true
+            }
+        }
+        's' => {
+            if starts_at(src, "space", p) {
+                let e = skip_digits(src, p + 6)
+                if at(src, p + 5) == ':' && e > p + 6 {
+                    l.put("SPACE_BLOCK", src[p + 6..e], e)
+                    return true
+                }
+                if is_whole_word(src, "space", p) {
+                    l.put("SPACE_BLOCK", "1", p + 5)
+                    return true
+                }
+            } else if l.block_statement("style", "style", "style") {
+                return true
+            }
+        }
+        'd' | 'l' | 'i' => for (word, name) in [("default", "DEFAULT"), ("linkStyle", "LINKSTYLE"), ("interpolate", "INTERPOLATE")] {
+            if is_whole_word(src, word, p) {
+                l.emit(name, p + word.len())
+                return true
+            }
+        }
+        'a' => {
+            let descr = starts_at(src, "accDescr", p)
+            let q = skip_space(src, p + 8)
+            if descr && at(src, q) == '{' {
+                l.push("acc_descr_multiline")
+                l.p = skip_space(src, q + 1)
+                return true
+            }
+            if (descr || starts_at(src, "accTitle", p)) && at(src, q) == ':' {
+                let name = if descr { "acc_descr" } else { "acc_title" }
+                l.push(name)
+                l.emit(name, skip_space(src, q + 1))
+                return true
+            }
+        }
+        'e' => if is_whole_word(src, "end", p) {
+            l.emit("end", skip_space(src, p + 3))
+            return true
+        }
+        _ => {}
+    }
+    let q = p
+    while q < src.len() && !has_byte("()-:<=>[{}", at(src, q)) && !is_space(src, q) { q += 1 }
+    if q == p { return false }
+    l.emit("NODE_ID", q)
+    true
+}
+
+fn MarkScan.block_start(mut l: MarkScan) -> bool {
+    let c = l.byte()
+    if is_space(l.src, l.p) {
+        l.p = skip_space(l.src, l.p)
+        return true
+    }
+    let d = l.byte(1)
+    if c == '"' {
+        l.block_quote()
+        return true
+    }
+    if c == '<' && d == '[' {
+        l.push("block_arrow")
+        l.emit("BLOCK_ARROW_START", l.p + 2)
+        return true
+    }
+    if c == ':' {
+        let e = skip_digits(l.src, l.p + 1)
+        if e == l.p + 1 { return false }
+        l.put("SIZE", l.src[l.p + 1..e], e)
+        return true
+    }
+    let opener: u64 = match c {
+        '-' => if d == ')' { 2 } else { 0 }
+        '(' => if d is '-' | '[' { 2 } else if d == '(' { if l.byte(2) == '(' { 3 } else { 2 } } else { 1 }
+        ')' | '{' => if d == c { 2 } else { 1 }
+        '>' => 1
+        '[' => if d is '[' | '|' | '(' | '\\' | '/' { 2 } else { 1 }
+        _ => 0
+    }
+    if opener > 0 {
+        l.push("node")
+        l.emit("NODE_DSTART", l.p + opener)
+        return true
+    }
+    if c is '-' | '=' | '<' { l.block_link() } else { l.block_word() }
+}
+
+fn MarkScan.block_node(mut l: MarkScan) -> bool {
+    let (c, d) = (l.byte(), l.byte(1))
+    if c == '"' {
+        l.block_quote()
+        return true
+    }
+    let len: u64 = match c {
+        '(' => if d == '-' { 2 } else if d == '(' { if l.byte(2) == '(' { 3 } else { 2 } } else { 1 }
+        ')' => if d == ')' { if l.byte(2) == ')' { 3 } else { 2 } } else if d == ']' { 2 } else { 1 }
+        '}' => if d == '}' { 2 } else { 1 }
+        '-' => if d == ')' { 2 } else { 0 }
+        ']' => if d is ']' | ')' | '>' { 2 } else { 1 }
+        '\\' | '/' => if d == ']' { 2 } else { 0 }
+        _ => 0
+    }
+    if len == 0 { return false }
+    l.pop()
+    l.emit("NODE_DEND", l.p + len)
+    true
+}
+
+fn MarkScan.block_direction(mut l: MarkScan) -> bool {
+    let c = l.byte()
+    if c == ')' {
+        l.pop()
+        l.pop()
+        l.put("BLOCK_ARROW_END", "]>", skip_space(l.src, l.p + 1))
+        return true
+    }
+    let from = skip_space(l.src, if c == ',' { l.p + 1 } else { l.p })
+    for word in ["right", "left", "x", "y", "up", "down"] {
+        if starts_at(l.src, word, from) {
+            l.put("DIR", word, skip_space(l.src, from + word.len()))
+            return true
+        }
+    }
+    false
+}
+
+/// One token or change of state in the state the lexer is in; false when no rule applies.
+fn MarkScan.block_step(mut l: MarkScan) -> bool {
+    let c = l.byte()
+    match l.state {
+        "" => return l.block_start()
+        "node" => return l.block_node()
+        "arrow_direction" => return l.block_direction()
+        "string" => {
+            if c == '"' {
+                l.pop()
+                l.p += 1
+            } else {
+                l.emit_until("STR", "\"")
+            }
+        }
+        "md_string" => {
+            if c == '`' && l.byte(1) == '"' {
+                l.pop()
+                l.p += 2
+            } else if c is '`' | '"' {
+                return false
+            } else {
+                let q = l.p + 1
+                while q < l.src.len() && !(at(l.src, q) is '`' | '"') { q += 1 }
+                l.emit("MD_STR", q)
+            }
+        }
+        "block_arrow" => {
+            if c == '"' {
+                l.block_quote()
+                return true
+            }
+            let q = skip_space(l.src, l.p + 2)
+            if c != ']' || l.byte(1) != '>' || at(l.src, q) != '(' { return false }
+            l.push("arrow_direction")
+            l.p = q + 1
+        }
+        "link_label" => {
+            if c == '"' {
+                if l.byte(1) == '`' {
+                    l.block_quote()
+                } else {
+                    l.emit("LINK_LABEL", l.p + 1)
+                    l.push("string")
+                }
+                return true
+            }
+            let e = block_link_end(l.src, skip_space(l.src, l.p))
+            if e == 0 { return false }
+            l.pop()
+            l.emit("LINK", skip_space(l.src, e))
+        }
+        "classdef" => {
+            let k = if starts_at(l.src, "DEFAULT", l.p) { l.p + 7 } else { l.p }
+            let q = skip_space(l.src, k)
+            let own = k > l.p && q > k
+            if !own {
+                k = skip_word(l.src, l.p)
+                q = skip_space(l.src, k)
+            }
+            if k == l.p || q == k { return false }
+            l.state = "classdef_styles"
+            l.emit(if own { "DEFAULT_CLASSDEF_ID" } else { "CLASSDEF_ID" }, q)
+        }
+        "classdef_styles" => l.block_line("CLASSDEF_STYLEOPTS")
+        "class" => return l.block_ids("CLASSENTITY_IDS", "class_style")
+        "class_style" => l.block_line("STYLECLASS")
+        "style" => return l.block_ids("STYLE_ENTITY_IDS", "style_definition")
+        "style_definition" => l.block_line("STYLE_DEFINITION_DATA")
+        "acc_title" => l.block_line("acc_title_value")
+        "acc_descr" => l.block_line("acc_descr_value")
+        _ => {
+            if c == '}' {
+                l.pop()
+                l.p += 1
+            } else {
+                l.emit_until("acc_descr_multiline_value", "}")
+            }
+        }
+    }
+    true
+}
+
+priv fn read_block_marks(src: str) -> Vec<Mark> {
+    let l = MarkScan.of(src)
+    while !l.done() { if !l.block_step() { return l.fail_here() } }
+    let last = match l.state {
+        "" => "EOF"
+        "string" => "STR"
+        "classdef_styles" => "CLASSDEF_STYLEOPTS"
+        "class_style" => "STYLECLASS"
+        "style_definition" => "STYLE_DEFINITION_DATA"
+        "acc_title" => "acc_title_value"
+        "acc_descr" => "acc_descr_value"
+        "acc_descr_multiline" => "acc_descr_multiline_value"
+        _ => ""
+    }
+    if !last.is_empty() { l.emit(last, l.p) }
+    l.emit("$$end", l.p)
+    l.out
+}

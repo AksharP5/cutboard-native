@@ -1,0 +1,258 @@
+/// The lines between the blocks of a block diagram. Port of the routing in Pele's `diagrams/block/render.ts`.
+namespace mermaid
+
+const BLOCK_CORNER: f64 = 8.0
+const HALF_SQRT: f64 = 0.7071067811865476
+const LABEL_SPOTS: [f64; 5] = [0.5, 0.3, 0.7, 0.15, 0.85]
+
+/// Something that lines and labels keep off: a block, or the title of a container, whose `view` is `NONE`.
+struct BlockObstacle { view: u64, x: f64, y: f64, bw: f64, bh: f64 }
+
+fn BlockView.is_shape(v: BlockView, shape: str) -> bool { v.kind is .Leaf && v.shape == shape }
+
+fn BlockView.is_round(v: BlockView) -> bool { v.is_shape("circle") || v.is_shape("dbl-circ") }
+
+/// Where a vertical line at `x` meets the outline, below the center when `sign` is 1 and above it when it is -1.
+fn BlockView.edge_y(v: BlockView, x: f64, sign: f64) -> f64 {
+    let hw = v.bw / 2.0
+    let hh = v.bh / 2.0
+    let dx = (x - v.x).abs()
+    let reach = if v.is_round() {
+        std.f64.sqrt(geo.js.max(hw * hw - dx * dx, 0.0))
+    } else if v.is_shape("diam") {
+        hh * geo.js.max(1.0 - dx / hw, 0.0)
+    } else if v.kind is .Leaf {
+        hh - shape_inset(v.shape, v.bw, v.bh, if sign > 0.0 { 2 } else { 0 })
+    } else if v.kind is .Arrow && arrow_axis(v.mask) == "x" {
+        hh - HEAD_OVERHANG
+    } else {
+        hh
+    }
+    v.y + sign * reach
+}
+
+/// Where a horizontal line at `y` meets the outline, right of the center when `sign` is 1 and left of it when it is -1.
+fn BlockView.edge_x(v: BlockView, y: f64, sign: f64) -> f64 {
+    let hw = v.bw / 2.0
+    let hh = v.bh / 2.0
+    let dy = (y - v.y).abs()
+    let reach = if v.is_round() {
+        std.f64.sqrt(geo.js.max(hh * hh - dy * dy, 0.0))
+    } else if v.is_shape("diam") {
+        hw * geo.js.max(1.0 - dy / hh, 0.0)
+    } else if v.kind is .Leaf {
+        hw - shape_inset(v.shape, v.bw, v.bh, if sign > 0.0 { 1 } else { 3 })
+    } else if v.kind is .Arrow && arrow_axis(v.mask) == "y" {
+        hw - HEAD_OVERHANG
+    } else {
+        hw
+    }
+    v.x + sign * reach
+}
+
+/// Where the line from the center to (tx, ty) leaves the outline.
+fn BlockView.border(v: BlockView, tx: f64, ty: f64) -> (f64, f64) {
+    let dx = tx - v.x
+    let dy = ty - v.y
+    let hw = v.bw / 2.0
+    let hh = v.bh / 2.0
+    let k: f64 = if v.is_round() {
+        hw / or_one(hypot(dx, dy))
+    } else if v.is_shape("diam") {
+        1.0 / or_one(dx.abs() / hw + dy.abs() / hh)
+    } else if dx == 0.0 && dy == 0.0 {
+        0.0
+    } else {
+        geo.js.min(if dx == 0.0 { std.f64.INFINITY } else { hw / dx.abs() }, if dy == 0.0 { std.f64.INFINITY } else { hh / dy.abs() })
+    }
+    (v.x + dx * k, v.y + dy * k)
+}
+
+priv fn or_one(x: f64) -> f64 { if x == 0.0 || x.is_nan() { 1.0 } else { x } }
+
+fn BlockObstacle.crosses(o: BlockObstacle, x1: f64, y1: f64, x2: f64, y2: f64) -> bool {
+    let l = o.x - o.bw / 2.0 + 1.0
+    let r = o.x + o.bw / 2.0 - 1.0
+    let t = o.y - o.bh / 2.0 + 1.0
+    let b = o.y + o.bh / 2.0 - 1.0
+    if x1 < l && x2 < l || x1 > r && x2 > r || y1 < t && y2 < t || y1 > b && y2 > b { return false }
+    if x1 == x2 || y1 == y2 { return true }
+    // The segment is diagonal and its bounding box overlaps: the box is hit unless all four corners are on one side.
+    let dx = x2 - x1
+    let dy = y2 - y1
+    let first = geo.js.sign(dx * (t - y1) - dy * (l - x1))
+    if first == 0.0 { return true }
+    for (x, y) in [(r, t), (r, b), (l, b)] { if geo.js.sign(dx * (y - y1) - dy * (x - x1)) != first { return true } }
+    false
+}
+
+/// How many obstacles other than the blocks `s` and `t` a route crosses.
+priv fn route_hits(points: [f64], s: u64, t: u64, obstacles: [BlockObstacle]) -> u64 {
+    let count: u64 = 0
+    for o in obstacles {
+        if o.view == s || o.view == t { continue }
+        for k in 0..points.len() / 2 - 1 {
+            if o.crosses(points[2 * k], points[2 * k + 1], points[2 * k + 2], points[2 * k + 3]) {
+                count += 1
+                break
+            }
+        }
+    }
+    count
+}
+
+/// From one block inside another to the nearest side of the outer one.
+priv fn inner_route(s: BlockView, t: BlockView) -> Vec<f64> {
+    let first = s.bw * s.bh <= t.bw * t.bh
+    let (inner, outer) = if first { (s.clone(), t.clone()) } else { (t.clone(), s.clone()) }
+    let up = inner.y - inner.bh / 2.0 - (outer.y - outer.bh / 2.0)
+    let down = outer.y + outer.bh / 2.0 - (inner.y + inner.bh / 2.0)
+    let left = inner.x - inner.bw / 2.0 - (outer.x - outer.bw / 2.0)
+    let right = outer.x + outer.bw / 2.0 - (inner.x + inner.bw / 2.0)
+    let least = geo.js.min(geo.js.min(up, down), geo.js.min(left, right))
+    let p: [f64; 4] = if least == down {
+        [inner.x, inner.edge_y(inner.x, 1.0), inner.x, outer.y + outer.bh / 2.0]
+    } else if least == up {
+        [inner.x, inner.edge_y(inner.x, -1.0), inner.x, outer.y - outer.bh / 2.0]
+    } else if least == right {
+        [inner.edge_x(inner.y, 1.0), inner.y, outer.x + outer.bw / 2.0, inner.y]
+    } else {
+        [inner.edge_x(inner.y, -1.0), inner.y, outer.x - outer.bw / 2.0, inner.y]
+    }
+    if first { [p[0], p[1], p[2], p[3]] } else { [p[2], p[3], p[0], p[1]] }
+}
+
+/// A straight line where the two blocks share a row or a column, otherwise one bend between facing sides.
+priv fn route_block_edge(views: [BlockView], si: u64, ti: u64, shift: f64, obstacles: Option<Vec<BlockObstacle>>) -> Vec<f64> {
+    let s = views[si]
+    let t = views[ti]
+    let x1 = geo.js.max(s.x - s.bw / 2.0, t.x - t.bw / 2.0)
+    let x2 = geo.js.min(s.x + s.bw / 2.0, t.x + t.bw / 2.0)
+    let y1 = geo.js.max(s.y - s.bh / 2.0, t.y - t.bh / 2.0)
+    let y2 = geo.js.min(s.y + s.bh / 2.0, t.y + t.bh / 2.0)
+    let over_x = x2 - x1 > 6.0
+    let over_y = y2 - y1 > 6.0
+    let right = if t.x > s.x { 1.0 } else { -1.0 }
+    let down = if t.y > s.y { 1.0 } else { -1.0 }
+    if over_x && over_y { return inner_route(s, t) }
+    if over_x {
+        let margin = geo.js.min(6.0, (x2 - x1) / 2.0)
+        let x = geo.js.min(geo.js.max((x1 + x2) / 2.0 + shift, x1 + margin), x2 - margin)
+        return [x, s.edge_y(x, down), x, t.edge_y(x, -down)]
+    }
+    if over_y {
+        let margin = geo.js.min(6.0, (y2 - y1) / 2.0)
+        let y = geo.js.min(geo.js.max((y1 + y2) / 2.0 + shift, y1 + margin), y2 - margin)
+        return [s.edge_x(y, right), y, t.edge_x(y, -right), y]
+    }
+    let across: Vec<f64> = [s.edge_x(s.y, right), s.y, t.x, s.y, t.x, t.edge_y(t.x, -down)]
+    let along: Vec<f64> = [s.x, s.edge_y(s.x, down), s.x, t.y, t.edge_x(t.y, -right), t.y]
+    let wide = (t.x - s.x).abs() >= (t.y - s.y).abs()
+    let best = if wide { across.clone() } else { along.clone() }
+    let .Some(found) = obstacles else { return best }
+    let least = route_hits(best, si, ti, found)
+    if least == 0 { return best }
+    let other = if wide { along } else { across }
+    let count = route_hits(other, si, ti, found)
+    if count < least {
+        best = other
+        least = count
+    }
+    if least == 0 { return best }
+    let from = s.border(t.x, t.y)
+    let to = t.border(s.x, s.y)
+    let direct: Vec<f64> = [from.0, from.1, to.0, to.1]
+    if route_hits(direct, si, ti, found) < least { direct } else { best }
+}
+
+/// The path through two or three points, with the bend rounded and room left for the markers.
+priv fn trace_route(p: [f64], start: f64, end: f64) -> EdgePath {
+    let n = p.len()
+    let (sx, sy, ex, ey) = (p[0], p[1], p[n - 2], p[n - 1])
+    let (ax, ay) = (p[2] - sx, p[3] - sy)
+    let first = hypot(ax, ay)
+    ax /= or_one(first)
+    ay /= or_one(first)
+    let (bx, by) = (ex - p[n - 4], ey - p[n - 3])
+    let last = hypot(bx, by)
+    bx /= or_one(last)
+    by /= or_one(last)
+    let start_trim = start
+    let end_trim = end
+    if n == 4 && start + end > first {
+        let scale = first / (start + end)
+        start_trim *= scale
+        end_trim *= scale
+    }
+    start_trim = geo.js.min(start_trim, first)
+    end_trim = geo.js.min(end_trim, last)
+    let d = "M${xy(sx + ax * start_trim, sy + ay * start_trim)}"
+    if n == 6 {
+        let r = geo.js.max(0.0, geo.js.min(BLOCK_CORNER, geo.js.min(first - start_trim, last - end_trim)))
+        d.push("L${xy(p[2] - ax * r, p[3] - ay * r)}Q${xy(p[2], p[3])} ${xy(p[2] + bx * r, p[3] + by * r)}")
+    }
+    d.push("L${xy(ex - bx * end_trim, ey - by * end_trim)}")
+    EdgePath { d, sx, sy, sdx: -ax, sdy: -ay, ex, ey, edx: bx, edy: by }
+}
+
+/// A line from a block to itself is an arc around the block's top right corner, or around the matching point on a round or diamond outline. The angles
+/// are where it leaves and returns.
+struct BlockLoop { x: f64, y: f64, r: f64, from: f64, to: f64 }
+
+fn BlockView.loop_arc(v: BlockView, k: u64) -> BlockLoop {
+    let hw = v.bw / 2.0
+    let hh = v.bh / 2.0
+    let r = geo.js.max(1.0, geo.js.min(10.0 + 5.0 * (k.to_f64() - 1.0), geo.js.min(hw, hh)))
+    if v.is_round() {
+        let x = v.x + hw * HALF_SQRT
+        let y = v.y - hw * HALF_SQRT
+        let half = 2.0 * std.f64.asin(geo.js.min(1.0, r / (2.0 * hw)))
+        let angles: [f64; 2] = [std.f64.PI / 4.0 + half, std.f64.PI / 4.0 - half]
+        for i in 0..2 { angles[i] = geo.js.atan2(v.y - hw * geo.js.sin(angles[i]) - y, v.x + hw * geo.js.cos(angles[i]) - x) }
+        return BlockLoop { x, y, r, from: angles[0], to: angles[1] }
+    }
+    if v.is_shape("diam") {
+        let slope = geo.js.atan2(hh, hw)
+        return BlockLoop { x: v.x + hw / 2.0, y: v.y - hh / 2.0, r, from: slope + std.f64.PI, to: slope }
+    }
+    BlockLoop { x: v.x + hw, y: v.y - hh, r, from: std.f64.PI, to: std.f64.PI / 2.0 }
+}
+
+fn BlockLoop.path(l: BlockLoop, start_trim: f64, end_trim: f64) -> EdgePath {
+    let r = l.r
+    let from = l.from + start_trim / r
+    let to = l.to - end_trim / r
+    let sweep = (to - from) % std.f64.TAU
+    if sweep <= 0.0 { sweep += std.f64.TAU }
+    let (x1, y1) = (l.x + r * geo.js.cos(from), l.y + r * geo.js.sin(from))
+    let (x2, y2) = (l.x + r * geo.js.cos(to), l.y + r * geo.js.sin(to))
+    let (sx, sy) = (l.x + r * geo.js.cos(l.from), l.y + r * geo.js.sin(l.from))
+    let (ex, ey) = (l.x + r * geo.js.cos(l.to), l.y + r * geo.js.sin(l.to))
+    // Each marker lies along the chord it covers, so it follows the curve instead of the tangent at its tip.
+    let sl = hypot(sx - x1, sy - y1)
+    let el = hypot(ex - x2, ey - y2)
+    EdgePath {
+        d: "M${xy(x1, y1)}A${xy(r, r)} 0 ${if sweep > std.f64.PI { "1" } else { "0" }} 1 ${xy(x2, y2)}"
+        sx
+        sy
+        sdx: if sl > 0.0 { (sx - x1) / sl } else { geo.js.sin(l.from) }
+        sdy: if sl > 0.0 { (sy - y1) / sl } else { -geo.js.cos(l.from) }
+        ex
+        ey
+        edx: if el > 0.0 { (ex - x2) / el } else { -geo.js.sin(l.to) }
+        edy: if el > 0.0 { (ey - y2) / el } else { geo.js.cos(l.to) }
+    }
+}
+
+/// Whether a label of the given size covers anything but the two blocks that its line joins.
+priv fn covers_any(x: f64, y: f64, w: f64, h: f64, s: u64, t: u64, obstacles: [BlockObstacle]) -> bool {
+    for o in obstacles { if (o.view == NONE || o.view != s && o.view != t) && (x - o.x).abs() < (w + o.bw) / 2.0 && (y - o.y).abs() < (h + o.bh) / 2.0 { return true } }
+    false
+}
+
+/// The place on a leg, from 0 to 1, where a label covers nothing.
+priv fn label_spot(leg: [f64], w: f64, h: f64, s: u64, t: u64, obstacles: Option<Vec<BlockObstacle>>) -> f64 {
+    let .Some(found) = obstacles else { return 0.5 }
+    for spot in LABEL_SPOTS { if !covers_any(leg[0] + (leg[2] - leg[0]) * spot, leg[1] + (leg[3] - leg[1]) * spot, w, h, s, t, found) { return spot } }
+    0.5
+}
