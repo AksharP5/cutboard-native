@@ -24,6 +24,7 @@ Each folder under `app/` is one Blood package. A package may only depend on pack
 | `widget` | immediate UI toolkit over `raster` display lists | component primitives |
 | `chrome` | toolbar, panels, menus, dialogs, sidebar, search, stats, help, command palette, i18n | `excalidraw/components` |
 | `platform` | window, input, clipboard, dialogs, cursors, IME, presentation, paths | SDL3 |
+| `web` | live pages in embeds: where they go, their web views and input | `App.renderEmbeddables`; WebKitGTK |
 | `service` | local socket, command protocol, CLI, MCP | replaces `agent/` |
 | `cutboard` | `main`: wires everything together | |
 
