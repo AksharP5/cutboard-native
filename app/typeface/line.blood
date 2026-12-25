@@ -97,9 +97,10 @@ priv fn measure_words(mut fonts: Fonts, text: str, font: Font) -> i64 {
             total += known.width
         } else {
             let width: i64 = 0
+            let guesses = fonts.missing.guesses
             fonts.line.clear()
             shape_word(mut fonts, text, start, end, false, stack, font.size, mut width)
-            fonts.widths[slot] = Width { key, width }
+            if fonts.missing.guesses == guesses { fonts.widths[slot] = Width { key, width } }
             total += width
         }
         start = end
@@ -307,7 +308,10 @@ pub fn Fonts.note_missing(mut fonts: Fonts, from: u64, to: u64, stack: u64) {
 priv fn shape_item(
     mut fonts: Fonts, item: Item, from: u64, to: u64, stack: u64, start: u64, size: f64, is_rtl: bool, mut pen: i64,
 ) {
-    if item.is_emoji { fonts.missing.wants_emoji = true }
+    if item.is_emoji {
+        fonts.missing.wants_emoji = true
+        if fonts.emoji.is_none() { fonts.note_guess() }
+    }
     let count = fonts.candidates(item.is_emoji, stack)
     let place = start
     while place < count {
@@ -319,6 +323,7 @@ priv fn shape_item(
     if is_last {
         // Nothing has these characters: the font tried first shows its box for them.
         fonts.note_missing(from, to, stack)
+        fonts.note_guess()
         for i in 0..count {
             if fonts.candidate(item.is_emoji, stack, i) is .Some(tried) && tried != XIAOLAI.first && is_meant_for(tried, fonts.chars, 0, fonts.chars.len()) {
                 face = tried

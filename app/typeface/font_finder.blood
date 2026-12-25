@@ -9,6 +9,10 @@ priv struct Missing {
     looked_for_emoji: bool = false
     /// Characters that were handed out by `take_missing`: they are being looked for, or no font has them.
     asked: Vec<u32> = []
+    /// How many times `take_missing` was not followed by `add` yet.
+    searches: u32 = 0
+    /// Counts the pieces of text that were shaped with a box or a stand-in for something that may still be found.
+    guesses: u64 = 0
 }
 
 /// Characters no open font has, and whether the emoji font is needed.
@@ -19,7 +23,20 @@ pub fn Fonts.needs_system(fonts: Fonts) -> bool {
     !fonts.missing.chars.is_empty() || fonts.missing.wants_emoji && !fonts.missing.looked_for_emoji
 }
 
-/// What came up missing since the last call. Each character is handed out once.
+/// Whether fonts may still come, so that text without its font has a width that won't last.
+pub fn Fonts.is_waiting(fonts: Fonts) -> bool { fonts.needs_system() || fonts.missing.searches > 0 }
+
+/// Whether some of the text has no font yet and may get one. What is missing is noted for `take_missing`.
+pub fn Fonts.lacks_font_for(mut fonts: Fonts, text: str, font: Font) -> bool {
+    let before = fonts.missing.guesses
+    let _ = get_text_width(mut fonts, text, font)
+    fonts.missing.guesses != before
+}
+
+fn Fonts.note_guess(mut fonts: Fonts) { if fonts.is_waiting() { fonts.missing.guesses += 1 } }
+
+/// What came up missing since the last call. Each character is handed out once. What `FontFinder.find` makes of it has
+/// to go to `add`, even when it is empty.
 pub fn Fonts.take_missing(mut fonts: Fonts) -> Option<Wanted> {
     if !fonts.needs_system() { return .None }
     let emoji = fonts.missing.wants_emoji && !fonts.missing.looked_for_emoji
@@ -27,6 +44,7 @@ pub fn Fonts.take_missing(mut fonts: Fonts) -> Option<Wanted> {
     let chars: Vec<u32> = []
     std.mem.swap(mut fonts.missing.chars, mut chars)
     for cp in chars { fonts.missing.asked.push(cp) }
+    fonts.missing.searches += 1
     .Some(Wanted { chars, emoji })
 }
 
@@ -34,6 +52,7 @@ pub fn Fonts.take_missing(mut fonts: Fonts) -> Option<Wanted> {
 /// to be measured and laid out again.
 pub fn Fonts.add(mut fonts: Fonts, move found: Found) -> bool {
     let Found { files, faces, emoji } = move found
+    if fonts.missing.searches > 0 { fonts.missing.searches -= 1 }
     if faces.is_empty() {
         close_files(move files)
         return false
