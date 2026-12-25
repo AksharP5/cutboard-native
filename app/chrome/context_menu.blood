@@ -13,7 +13,7 @@ fn describe_context_menu(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) 
         for entry in entries {
             match entry {
                 .Separator => ui.menu_separator()
-                .Do(name) => context_item(p, mut e, mut ui, name, has_ticks, mut chosen)
+                .Do(name) => context_item(p, mut e, mut ui, name, has_ticks, mut chosen, disabled: menu.kind is .Text && !e.can_edit_text_by(name))
                 .Arrange(sections) => ui.submenu(p.t("labels.arrange"), widget.MenuItem { icon: .Some(widget.Icon.Arrange) }) { ui =>
                     for i in 0..sections.len() {
                         if i > 0 { ui.menu_separator() }
@@ -26,15 +26,23 @@ fn describe_context_menu(mut p: Parts, mut e: editor.Editor, mut ui: widget.Ui) 
     if stays && chosen.is_none() { return }
     // Closed first: actions look at whether it is open.
     e.state.context_menu = .None
-    if chosen is .Some(name) { let _ = p.run_named(mut e, name, .ContextMenu) } else { p.commit(mut e) }
+    if menu.kind is .Text {
+        if chosen is .Some(name) { e.edit_text_by(name) }
+        p.commit(mut e)
+    } else if chosen is .Some(name) {
+        let _ = p.run_named(mut e, name, .ContextMenu)
+    } else {
+        p.commit(mut e)
+    }
 }
 
-priv fn context_item(p: Parts, mut e: editor.Editor, mut ui: widget.Ui, name: editor.ActionName, has_ticks: bool, mut chosen: Option<editor.ActionName>) {
+priv fn context_item(p: Parts, mut e: editor.Editor, mut ui: widget.Ui, name: editor.ActionName, has_ticks: bool, mut chosen: Option<editor.ActionName>, disabled: bool = false) {
     let item = widget.MenuItem {
         icon: menu_icon(mut e, name)
         shortcut: p.hint_keys(name.shortcut())
         is_on: if has_ticks { .Some(e.is_checked(name) == .Some(true)) } else { .None }
         is_danger: name is .DeleteSelectedElements
+        disabled
     }
     if ui.menu_item(p.t(e.action_label(name)), item) { chosen = .Some(name) }
 }

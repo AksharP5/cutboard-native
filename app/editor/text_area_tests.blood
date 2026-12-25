@@ -1,0 +1,148 @@
+/// What the keys, the mouse, input methods and undo do to a text that is edited, against upstream's `App` in a real
+/// Chrome (`oracle/editor/text-area.ts`).
+namespace editor
+
+/// The editor as the recorder set it up: the text at 300, 260, or in a box of its own, and all of it selected.
+fn open_recorded(c: std.json.Cursor) -> Editor needs { std.sys.Fs } fails { std.sys.IoError } {
+    let number = { key, other => if (c.field(key) ?? .None) is .Some(v) { v.as_f64() ?? other } else { other } }
+    let words = json_text(c, "text")
+    let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
+    let env = model.Env.for_tests(5)
+    let box = number("box", 0.0)
+    let width = number("width", 0.0)
+    let align = json_text(c, "align")
+    let text = shape.new_text_element(model.Element {
+        ty: .Text, text: words.clone(), original_text: words, x: 300.0, y: 260.0, angle: number("angle", 0.0), font_size: 20.0
+        font_family: .BuiltIn(number("family", 5.0).to_u32()), index: .Some("a1"), auto_resize: width == 0.0
+        text_align: if box > 0.0 || align == "center" { .Center } else if align == "right" { .Right } else { .Left }
+        vertical_align: if box > 0.0 { .Middle } else { .Top }, container_id: if box > 0.0 { .Some("box") } else { .None }
+    }, mut env, mut fonts)
+    text.id = "text"
+    if width > 0.0 { text.width = width }
+    let elements = [move text]
+    if box > 0.0 {
+        let around = model.Element { id: "box", ty: .Rectangle, x: 300.0, y: 200.0, width: box, height: 180.0, index: .Some("a0") }
+        around.bound_elements = .Some([model.BoundElement { ty: .Text, id: "text" }])
+        elements.insert(0, move around)
+    }
+    let e = Editor.new(model.Scene.new(move elements), model.AppState { width: 1200.0, height: 800.0, zen_mode_enabled: true, zoom: number("zoom", 1.0) }, move fonts)
+    e.ui.panels = SidePanels { styles: .None }
+    start_event(mut e, 0.0)
+    e.store.schedule(.Never)
+    settle(mut e)
+    edit_text(mut e, "text", true)
+    settle(mut e)
+    move e
+}
+
+struct Clipboard { text: str = "" }
+
+fn Clipboard.serve(mut c: Clipboard, mut e: Editor, requests: Vec<Request>) {
+    for r in requests {
+        match r {
+            .WriteClipboard { content, .. } => c.text = content.text.clone()
+            .ReadClipboard { id } => { let _ = e.handle(.Reply(.Clipboard { id, content: ClipboardContent { text: c.text.clone() } }), e.now + 1.0) }
+            _ => {}
+        }
+    }
+}
+
+fn play_key(mut e: Editor, mut clipboard: Clipboard, combination: str) {
+    let mods = Mods { ctrl: combination.contains("ctrl+"), shift: combination.contains("shift+") }
+    let key = combination.replace("ctrl+", "").replace("shift+", "")
+    let is_letter = key.len() == 1 && key != " "
+    let code = if is_letter { "Key${std.text.upper(key)}" } else if key == " " { "Space" } else { key.clone() }
+    let types = !mods.ctrl && (is_letter || key == " ")
+    let asked = e.handle(.Key(Key { key: key.clone(), code: move code, mods }), e.now + 10.0)
+    clipboard.serve(mut e, move asked)
+    if types { let _ = e.handle(.Text { text: key }, e.now + 1.0) }
+}
+
+fn play_step(mut e: Editor, mut clipboard: Clipboard, step: std.json.Cursor) fails { std.json.JsonError } {
+    let what = step.index(0)?.as_str()?
+    match what {
+        "key" | "type" => play_key(mut e, mut clipboard, step.index(1)?.as_str()?)
+        "paste" => {
+            clipboard.text = step.index(1)?.as_str()?
+            play_key(mut e, mut clipboard, "ctrl+v")
+        }
+        "select" => e.text_editor.select(step.index(1)?.as_f64()?.to_u64(), step.index(2)?.as_f64()?.to_u64())
+        "compose" => {
+            let text = step.index(1)?.as_str()?
+            let cursor = step.index(2)?.as_f64()?
+            if cursor < 0.0 { let _ = e.handle(.Text { text }, e.now + 10.0) } else { let _ = e.handle(.Compose(Composition { text, cursor: cursor.to_u64() }), e.now + 10.0) }
+        }
+        _ => {
+            let held = step.index(4)?.as_str()?
+            let phase: Phase = match what { "down" => .Down, "move" => .Move, _ => .Up }
+            let button: Button = if held.contains("right") { .Right } else { .Left }
+            let buttons: u32 = if phase is .Up { 0 } else if button is .Right { 2 } else { 1 }
+            let _ = e.handle(.Pointer(Pointer {
+                phase, button, buttons, x: step.index(1)?.as_f64()?, y: step.index(2)?.as_f64()?, clicks: step.index(3)?.as_f64()?.to_u32(), mods: Mods { shift: held.contains("shift") }
+            }), e.now + 10.0)
+        }
+    }
+}
+
+/// The text with `[` and `]` around the selection and `|` at the caret.
+fn with_marks(text: str, anchor: u64, head: u64) -> str {
+    let (from, to) = (std.num.min(anchor, head), std.num.max(anchor, head))
+    if to > text.len() { return "$text ($anchor, $head)" }
+    if from == to { return "${text[0..from]}|${text[from..]}" }
+    if head == from { "${text[0..from]}[|${text[from..to]}]${text[to..]}" } else { "${text[0..from]}[${text[from..to]}|]${text[to..]}" }
+}
+
+fn state_of(e: Editor) -> str {
+    let f = e.text_editor.field
+    let (text, from, _) = f.shown()
+    let (anchor, head) = if f.preedit.is_some() { (f.caret(), f.caret()) } else { (f.anchor, f.head) }
+    let _ = from
+    with_marks(text, anchor, head)
+}
+
+/// Replays the recorded cases whose names have `kind` in them.
+fn check_recorded(kind: str) {
+    provide { std.sys.SystemFs } {
+        let source = std.sys.Fs.read_text("app/editor/fixtures/text_area.json")?
+        let cases = std.json.Cursor.new(source)
+        let wrong = ""
+        let failed: u64 = 0
+        let steps_seen: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let name = c.field("name")?.as_str()?
+            if !name.contains(kind) { continue }
+            let e = open_recorded(c)?
+            let clipboard = Clipboard {}
+            let steps = c.field("steps")?
+            let n: u64 = 0
+            while steps.next_elem()? is .Some(row) {
+                let step = row.index(0)?
+                let before = state_of(e)
+                play_step(mut e, mut clipboard, step)?
+                n += 1
+                let .Ok(said) = try row.index(1) else { continue }
+                let text = said.as_str()?
+                steps_seen += 1
+                let want = with_marks(text, row.index(2)?.as_f64()?.to_u64(), row.index(3)?.as_f64()?.to_u64())
+                let now = state_of(e)
+                let i = e.find(.Some("text")) ?? 0
+                let shown = (try row.index(4)?.as_str()).ok() ?? text
+                let width = row.index(5)?.as_f64()?
+                let trouble = if now != want { "$now, not $want" } else if e.scene.elements[i].text != shown { "wraps as ${e.scene.elements[i].text}, not $shown" } else if (e.scene.elements[i].width - width).abs() > 0.01 { "is ${e.scene.elements[i].width} wide, not $width" } else { "" }
+                if trouble != "" {
+                    failed += 1
+                    wrong.push("\n$name.$n ${step.raw()}: $before -> $trouble")
+                    break
+                }
+            }
+            (move e).close().close()
+        }
+        if !wrong.is_empty() { std.test.fail_msg("$failed cases$wrong") }
+        assert steps_seen > 100
+    }
+}
+
+test "typed keys do what they do in Chrome" { check_recorded(" keys ") }
+test "the mouse does what it does in Chrome" { check_recorded(" mouse ") }
+test "undo goes back as in Chrome" { check_recorded(" undo ") }
+test "input methods write as in Chrome" { check_recorded(" compose ") }
