@@ -46,6 +46,7 @@ The recorded suites in `app/editor/fixtures` compare the headless Blood editor w
 
 - When the window regains the keyboard during a drag, upstream may show the cursor of an element that is no longer there, until the mouse moves: its last hit test is kept although the element has moved. Cutboard looks again.
 - Frame names are hit on the canvas, where upstream has HTML over it.
+- The search panel looks again after every change of the drawing. Upstream misses changes that do not replace its list of elements, like a nudge, and after the others forgets which match was in focus. Words typed before the panel is closed are not looked for once it is.
 - What a browser's text area does by itself is recorded from the real `App` in Chrome 155 on Linux (`oracle/editor/text-area.ts`): the caret by keys and mouse, deleting, undo while typing, the clipboard and input methods. Not compared: the keys of macOS and Windows, and the view following the caret, which have tests of their own in `text_editing_tests.blood`.
 - Undo in the text being edited keeps working after Tab, shift+Tab and a pasted tab. Upstream sets the value of the text area for those, after which the browser can't undo anything before them. Undoing what an input method wrote leaves the caret there, where Chrome selects as many of the characters behind it as were written. A composition that was given up is no step of undo, where Chrome has one that changes nothing.
 - Ctrl+Left goes back over a line break in the text being edited. In upstream's text area Chrome stays at the start of a line that has text.

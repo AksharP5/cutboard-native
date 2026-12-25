@@ -40,7 +40,7 @@ try {
   // Upstream asks for widths while it runs and Chromium answers later, so it runs again until nothing is missing.
   for (let round = 1; round < 6; round++) {
     writeFileSync(join(out, "widths.json"), JSON.stringify(widths));
-    const run = (env: Record<string, string>) => Bun.spawn(["pnpm", "exec", "vitest", "run", `packages/excalidraw/tests/${basename(out)}`], {
+    const run = (env: Record<string, string>) => Bun.spawn(["pnpm", "exec", "vitest", "run", "--testTimeout=120000", "--hookTimeout=120000", `packages/excalidraw/tests/${basename(out)}`], {
       cwd: app, stdout: "inherit", stderr: "inherit", env: { ...process.env, REPLAY_OUT: out, CI: "1", ...env },
     }).exited;
     // Two at a time, and each in its own process, as one alone runs out of memory.

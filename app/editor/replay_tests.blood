@@ -288,6 +288,20 @@ fn is_close(a: f64, b: f64, slack: f64 = 0.0) -> bool { a == b || std.f64.abs(a 
 /// Properties made of measured text, which the two sides measure to about 0.002 pixels of each other.
 fn has_slack(ty: model.ElementType, key: str) -> bool { ty is .Text && (key == "x" || key == "y" || key == "width" || key == "height") }
 
+/// Whether an end of the arrow is on a text, so that it ends where a measured width does.
+fn is_on_text(e: Editor, x: model.Element) -> bool {
+    is_bound_to_text(e, x.start_binding) || is_bound_to_text(e, x.end_binding)
+}
+
+fn is_bound_to_text(e: Editor, binding: Option<model.Binding>) -> bool {
+    let .Some(b) = binding else { return false }
+    let .Some(i) = e.scene.position(b.element_id) else { return false }
+    e.scene.elements[i].ty is .Text
+}
+
+/// What of an arrow follows from where it ends.
+fn is_course(key: str) -> bool { key == "x" || key == "y" || key == "width" || key == "height" || key == "points" }
+
 fn num_in(text: str) -> f64 { std.json.Cursor.new(std.bytes.of_str(text)).as_f64() ?? std.f64.NAN }
 
 fn same_text(want: str, got: str, names: Names) -> bool {
@@ -322,6 +336,11 @@ fn compare(mut e: Editor, names: Names, words: std.json.Value, want: Expected) -
                 let mine = if at is .Some(k) && model.key_belongs(k, x.ty) { x.field_json(k) } else { extra_json(x, key) }
                 if !same_text(theirs, mine, names) {
                     let close = has_slack(x.ty, key) && std.f64.abs(num_in(theirs) - num_in(mine)) < 0.01
+                    if !close && is_course(key) && is_on_text(e, x) {
+                        let loose = names.clone()
+                        loose.slack = 0.0001
+                        close = same_text(theirs, mine, loose)
+                    }
                     if !close { out.push("$name.$key: $mine instead of $theirs") }
                 }
             }
@@ -417,7 +436,6 @@ fn check_suite(suite: str, part: u64 = 0, parts: u64 = 1)
     let text = std.sys.Fs.read_text("app/editor/fixtures/$suite.json")?
     let cases = std.json.Cursor.new(std.bytes.of_str(text))
     let words = std.json.Value.parse(std.sys.Fs.read_text("app/editor/fixtures/words.json")?)?
-    let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
     let count: u64 = 0
     let steps: u64 = 0
     let problems: Vec<str> = []
@@ -425,12 +443,12 @@ fn check_suite(suite: str, part: u64 = 0, parts: u64 = 1)
     while (cases.next_elem() ?? .None) is .Some(case) {
         at += 1
         if at % parts != part { continue }
-        let (problem, back) = replay_case(case, words, move fonts, mut steps)
-        fonts = move back
+        // Like upstream's, a new editor has not measured a character yet: the widest so far is how narrow a container gets.
+        let (problem, fonts) = replay_case(case, words, typeface.Fonts.open("assets/fonts/bundled.ttc")?, mut steps)
+        (move fonts).close()
         count += 1
         if problem != "" { problems.push("${json_text(case, "name")}, $problem") }
     }
-    (move fonts).close()
     for i in 0..std.num.min<u64>(problems.len(), 12) { let _ = dbg(problems[i].clone()) }
     std.test.assert_msg(problems.is_empty() && steps > 0, "$suite: ${problems.len()} of $count cases differ, $steps steps agree")
 }
