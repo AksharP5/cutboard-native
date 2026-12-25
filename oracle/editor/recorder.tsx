@@ -38,7 +38,13 @@ type Record_ = { [key: string]: Json };
 type Snapshot = { elements: { [id: string]: Record_ }; order: string[]; state: Record_; undo: number; redo: number };
 
 export type Setup = { elements?: readonly ExcalidrawElement[]; state?: Partial<AppState> };
-export type Case = { name: string; setup?: Setup | (() => Setup); script: (r: Recorder) => Promise<void> };
+export type Case = {
+  name: string;
+  setup?: Setup | (() => Setup);
+  /** more state to compare than `Recorder.state` */
+  watch?: () => { [key: string]: unknown };
+  script: (r: Recorder) => Promise<void>;
+};
 
 /** Not compared: random, or a clock. */
 const IGNORED = new Set(["seed", "versionNonce", "updated", "created"]);
@@ -71,6 +77,10 @@ export class Recorder {
   private last: Snapshot = { elements: {}, order: [], state: {}, undo: 0, redo: 0 };
   private buttons = new Map<number, number>();
   private clicks = 1;
+  /** What the current step gave to the outside: the clipboard, files, addresses. */
+  readonly out: unknown[] = [];
+
+  constructor(private watch: Case["watch"] = () => ({})) {}
 
   get h() { return h; }
   get canvas() { return GlobalTestState.interactiveCanvas; }
@@ -143,6 +153,7 @@ export class Recorder {
       scrolledOutside: s.scrolledOutside,
       erasing: [...app.elementsPendingErasure].map(this.named).sort(),
       cursor: cursorName(this.canvas.style.cursor),
+      ...this.watch(),
     }) as Record_;
   }
 
@@ -194,16 +205,21 @@ export class Recorder {
     if (Object.keys(state).length) entry.state = state;
     if (now.undo !== this.last.undo) entry.undo = now.undo;
     if (now.redo !== this.last.redo) entry.redo = now.redo;
+    if (this.out.length) entry.out = this.rename(this.out.splice(0));
     this.last = now;
     this.after.push(entry);
   }
 
-  /** Lets time pass, does something to the app, and writes both down. The way to add a kind of step. */
-  async step(step: Step, play: () => void) {
+  /**
+   * Lets time pass, does something to the app, and writes both down. The way to add a kind of step. `settle` waits for
+   * work that the step started.
+   */
+  async step(step: Step, play: () => void, settle?: () => Promise<void>) {
     const { wait } = step;
     if (wait) await act(async () => { await vi.advanceTimersByTimeAsync(wait); });
     act(play);
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    await settle?.();
     this.write(step);
   }
 
@@ -357,10 +373,10 @@ export const codeOf = (key: string) => {
 const START = Date.UTC(2026, 0, 1);
 
 /** Runs one case in a fresh editor. */
-export async function record({ name, setup, script }: Case) {
+export async function record({ name, setup, watch, script }: Case) {
   localStorage.clear();
   reseed(7);
-  setDateTimeForTests("202601010000");
+  setDateTimeForTests("2026-01-01-0000");
   await render(<Excalidraw handleKeyboardGlobally />);
   const container = document.querySelector<HTMLElement>(".excalidraw-container") ?? document.querySelector<HTMLElement>(".excalidraw")!;
   container.getBoundingClientRect = () => ({ x: 0, y: 0, left: 0, top: 0, right: WIDTH, bottom: HEIGHT, width: WIDTH, height: HEIGHT, toJSON() {} }) as DOMRect;
@@ -377,12 +393,13 @@ export async function record({ name, setup, script }: Case) {
       await vi.advanceTimersByTimeAsync(1000);
     });
     h.history.clear();
-    const recorder = new Recorder();
+    const recorder = new Recorder(watch);
     const initial = JSON.parse(JSON.stringify(h.elements));
     const before = recorder.begin();
     await script(recorder);
     return {
       name,
+      watches: Boolean(watch),
       formFactor: h.app.editorInterface.formFactor,
       elements: initial,
       state: recorder.patch(state),

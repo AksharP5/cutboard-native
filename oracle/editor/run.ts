@@ -54,6 +54,7 @@ try {
   }
   const fixtures = join(root, "app/editor/fixtures");
   mkdirSync(fixtures, { recursive: true });
+  cpSync(join(app, "packages/excalidraw/locales/en.json"), join(fixtures, "words.json"));
   for (const suite of suites) cpSync(join(out, `${suite}.json`), join(fixtures, `${isUpstream ? "upstream-" : ""}${suite}.json`));
 } finally {
   rmSync(copy, { recursive: true, force: true });

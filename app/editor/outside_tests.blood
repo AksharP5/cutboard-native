@@ -1,0 +1,202 @@
+/// The world around the editor in replays: what `oracle/editor/outside.ts` does to a browser, done with events, and
+/// the requests answered as the step says.
+namespace editor
+
+struct Outside {
+    /// Requests that were not answered yet.
+    sent: Vec<Request> = []
+    /// Files on the disk, by path.
+    disk: Set<str> = Set.new()
+}
+
+fn file_in(c: std.json.Cursor) -> File {
+    let bytes = std.enc.base64_decode_vec(json_text(c, "data"), .Standard) ?? []
+    let path: Option<str> = if json_part(c, "path") is .Some(v) { text_in(v) } else { .None }
+    File { name: json_text(c, "name"), path, mime_type: json_text(c, "type"), bytes: move bytes }
+}
+
+fn files_in(c: std.json.Cursor, key: str) -> Vec<File> {
+    let files: Vec<File> = []
+    let .Some(list) = json_part(c, key) else { return files }
+    let all = list
+    while (all.next_elem() ?? .None) is .Some(x) { files.push(file_in(x)) }
+    files
+}
+
+/// The event of a step. `.None` when there is no such step.
+fn outside_event(e: Editor, names: Names, step: std.json.Cursor, what: str) -> Option<Event> {
+    let element = names.id(json_text(step, "element"))
+    let text = json_text(step, "text")
+    .Some(match what {
+        "paste" => .Key(Key { key: if json_flag(step, "isPlain") { "V" } else { "v" }, code: "KeyV", mods: Mods { ctrl: true, shift: json_flag(step, "isPlain") } })
+        "clipboardKey" => .Key(Key { key: json_text(step, "key"), code: if json_text(step, "key") == "c" { "KeyC" } else { "KeyX" }, mods: Mods { ctrl: true } })
+        "drop" => .Drop(Drop {
+            x: json_num(step, "x"), y: json_num(step, "y"), mods: mods_of(step), files: files_in(step, "files"), text: move text
+            library: json_text(step, "library")
+            library_items: if json_part(step, "libraryItems") is .Some(ids) { texts_in(ids) } else { [] }
+        })
+        "toastButton" => .ToastButton
+        "link" => .Link(match json_text(step, "what") {
+            "type" => .Enter { element, text: json_text(step, "value") }
+            "leave" => .Submit { element, text: json_text(step, "value") }
+            "remove" => .Remove { element }
+            _ => .Edit
+        })
+        "exportImage" => .ExportImage(ImageExport {
+            kind: if json_text(step, "kind") == "svg" { .Svg } else { .Png }
+            to_clipboard: json_flag(step, "toClipboard")
+            selected_only: json_flag(step, "selectedOnly")
+        })
+        "restoreLibrary" => .Library(.Restore { text: move text })
+        _ => { return .None }
+    })
+}
+
+/// Text as JSON: itself when it is an object, or a string.
+fn readable(text: str) -> str { if text.starts_with("{") { text.clone() } else { quoted(text) } }
+
+/// Answers what the editor asked for, and whatever it asks after that. Returns what it gave to the outside, in the
+/// words of `Recorder.out`.
+fn answer_requests(mut e: Editor, mut p: Player, step: std.json.Cursor) -> str needs { std.tasks.Tasks } {
+    let nothing = std.json.Cursor.new(std.bytes.of_str("{}"))
+    let answers = json_part(step, "answers") ?? nothing
+    let out: Vec<str> = []
+    while (try p.outside.sent.remove(0)).ok() is .Some(request) {
+        if answer(mut e, mut p.outside.disk, step, answers, move request, mut out) is .Some(reply) {
+            p.outside.sent.append_move(e.handle(.Reply(move reply), p.now))
+        }
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+fn answer(mut e: Editor, mut disk: Set<str>, step: std.json.Cursor, answers: std.json.Cursor, move request: Request, mut out: Vec<str>)
+    -> Option<Reply> needs { std.tasks.Tasks }
+{
+    match move request {
+        .ReadClipboard { id } => {
+            .Some(.Clipboard { id, content: ClipboardContent { text: json_text(step, "text"), html: json_text(step, "html"), files: files_in(step, "files") } })
+        }
+        .WriteClipboard { id, content } => {
+            let ok = !json_flag(answers, "clipboardFails")
+            if ok { out.push("{\"copied\":${readable(content.text)}}") }
+            .Some(.ClipboardWritten { id, ok })
+        }
+        .OpenFiles { id, purpose } => {
+            out.push("{\"asked\":\"open\"}")
+            .Some(.Files { id, purpose, files: files_in(answers, "files") })
+        }
+        .AskSavePath { id, name, .. } => {
+            out.push("{\"asked\":${quoted(name)}}")
+            .Some(.SavePath { id, path: if json_part(answers, "path") is .Some(v) { text_in(v) } else { .None } })
+        }
+        .WriteFile { id, path, bytes, replaces } => {
+            .Some(.Saved { id, outcome: write(mut disk, answers, path, readable(std.text.from_utf8_lossy(bytes)), replaces, mut out) })
+        }
+        .Export(export) => {
+            let kind = if export.kind is .Png { "\"image/png\"" } else { "\"image/svg+xml\"" }
+            let outcome: FileOutcome = match export.to {
+                .File { path, replaces } => write(mut disk, answers, path, kind, replaces, mut out)
+                .Clipboard => {
+                    if json_flag(answers, "clipboardFails") {
+                        .Failed("not allowed")
+                    } else {
+                        if export.kind is .Png { out.push("{\"copied\":$kind}") } else { out.push("{\"copied\":\"<svg>\"}") }
+                        .Done
+                    }
+                }
+            }
+            .Some(.Saved { id: export.id, outcome: move outcome })
+        }
+        .Confirm { id, question } => {
+            if question is .ReplaceDrawing { out.push("{\"asked\":\"replace\"}") }
+            .Some(.Confirmed { id, is_confirmed: json_flag(answers, "confirm") })
+        }
+        .PrepareImage { id, mime_type, bytes, max_side, .. } => {
+            let ready = prepare_image(mime_type, move bytes, max_side, mut e.fonts)
+            let size: Option<geo.Size> = if ready.picture is .Some(x) { .Some(geo.Size { width: x.width, height: x.height }) } else { .None }
+            .Some(.ImagePrepared { id, mime_type: ready.mime_type, bytes: move ready.bytes, size })
+        }
+        .ShowFile { file_id } => {
+            let .Some(file) = e.files.get(file_id) else { return .None }
+            let kept = file.to_owned()
+            let size: Option<geo.Size> = if (try render.decode_image(kept.bytes, kept.mime_type, mut e.fonts)) is .Ok(x) {
+                .Some(geo.Size { width: x.width, height: x.height })
+            } else {
+                .None
+            }
+            .Some(.FileShown { file_id, size })
+        }
+        .FetchImages { id, urls } => {
+            let nothing = std.json.Cursor.new(std.bytes.of_str("{}"))
+            let web = json_part(answers, "web") ?? nothing
+            let files: Vec<Option<File>> = []
+            for url in urls { files.push(if json_part(web, url) is .Some(c) { .Some(file_in(c)) } else { .None }) }
+            .Some(.ImagesFetched { id, files: move files })
+        }
+        .OpenUrl { url, .. } => {
+            out.push("{\"opened\":${quoted(url)}}")
+            .None
+        }
+        _ => .None
+    }
+}
+
+fn write(mut disk: Set<str>, answers: std.json.Cursor, path: str, content: str, replaces: bool, mut out: Vec<str>) -> FileOutcome {
+    if disk.contains(path) && !replaces { return .Exists }
+    let reason = json_text(answers, "saveFails")
+    if reason != "" { return .Failed(reason) }
+    disk.insert(path.clone())
+    out.push("{\"written\":${quoted(path)},\"content\":$content}")
+    .Done
+}
+
+fn word_at(words: std.json.Value, key: str) -> Option<str> {
+    let .Ok(dot) = try key.find(".") else { return if words.get_view(key) is .Some(word) { word.as_str() } else { .None } }
+    if words.get_view(key[0..dot].clone()) is .Some(part) { word_at(part, key[dot + 1..key.len()].clone()) } else { .None }
+}
+
+/// A message in English, as `t` of upstream says it. What is no key is the message itself.
+fn said(words: std.json.Value, message: str) -> str {
+    let (key, values) = read_message(message)
+    let .Some(out) = word_at(words, key) else { return message.clone() }
+    for (name, value) in values {
+        let shown = if value.starts_with("@") { said(words, value[1..value.len()].clone()) } else { value.replace("CtrlOrCmd", "Ctrl") }
+        out = out.replace("{{$name}}", shown).replace("{$name}", shown)
+    }
+    out
+}
+
+/// `watch` of `oracle/editor/outside.ts`.
+fn outside_state_json(e: Editor, n: Names, words: std.json.Value, key: str) -> Option<str> {
+    let s = e.state
+    .Some(match key {
+        "linkPopup" => match s.show_hyperlink_popup { .Hidden => "null", .Info => "\"info\"", .Editor => "\"editor\"" }
+        "embed" => if s.active_embeddable is .Some(x) { "[${quoted(n.of(x.element_id))},${camel("${x.state}")}]" } else { "null" }
+        "sidebar" => if s.open_sidebar is .Some(x) && x.tab is .Some(tab) { std.json.encode(tab) } else { "null" }
+        "error" => if s.error_message is .Some(message) { quoted(said(words, message)) } else { "null" }
+        "files" => {
+            let files: Vec<str> = [quoted("${file.id} ${file.mime_type}") for file in e.files.by_id.values_view()]
+            files.sort()
+            "[${std.text.join(files, ",")}]"
+        }
+        "splits" => "${s.split_on_paste}"
+        "background" => quoted(s.view_background_color)
+        "grid" => "${s.grid_mode_enabled}"
+        "name" => quoted(e.name())
+        "activeFile" => if e.file_actions.active_file is .Some(path) { quoted(file_name(path)) } else { "null" }
+        "toastButton" => if s.toast is .Some(t) && t.action is .Some(action) { quoted(said(words, action.label)) } else { "null" }
+        "library" => {
+            let text = model.serialize_library_as_json(e.library, "")
+            let c = std.json.Cursor.new(std.bytes.of_str(text))
+            let list = json_part(c, "libraryItems") ?? c
+            let items: Vec<str> = []
+            while (list.next_elem() ?? .None) is .Some(item) {
+                let fields = [if json_part(item, key) is .Some(v) { "\"$key\":${raw_text(v)}" } else { "\"$key\":null" } for key in ["status", "name", "elements"]]
+                items.push("{${std.text.join(fields, ",")}}")
+            }
+            "[${std.text.join(items, ",")}]"
+        }
+        "tooltip" => if e.link_tooltip() is .Some((text, _)) { quoted(said(words, text)) } else { "null" }
+        _ => { return .None }
+    })
+}
