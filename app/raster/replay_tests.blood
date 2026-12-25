@@ -124,7 +124,7 @@ priv fn replay(nums: Vec<f64>) -> List {
                 let src = box(mut t)
                 let dst = box(mut t)
                 let alpha = num(mut t)
-                l.image(id, src, dst, alpha, int(mut t) == 1)
+                l.image(id, src, dst, alpha, if int(mut t) == 1 { .Fine } else { .Nearest })
             }
             9 => {
                 let a = point(mut t)
@@ -170,6 +170,22 @@ priv fn replay(nums: Vec<f64>) -> List {
     l
 }
 
+/// Squares of one color between squares where every pixel has its own.
+priv fn busy_image(width: u32, height: u32) -> Pixels {
+    let busy: Vec<u8> = []
+    for y in 0..height {
+        for x in 0..width {
+            if ((x >> 3) + (y >> 3)) & 1 == 1 { busy.push_bytes(b"\xfa\xf0\xdc\xff") } else {
+                busy.push((x * y).to_u8())
+                busy.push(40)
+                busy.push((x + 3 * y).to_u8())
+                busy.push(255)
+            }
+        }
+    }
+    Pixels.from_straight(width, height, move busy)
+}
+
 /// The same pictures `oracle/raster.ts` draws from.
 priv fn test_images() -> ImageStore {
     let store = ImageStore.new()
@@ -183,18 +199,7 @@ priv fn test_images() -> ImageStore {
         }
     }
     let _ = store.insert(Pixels.from_straight(64, 48, move soft))
-    let busy: Vec<u8> = []
-    for y in 0..150u32 {
-        for x in 0..200u32 {
-            if ((x >> 3) + (y >> 3)) & 1 == 1 { busy.push_bytes(b"\xfa\xf0\xdc\xff") } else {
-                busy.push((x * y).to_u8())
-                busy.push(40)
-                busy.push((x + 3 * y).to_u8())
-                busy.push(255)
-            }
-        }
-    }
-    let _ = store.insert(Pixels.from_straight(200, 150, move busy))
+    let _ = store.insert(busy_image(200, 150))
     store
 }
 

@@ -13,13 +13,17 @@ const version = Bun.spawnSync([node, "-p", "process.versions.v8"]).stdout.toStri
 const [major = 0, minor = 0] = version.split(".").map(Number);
 if (major * 100 + minor < 1501) throw new Error(`${node} has V8 ${version || "nowhere"}: set CUTBOARD_NODE to Node 27 or later`);
 
+const countedIds: Bun.BunPlugin = {
+  name: "counted-ids",
+  setup: build => void build.onLoad({ filter: /node_modules\/nanoid\/.*\.js$/ }, () => ({ contents: "export const nanoid = () => globalThis.countedId()", loader: "js" })),
+};
 const out = mkdtempSync(join(tmpdir(), "oracle-v8-"));
 try {
   const ends = await Promise.all(process.argv.slice(2).map(async (suite) => {
     const built = await Bun.build({
       entrypoints: [resolve(import.meta.dir, `${suite}.ts`)], target: "node", format: "esm", tsconfig: resolve(import.meta.dir, "tsconfig.json"),
       define: { "import.meta.dir": JSON.stringify(import.meta.dir), "import.meta.env": "process.env" },
-      plugins: [{ name: "font-paths", setup: build => void build.onLoad({ filter: /\.woff2$/ }, ({ path }) => ({ contents: `export default ${JSON.stringify(path)}`, loader: "js" })) }],
+      plugins: [...(suite === "mermaid" ? [countedIds] : []), { name: "font-paths", setup: build => void build.onLoad({ filter: /\.woff2$/ }, ({ path }) => ({ contents: `export default ${JSON.stringify(path)}`, loader: "js" })) }],
     });
     const path = join(out, `${suite}.mjs`);
     await Bun.write(path, built.outputs[0]!);

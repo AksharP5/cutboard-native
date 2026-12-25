@@ -60,8 +60,14 @@ priv struct ShapeRec { rect: geo.Bounds, radii: Radii }
 @derive(Copy)
 priv struct ShadowRec { rect: geo.Bounds, radii: Radii, sigma: f64, dx: f64, dy: f64, spread: f64 }
 
+/// `Nearest` leaves the pixels as they are, as `imageSmoothingEnabled = false` does. `Linear` is Chrome's default: a
+/// smaller copy is used once it is still no smaller than the place it fills, either way. `Fine` uses the copy nearest in
+/// size, as Skia does for the pictures of a font.
+@derive(Copy, Eq)
+pub enum Sampling { Nearest, Linear, Fine }
+
 @derive(Copy)
-priv struct ImageRec { src: geo.Bounds, dst: geo.Bounds, image: u32, smooth: bool }
+priv struct ImageRec { src: geo.Bounds, dst: geo.Bounds, image: u32, sampling: Sampling }
 
 @derive(Copy)
 priv struct RunRec { font: u32, size: f64 }
@@ -265,10 +271,10 @@ pub fn List.glyph_run(mut l: List, font: u32, size: f64, glyphs: [GlyphPos], col
 }
 
 /// `drawImage`: the `src` rectangle of the image, in image pixels, stretched over `dst`.
-pub fn List.image(mut l: List, image: u32, src: geo.Bounds, dst: geo.Bounds, alpha: f64, smoothing: bool) {
+pub fn List.image(mut l: List, image: u32, src: geo.Bounds, dst: geo.Bounds, alpha: f64, sampling: Sampling) {
     if !(alpha > 0.0) || !(src.x2 > src.x1) || !(src.y2 > src.y1) { return }
     let at = l.images.len().to_u32()
-    l.images.push(ImageRec { src, dst, image, smooth: smoothing })
+    l.images.push(ImageRec { src, dst, image, sampling })
     draw(mut l, Op { kind: .Image, at, alpha: least(alpha, 1.0).to_f32(), bounds: normalized(dst) })
 }
 

@@ -178,8 +178,8 @@ priv fn arc_points(start: geo.Point, end: geo.Point, arc: Arc) -> Vec<geo.Point>
     let out: Vec<geo.Point> = []
     if arc.rx == 0.0 || arc.ry == 0.0 { return out }
     let phi = arc.rotation * std.f64.PI / 180.0
-    let cos = phi.cos()
-    let sin = phi.sin()
+    let cos = geo.js.cos(phi)
+    let sin = geo.js.sin(phi)
     let dx = (start.x - end.x) / 2.0
     let dy = (start.y - end.y) / 2.0
     let x1 = cos * dx + sin * dy
@@ -203,7 +203,7 @@ priv fn arc_points(start: geo.Point, end: geo.Point, arc: Arc) -> Vec<geo.Point>
     }
     for i in 0..ARC_SAMPLES + 1 {
         let t = theta + delta * i.to_f64() / ARC_SAMPLES.to_f64()
-        out.push(geo.Point { x: cx + rx * cos * t.cos() - ry * sin * t.sin(), y: cy + rx * sin * t.cos() + ry * cos * t.sin() })
+        out.push(geo.Point { x: cx + rx * cos * geo.js.cos(t) - ry * sin * geo.js.sin(t), y: cy + rx * sin * geo.js.cos(t) + ry * cos * geo.js.sin(t) })
     }
     out
 }
@@ -261,14 +261,14 @@ fn Svg.bounds(s: Svg, group: u64) -> Option<Area> {
 }
 
 /// `getFontSize`: as set on an element or what it is in.
-fn Svg.font_size(s: Svg, element: u64, fallback: f64) -> f64 {
+fn Svg.font_size(s: Svg, element: u64) -> f64 {
     let node = element
     while node != NONE && node != 0 {
         let size = s.number(node, "font-size")
         if size != 0.0 { return size }
         node = s.nodes[node].parent
     }
-    fallback
+    s.size
 }
 
 /// `getTextLines`: the lines Pele broke a text into; a line starts at each `tspan` with a position.
@@ -301,9 +301,9 @@ pub struct DrawnText {
 }
 
 /// `getTextBlock` and `toText`: where Pele drew a text, in the coordinates of `root`.
-fn Svg.text_block(s: Svg, text: u64, default_size: f64, root: u64 = 0) -> DrawnText {
+fn Svg.text_block(s: Svg, text: u64, root: u64 = 0) -> DrawnText {
     let offset = s.offset(text, root)
-    let size = s.font_size(text, default_size)
+    let size = s.font_size(text)
     let anchor_x = 0.0
     let top = std.f64.INFINITY
     let bottom = std.f64.NEG_INFINITY

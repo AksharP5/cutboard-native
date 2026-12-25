@@ -214,8 +214,10 @@ state.is_menu_open = ui.menu(state.is_menu_open, anchor, name: "Main menu") { ui
 
 The last digit of `Math.sin` and its like is the engine's own, and a number a digit off can turn a corner or a bound arrow another way. Chrome is the reference: since V8 15.1 its `sin`, `cos` and `tan` are the nearest doubles, which `app/geo/trig.blood` computes too. Node 26 and older, and Bun, give other digits. So record whatever depends on angles, lengths or curves with Node 27 or later:
 
-- `CUTBOARD_NODE=<node 27> bun --tsconfig-override=oracle/tsconfig.json oracle/v8.ts geo shape` runs those suites in it.
+- `CUTBOARD_NODE=<node 27> bun --tsconfig-override=oracle/tsconfig.json oracle/v8.ts geo shape mermaid` runs those suites in it.
 - For `oracle/editor/run.ts`, put the folder of Node 27 first in `PATH`.
+
+Two suites need a browser. `oracle/raster-images.ts` takes Chrome from `PATH` as `chromium`. `oracle/chrome-hints.ts <address>` plays in upstream's built app, served at that address.
 
 Do not write `sort(() => r.next() - 0.5)` in a suite: engines sort differently, so the cases would too. Use `r.shuffle`.
 

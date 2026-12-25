@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 from xml.etree import ElementTree
 
-from desktop import RIGHT, InputMethod
+from desktop import MIDDLE, RIGHT, InputMethod
 from program import Steps, drop, near, png
 
 SHAPES = {"r": "rectangle", "d": "diamond", "o": "ellipse", "a": "arrow", "l": "line"}
@@ -155,12 +155,18 @@ def drop_drawing(s):
 
 def cursors(s):
     """Looks at the mouse cursors that are pictures of ours; `grim -c` has them in the screenshot."""
-    s.hands.move(700, 500)
-    for key, name in (("e", "eraser"), ("k", "laser"), ("h", "hand"), ("r", "cross")):
-        s.hands.key(key)
-        s.hands.move(701, 500)
-        time.sleep(0.2)
-        s.desktop.run("grim", "-c", "-g", "660,460 80x80", s.shots / f"cursor-{name}.png")
+    h, d = s.hands, s.desktop
+    look = lambda: d.run("grim", "-c", "-t", "ppm", "-g", "660,460 80x80", s.shots / "cursor.ppm") and (s.shots / "cursor.ppm").read_bytes()
+    h.move(700, 500)
+    before = look()
+    for key, name in (("e", "eraser"), ("k", "laser"), ("h", "hand"), ("r", "cross"), ("i", "eye-dropper")):
+        h.key(key)
+        h.move(701, 500)
+        d.wait_for(lambda: look() != before, f"new cursor for {name}")
+        time.sleep(0.3)
+        before = look()
+        d.run("grim", "-c", "-g", "660,460 80x80", s.shots / f"cursor-{name}.png")
+    (s.shots / "cursor.ppm").unlink()
 
 
 def context_menu(s):
@@ -355,6 +361,28 @@ def selecting_text(s):
     assert text["text"] == "1 2", text["text"]
 
 
+def primary_selection(s):
+    """What is selected can be pasted elsewhere with the wheel button, which pastes here too unless it moves the canvas."""
+    h, d = s.hands, s.desktop
+    primary = lambda: d.run("wl-paste", "-n", "-p").stdout
+    h.key("t")
+    h.click(600, 430)
+    time.sleep(0.2)
+    h.type("one two")
+    h.key("shift+ctrl+ArrowLeft")
+    d.wait_for(lambda: primary() == "two", "the selected word in the primary selection")
+    h.key("Escape")
+    h.key("Escape")
+    d.start("wl-copy", "-p", "from elsewhere")
+    d.wait_for(lambda: primary() == "from elsewhere", "another program's primary selection")
+    h.drag((900, 700), (960, 700), button=MIDDLE)
+    h.click(900, 600, MIDDLE)
+    d.wait_for(lambda: d.look().ink(820, 585, 160, 30) > 0, "pasted text")
+    s.shot("primary-selection")
+    texts = s.save(d.home / "primary.excalidraw")
+    assert [e["text"] for e in texts] == ["one two", "from elsewhere"], texts
+
+
 def menu_of_a_text(s):
     """A right click on the text being edited opens its own menu, which works on the selection there."""
     h, d = s.hands, s.desktop
@@ -479,13 +507,25 @@ def web_page(d, start):
     green, yellow = (211, 249, 216), (255, 212, 59)
     d.wait_for(lambda: d.pixel(1000, 600) == green, "the page", 60)
     s.shot("web-page")
+    s.hands.move(801, 500)
+    d.wait_for(lambda: d.pixel(720, 500) != green, "what a click does")
     s.hands.click(800, 500)
-    time.sleep(0.5)
+    d.wait_for(lambda: d.pixel(720, 500) == green, "the page without that")
+    time.sleep(0.3)
     s.hands.click(620, 332)
+    d.wait_for(lambda: d.pixel(600, 321) not in (green, (255, 255, 255)), "the ring of the field with the keyboard")
     s.hands.type("abc")
     d.wait_for(lambda: d.pixel(1000, 600) == yellow, "what typing in the page does")
     s.shot("web-page-typed")
     s.hands.key("Escape")
+    s.hands.key("ctrl+a")
+    s.shot("web-page-buttons")
+    s.hands.click(1131, 363)
+    d.wait_for(lambda: d.pixel(100, 950) == yellow and d.pixel(200, 30) == (255, 255, 255) and d.pixel(400, 77) == yellow, "the page in full screen, as large as in a browser")
+    s.shot("web-page-full-screen")
+    s.hands.key("Escape")
+    d.wait_for(lambda: d.pixel(100, 950) != yellow, "the canvas after full screen")
+    s.shot("web-page-after-full-screen")
     s.hands.click(300, 800)
     assert [e["id"] for e in json.loads(path.read_text())["elements"]] == ["page"]
     assert s.quit() == 0
@@ -558,6 +598,18 @@ def everything(_, start):
     assert second.quit() == 0
 
 
+def open_large_drawing(d, start):
+    """Too large for the window, it opens on what is closest to the middle of an empty canvas. In a window of this size
+    upstream scrolls to 40, 20: the near one is in the middle, and the right edge of its neighbour at 970."""
+    boxes = {"near": (710, 430), "neighbour": (830, 510), "far": (-3000, -900)}
+    path = d.home / "large.excalidraw"
+    path.write_text(json.dumps({"type": "excalidraw", "version": 2, "elements": [{"id": name, "type": "rectangle", "x": x, "y": y, "width": 100, "height": 100} for name, (x, y) in boxes.items()], "appState": {}}))
+    s = start(path)
+    look = s.shot("large-drawing")
+    assert look.ink(745, 470, 10, 40) and look.ink(965, 560, 10, 40), "it opened somewhere else"
+    assert s.quit() == 0
+
+
 def alone(do):
     def run(_, start):
         session = start()
@@ -570,9 +622,11 @@ def alone(do):
 if __name__ == "__main__":
     steps = Steps(__doc__)
     steps.run("draw everything", everything)
+    steps.run("open a large drawing", open_large_drawing)
     steps.run("typing", alone(typing))
     steps.run("typing at once", alone(typing_at_once))
     steps.run("selecting text", alone(selecting_text))
+    steps.run("primary selection", alone(primary_selection))
     steps.run("menu of a text", alone(menu_of_a_text))
     steps.run("labels", alone(labels))
     steps.run("input method", alone(input_method))

@@ -21,7 +21,7 @@ priv fn group_widths(c: FlowChart, titles: [str]) -> Vec<GroupWidth> {
     let out: Vec<GroupWidth> = []
     for i in 0..c.groups.len() {
         let a = c.groups[i].area
-        let least = if c.groups[i].header is .Some(_) { 0.0 } else { estimate_label_width(titles[i], FONT_SIZE) + GROUP_LABEL_PADDING * 2.0 }
+        let least = if c.groups[i].header is .Some(_) { 0.0 } else { estimate_label_width(titles[i], c.size) + GROUP_LABEL_PADDING * 2.0 }
         let width = geo.js.max(a.width, least)
         let x = a.x - (width - a.width) / 2.0
         out.push(GroupWidth { x, width, left: a.x - x, right: x + width - (a.x + a.width) })
@@ -72,9 +72,9 @@ priv fn horizontal_offsets(c: FlowChart, titles: [str], widths: [GroupWidth]) ->
 }
 
 /// The room a title of several lines takes; one line fits in what Pele leaves.
-priv fn header_height(title: str) -> f64 {
+priv fn header_height(title: str, size: f64) -> f64 {
     let lines = split(title, "\n").len()
-    if lines < 2 { 0.0 } else { std.f64.ceil(lines.to_f64() * FONT_SIZE * EXCALIDRAW_LINE + TEXT_PADDING) }
+    if lines < 2 { 0.0 } else { std.f64.ceil(lines.to_f64() * size * EXCALIDRAW_LINE + TEXT_PADDING) }
 }
 
 @derive(Copy)
@@ -85,7 +85,7 @@ priv fn vertical_expansions(c: FlowChart, titles: [str]) -> Vec<Expansion> {
     let out: Vec<Expansion> = []
     for i in 0..c.groups.len() {
         let g = c.groups[i]
-        let need = if g.header is .Some(_) { 0.0 } else { header_height(titles[i]) }
+        let need = if g.header is .Some(_) { 0.0 } else { header_height(titles[i], c.size) }
         if need == 0.0 { continue }
         let top = std.f64.INFINITY
         for id in g.members {
@@ -126,7 +126,7 @@ priv fn group_height(c: FlowChart, titles: [str], expansions: [Expansion], k: u6
     if depth > c.groups.len() { fail plain_fault("Maximum call stack size exceeded") }
     let g = c.groups[k]
     let y = g.area.y + vertical_offset(expansions, g.area.y)
-    let bottom = y + geo.js.max(g.area.height, if g.header is .Some(_) { 0.0 } else { header_height(titles[k]) })
+    let bottom = y + geo.js.max(g.area.height, if g.header is .Some(_) { 0.0 } else { header_height(titles[k], c.size) })
     for id in g.members {
         if c.vertex_at.lookup(id) is .Some(v) {
             let a = c.vertices[v].area
@@ -148,15 +148,15 @@ priv fn group_height(c: FlowChart, titles: [str], expansions: [Expansion], k: u6
 }
 
 /// A cylinder's label shrinks to fit.
-priv fn vertex_label_size(v: FlowVertex, text: str) -> f64 {
-    if v.shape != "cylinder" || text.is_empty() { return FONT_SIZE }
+priv fn vertex_label_size(v: FlowVertex, text: str, size: f64) -> f64 {
+    if v.shape != "cylinder" || text.is_empty() { return size }
     let room = geo.js.max(20.0, v.area.width - 12.0)
-    if estimate_label_width(text, FONT_SIZE) <= room { return FONT_SIZE }
+    if estimate_label_width(text, size) <= room { return size }
     geo.js.max(12.0, std.f64.floor(room / (longest_line(text) * LABEL_WIDTH_RATIO)))
 }
 
 /// `createLaneHeaderElements`: a lane's title in its header, and the line between the header and what is in the lane.
-priv fn lane_header(header: LaneHeader, id: str, lane: Area, text: str, style: BoxStyle, color: str) -> Vec<model.Skeleton> {
+priv fn lane_header(header: LaneHeader, id: str, lane: Area, text: str, style: BoxStyle, color: str, size: f64) -> Vec<model.Skeleton> {
     let out: Vec<model.Skeleton> = []
     let h = if header.upright { Area { x: lane.x, y: lane.y, width: header.width, height: lane.height } } else { Area { x: lane.x, y: lane.y, width: lane.width, height: header.height } }
     let stroke = color_or(style.stroke, TEXT_COLOR)
@@ -167,7 +167,7 @@ priv fn lane_header(header: LaneHeader, id: str, lane: Area, text: str, style: B
         e.id = .Some(id[..].clone())
         e.stroke_color = .Some("transparent")
         e.background_color = .Some("transparent")
-        let label = label_skeleton(text, FONT_SIZE, color_or(color, stroke))
+        let label = label_skeleton(text, size, color_or(color, stroke))
         if header.upright {
             e.angle = .Some(LANE_TITLE_ANGLE)
             label.angle = .Some(LANE_TITLE_ANGLE)
@@ -182,9 +182,9 @@ priv fn lane_header(header: LaneHeader, id: str, lane: Area, text: str, style: B
     out
 }
 
-priv fn vertex_skeletons(v: FlowVertex, at: geo.Point, mut out: Vec<model.Skeleton>) {
+priv fn vertex_skeletons(v: FlowVertex, size: f64, at: geo.Point, mut out: Vec<model.Skeleton>) {
     let text = plain_text(v.text, v.label_type)
-    let label = label_skeleton(text, vertex_label_size(v, text), v.color)
+    let label = label_skeleton(text, vertex_label_size(v, text, size), v.color)
     let e = skeleton(match v.shape {
         "circle" | "doublecircle" => .Ellipse
         "diamond" => .Diamond
@@ -268,9 +268,9 @@ priv fn convert_flowchart(c: FlowChart) -> Vec<model.Skeleton> needs { Widths } 
         paint(mut e, g.style)
         group_elements.push(e)
         if g.header is .Some(header) {
-            for part in lane_header(header, "${g.id}__title", area, titles[k], g.style, g.color) { title_elements.push(part.clone()) }
+            for part in lane_header(header, "${g.id}__title", area, titles[k], g.style, g.color, c.size) { title_elements.push(part.clone()) }
         } else if !titles[k].is_empty() {
-            title_elements.push(title_band("${g.id}__title", area, area.x + area.width / 2.0, titles[k], FONT_SIZE, g.style, g.color))
+            title_elements.push(title_band("${g.id}__title", area, area.x + area.width / 2.0, titles[k], c.size, g.style, g.color))
         }
     }
 
@@ -278,19 +278,19 @@ priv fn convert_flowchart(c: FlowChart) -> Vec<model.Skeleton> needs { Widths } 
     for v in c.vertices {
         let at = geo.Point { x: v.area.x + (offsets.lookup(v.id) ?? 0.0), y: v.area.y + vertical_offset(expansions, v.area.y) }
         boxes.insert(v.id.clone(), Area { x: at.x, y: at.y, width: v.area.width, height: v.area.height })
-        vertex_skeletons(v, at, mut vertex_elements)
+        vertex_skeletons(v, c.size, at, mut vertex_elements)
     }
 
     let groups: Set<str> = Set.new()
     for g in c.groups { groups.insert(g.id.clone()) }
     let out = move group_elements
-    for a in c.arrows { if arrow_skeleton(a, boxes, groups, grown, offsets, expansions) is .Some(e) { out.push(e.clone()) } }
+    for a in c.arrows { if arrow_skeleton(a, c.size, boxes, groups, grown, offsets, expansions) is .Some(e) { out.push(e.clone()) } }
     out.append_move(move title_elements)
     out.append_move(move vertex_elements)
     out
 }
 
-priv fn arrow_skeleton(a: FlowArrow, boxes: Map<str, Area>, groups: Set<str>, grown: Set<str>, offsets: Map<str, f64>, expansions: [Expansion]) -> Option<model.Skeleton> {
+priv fn arrow_skeleton(a: FlowArrow, size: f64, boxes: Map<str, Area>, groups: Set<str>, grown: Set<str>, offsets: Map<str, f64>, expansions: [Expansion]) -> Option<model.Skeleton> {
     let from = offsets.lookup(a.start) ?? 0.0
     let to = offsets.lookup(a.end) ?? 0.0
     let orthogonal = a.orthogonal
@@ -320,7 +320,7 @@ priv fn arrow_skeleton(a: FlowArrow, boxes: Map<str, Area>, groups: Set<str>, gr
     }
     if a.stroke == "dotted" { e.stroke_style = .Some(.Dashed) }
     if !a.text.is_empty() {
-        let label = label_skeleton(plain_text(a.text, a.label_type), FONT_SIZE)
+        let label = label_skeleton(plain_text(a.text, a.label_type), size)
         label.group_ids = .Some([])
         label.label_position = a.label_position
         e.label = .Some(Box.new(label))

@@ -23,8 +23,10 @@ priv fn difference(a: raster.Pixels, b: raster.Pixels, width: u64) -> str {
     if x1 == std.u64.MAX { "" } else { "by $most from $x1 $y1 to $x2 $y2" }
 }
 
-/// Moves over, presses and types, and compares after every step, at once and while things move.
-fn walk(scale: f64, is_rtl: bool, first: u64, end: u64) needs { std.sys.Fs, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError, NotFound } {
+/// Moves over, presses and types, and compares after every step, at once and while things move. The controls from
+/// `first` to `control` are only worked, so that it is met as it would be after them. Of what is done to it only the
+/// events from `start` to `end` are looked at.
+fn walk(scale: f64, is_rtl: bool, first: u64, control: u64, start: u64, end: u64) needs { std.sys.Fs, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError, NotFound } {
     let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
     defer fonts.close()
     let ui = Ui.new()
@@ -38,25 +40,27 @@ fn walk(scale: f64, is_rtl: bool, first: u64, end: u64) needs { std.sys.Fs, std.
     let full = raster.Pixels.new(w, h)
     let _ = ui.take_damage()
     let renderer = raster.Renderer.new()
-    shoot(mut ui, mut fonts, mut renderer, mut kept, everything(ui))
     let targets: [(Role, str); 11] = [
         (.Button, "Rectangle"), (.Radio, "#1"), (.Slider, "Opacity"), (.Switch, "Dark mode"), (.Checkbox, "Only selected")
         (.TextField, "Name"), (.Tab, "Markdown"), (.ListItem, "Font 2"), (.Button, "Main menu"), (.MenuItem, "Preferences"), (.Button, "Zoom")
     ]
     let n: u64 = 0
-    for (role, name) in targets[first..end] {
+    for k in first..control + 1 {
+        let (role, name) = targets[k]
         let a = ui.find(role, name) ?? fail NotFound {}
         let p = geo.pt((a.bounds.x1 + a.bounds.x2) / 2.0, a.bounds.y1 + 14.0)
         let events: [Event] = [.Pointer(Pointer { x: p.x, y: p.y }), .Pointer(Pointer { phase: .Down, x: p.x, y: p.y }), .Pointer(Pointer { phase: .Up, x: p.x, y: p.y }), .Wheel(Wheel { x: p.x, y: p.y, dy: 45.0, is_precise: true }), .Key(Key { key: "ArrowDown" }), .Text("w")]
-        for event in events {
-            let _ = ui.event(event, ui.now() + 5.0)
+        for i in 0..events.len() {
+            let is_compared = k == control && i >= start && i < end
+            if is_compared && i == start { shoot(mut ui, mut fonts, mut renderer, mut kept, everything(ui)) }
+            let _ = ui.event(events[i], ui.now() + 5.0)
             for wait in [0.0f64, 110.0] {
                 let _ = ui.advance(ui.now() + wait)
                 let is_described = ui.is_stale()
                 if is_described { ui.frame(screen, ui.now(), mut fonts) { ui => gallery(mut g, mut ui) } }
                 let areas = ui.take_damage()
                 // Whatever this leaves unsaid shows in the next comparison.
-                if !is_described && areas.is_empty() { continue }
+                if !is_compared || (!is_described && areas.is_empty()) { continue }
                 for area in areas { shoot(mut ui, mut fonts, mut renderer, mut kept, [area]) }
                 shoot(mut ui, mut fonts, mut renderer, mut full, everything(ui))
                 n += 1
@@ -67,13 +71,27 @@ fn walk(scale: f64, is_rtl: bool, first: u64, end: u64) needs { std.sys.Fs, std.
     }
 }
 
-test "partial repaints are exact, of buttons and sliders" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 0, 3)? } }
-test "partial repaints are exact, of switches and fields" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 3, 6)? } }
-test "partial repaints are exact, of tabs and lists" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 6, 8)? } }
-test "partial repaints are exact, of menus and a dialog" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 8, 11)? } }
-test "partial repaints are exact at one and a half, from right to left, of a list" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.5, true, 7, 8)? } }
-test "partial repaints are exact at one and a half, from right to left, of menus" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.5, true, 8, 10)? } }
-test "partial repaints are exact at one and a half, from right to left, of a dialog" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.5, true, 10, 11)? } }
+test "partial repaints are exact, of a button" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 0, 0, 0, 6)? } }
+test "partial repaints are exact, of a radio button" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 0, 1, 0, 6)? } }
+test "partial repaints are exact, of a slider" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 0, 2, 0, 6)? } }
+test "partial repaints are exact, of a switch" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 3, 3, 0, 6)? } }
+test "partial repaints are exact, of a checkbox" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 3, 4, 0, 6)? } }
+test "partial repaints are exact, of a field" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 3, 5, 0, 6)? } }
+test "partial repaints are exact, of a tab" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 6, 6, 0, 6)? } }
+test "partial repaints are exact, of a list" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 6, 7, 0, 6)? } }
+test "partial repaints are exact, of a menu" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 8, 8, 0, 6)? } }
+test "partial repaints are exact, of an item of a menu: mouse" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 8, 9, 0, 3)? } }
+test "partial repaints are exact, of an item of a menu: wheel and keys" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 8, 9, 3, 6)? } }
+test "partial repaints are exact, of a dialog: mouse" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 8, 10, 0, 3)? } }
+test "partial repaints are exact, of a dialog: wheel and keys" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.0, false, 8, 10, 3, 6)? } }
+test "partial repaints are exact at one and a half, from right to left, of a list: mouse" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.5, true, 7, 7, 0, 3)? } }
+test "partial repaints are exact at one and a half, from right to left, of a list: wheel and keys" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.5, true, 7, 7, 3, 6)? } }
+test "partial repaints are exact at one and a half, from right to left, of a menu: mouse" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.5, true, 8, 8, 0, 3)? } }
+test "partial repaints are exact at one and a half, from right to left, of a menu: wheel and keys" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.5, true, 8, 8, 3, 6)? } }
+test "partial repaints are exact at one and a half, from right to left, of an item of a menu: mouse" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.5, true, 8, 9, 0, 3)? } }
+test "partial repaints are exact at one and a half, from right to left, of an item of a menu: wheel and keys" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.5, true, 8, 9, 3, 6)? } }
+test "partial repaints are exact at one and a half, from right to left, of a dialog: mouse" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.5, true, 10, 10, 0, 3)? } }
+test "partial repaints are exact at one and a half, from right to left, of a dialog: wheel and keys" { provide { std.sys.Host, std.tasks.PoolTasks } { walk(1.5, true, 10, 10, 3, 6)? } }
 
 test "a text is cleared when a box without looks takes its place" {
     provide { std.sys.SystemFs } {

@@ -48,7 +48,7 @@ fn Svg.read_class(s: Svg, group: u64, mut ids: NewIds, mut out: ClassChart) {
     }
     for element in texts { out.texts.push(s.grouped_text(element, group_id, mut ids)) }
     let e = if annotations.is_empty() {
-        container_skeleton(.Rectangle, id, area, join(s.text_lines(title), "\n"), .Some(s.font_size(title, FONT_SIZE)), s.style_color(title, "fill"), group_id, .Top)
+        container_skeleton(.Rectangle, id, area, join(s.text_lines(title), "\n"), .Some(s.font_size(title)), s.style_color(title, "fill"), group_id, .Top)
     } else {
         container_skeleton(.Rectangle, id, area, "", .None, "", group_id)
     }
@@ -68,7 +68,7 @@ fn Svg.read_class(s: Svg, group: u64, mut ids: NewIds, mut out: ClassChart) {
 
 /// A text of a shape, in its group.
 fn Svg.grouped_text(s: Svg, element: u64, group: str, mut ids: NewIds) -> DrawnText {
-    let t = s.text_block(element, FONT_SIZE)
+    let t = s.text_block(element)
     t.id = ids.next()
     t.group = group.clone()
     t
@@ -104,7 +104,7 @@ fn Svg.read_relations(s: Svg, db: ClassDb, mut out: ClassChart) -> Vec<DrawnText
         let title = decode_mermaid_text(r.title)
         let label = labels.get(s.attr(group, "data-id"))
         let drawn = if own { s.first(label, "text") } else { NONE }
-        if drawn != NONE { loops.push(s.text_block(drawn, FONT_SIZE)) }
+        if drawn != NONE { loops.push(s.text_block(drawn)) }
         let labeled = !title.is_empty() && drawn == NONE
         let e = route_arrow(route, r.type1.arrowhead(), r.type2.arrowhead(), if labeled { title } else { "" }, if labeled { s.label_position(route, label) } else { .None })
         if r.dotted { e.stroke_style = .Some(.Dotted) }
@@ -129,7 +129,7 @@ fn Svg.read_notes(s: Svg, db: ClassDb, mut out: ClassChart) {
         for k in 0..db.notes.len() { if db.notes[k].id == id { note = k } }
         let label = s.first(groups.nodes[i], ".pele-label")
         let text = if note != NONE { s.wrapped_text(decode_mermaid_text(db.notes[note].text), label) } else { join(s.text_lines(label), "\n") }
-        let e = container_skeleton(.Rectangle, id, area, text, .Some(s.font_size(label, FONT_SIZE)))
+        let e = container_skeleton(.Rectangle, id, area, text, .Some(s.font_size(label)))
         e.background_color = .Some(NODE_FILL)
         e.stroke_style = .Some(.Dashed)
         out.notes.push(e)
@@ -158,9 +158,9 @@ fn Svg.read_namespaces(s: Svg) -> Vec<DrawnNamespace> {
         let id = s.attr(group, "data-id")
         let label = s.first(group, ".pele-cluster-label")
         if label == NONE { label = s.first(titles.get(id), ".pele-cluster-label") }
-        let n = DrawnNamespace { text: id.clone(), id, area, size: FONT_SIZE, title_x: area.x + area.width / 2.0 }
+        let n = DrawnNamespace { text: id.clone(), id, area, size: s.size, title_x: area.x + area.width / 2.0 }
         if label != NONE {
-            let title = s.text_block(label, FONT_SIZE)
+            let title = s.text_block(label)
             n.size = title.font_size
             if title.align is .Center { n.title_x = title.x }
             if !title.text.is_empty() { n.text = title.text }
@@ -186,11 +186,11 @@ priv fn convert_class(db: ClassDb, s: Svg) -> Vec<model.Skeleton> needs { Widths
     let chart = ClassChart {}
     let ids = NewIds {}
     // An interface is just a label, above its relation's circle.
-    for label in s.all(0, "g.pele-node.pele-interface .pele-label") { chart.texts.push(s.text_block(label, FONT_SIZE)) }
+    for label in s.all(0, "g.pele-node.pele-interface .pele-label") { chart.texts.push(s.text_block(label)) }
     for group in s.all(0, "g.pele-node.pele-class[data-id]") { s.read_class(group, mut ids, mut chart) }
     let loops = s.read_relations(db, mut chart)
     s.read_notes(db, mut chart)
-    for t in s.all(0, ".pele-cardinality") { chart.texts.push(s.text_block(t, FONT_SIZE)) }
+    for t in s.all(0, ".pele-cardinality") { chart.texts.push(s.text_block(t)) }
     chart.texts.append_move(loops)
 
     let taken: Set<str> = Set.new()

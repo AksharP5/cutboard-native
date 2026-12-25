@@ -18,11 +18,14 @@ enum Shown { Here, Elsewhere, Nowhere }
 
 /// Many window managers only give a window its size once it is on the screen, and by then the drawing was put in the
 /// middle of a window of another size.
-struct Arrival { link: Option<str>, scroll: geo.Point, zoom: f64 }
+struct Arrival { target: Target, scroll: geo.Point, zoom: f64 }
 
-fn Desk.arrive(mut d: Desk, move link: Option<str>) {
+/// What a drawing opens on. `Content`: its middle, or if it is large what is closest to the view there was `before`.
+enum Target { Link(str), Content { before: geo.Point } }
+
+fn Desk.arrive(mut d: Desk, move target: Target) {
     let s = d.editor.state
-    d.arrival = .Some(Arrival { link, scroll: geo.pt(s.scroll_x, s.scroll_y), zoom: s.zoom })
+    d.arrival = .Some(Arrival { target, scroll: geo.pt(s.scroll_x, s.scroll_y), zoom: s.zoom })
 }
 
 /// Puts what the window opened on in the middle again, if nobody has moved it since.
@@ -30,16 +33,20 @@ fn Desk.arrive_again(mut d: Desk) needs { std.sys.Fs, platform.Sdl } {
     let there = std.mem.take(mut d.arrival) ?? return
     let s = d.editor.state
     if s.scroll_x != there.scroll.x || s.scroll_y != there.scroll.y || s.zoom != there.zoom { return }
-    if there.link is .Some(link) {
-        if !((try d.host.session.go_to(mut d.editor, link, d.time.now())).ok() ?? false) { return }
-    } else {
-        d.editor.set_view(d.editor.scroll_to_content())
+    match there.target {
+        .Link(link) => { if !((try d.host.session.go_to(mut d.editor, link, d.time.now())).ok() ?? false) { return } }
+        .Content { before } => {
+            d.editor.state.scroll_x = before.x
+            d.editor.state.scroll_y = before.y
+            d.editor.set_view(d.editor.scroll_to_content())
+        }
     }
-    d.arrive(there.link.clone())
+    d.arrive(there.target.clone())
 }
 
 /// Shows a drawing instead of the one that is there, or without a path the untitled one. Says why when it can't.
 fn Desk.show_drawing(mut d: Desk, path: Option<str>) -> Shown needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
+    let before = geo.pt(d.editor.state.scroll_x, d.editor.state.scroll_y)
     let shown = try d.host.show(mut d.editor, path, d.time.now())
     if shown is .Err(why) {
         if why.code == "BUSY" && service.raise_other(d.host.session.places, path, .None) { return .Elsewhere }
@@ -54,7 +61,7 @@ fn Desk.show_drawing(mut d: Desk, path: Option<str>) -> Shown needs { std.sys.Fs
     if d.host.session.file.is_recovered { d.editor.toast(model.Toast { message: "app.recovered", closable: true, duration: .Some(8000.0) }) }
     d.tell_about_import()
     d.follow_file()
-    d.arrive(.None)
+    d.arrive(.Content { before })
     .Here
 }
 

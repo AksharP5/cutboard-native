@@ -1,9 +1,6 @@
 /// Mermaid definitions as elements.
 namespace service
 
-/// The size of text that Excalidraw's own configuration for diagrams has.
-priv const DIAGRAM_FONT_SIZE: f64 = 20.0
-
 /// How much smaller text above or below the line is.
 priv const SMALLER: f64 = 1.2
 
@@ -28,7 +25,7 @@ priv layer ElementWidths(fonts: view std.sync.Mutex<typeface.Fonts>): mermaid.Wi
 /// The elements of a Mermaid definition, or the picture of a diagram of a kind that has none.
 priv fn convert_diagram(mut e: editor.Editor, given: str, font_size: f64) -> (Vec<model.Element>, model.Files) fails { Failure } {
     let file_id = e.scene.env.random_id()
-    let read: Result<mermaid.Converted, mermaid.Fault> = read_diagram(given, file_id, e.now, mut e.fonts)
+    let read: Result<mermaid.Converted, mermaid.Fault> = read_diagram(given, file_id, e.now, font_size, mut e.fonts)
     let converted = match move read {
         .Ok(made) => made
         .Err(why) => fail failure("INVALID_MERMAID", "The Mermaid definition can't be read: ${model.js_trim(why.message)}")
@@ -37,33 +34,16 @@ priv fn convert_diagram(mut e: editor.Editor, given: str, font_size: f64) -> (Ve
     if converted.image is .Some(image) {
         files.insert(model.BinaryFileData.new(move file_id, data.MIME_SVG.clone(), std.bytes.of_str(image.svg), e.now))
     }
-    if font_size != DIAGRAM_FONT_SIZE { for i in 0..converted.elements.len() { enlarge(mut converted.elements[i], font_size / DIAGRAM_FONT_SIZE) } }
     let made = shape.convert_to_excalidraw_elements(converted.elements, mut e.scene.env, mut e.fonts) catch {
         shape.SkeletonError { message } => fail invalid("The diagram can't be made: $message.")
     }
     (move made, move files)
 }
 
-priv fn read_diagram(definition: str, file_id: str, now: f64, mut fonts: typeface.Fonts) -> Result<mermaid.Converted, mermaid.Fault> {
+priv fn read_diagram(definition: str, file_id: str, now: f64, font_size: f64, mut fonts: typeface.Fonts) -> Result<mermaid.Converted, mermaid.Fault> {
     let shared = std.sync.Mutex.new(move fonts)
     let read: Result<mermaid.Converted, mermaid.Fault> = .Err(mermaid.plain_fault(""))
-    provide { ElementWidths(shared) } { read = try mermaid.mermaid_to_excalidraw(definition, file_id, now) }
+    provide { ElementWidths(shared) } { read = try mermaid.mermaid_to_excalidraw(definition, file_id, now, font_size) }
     fonts = shared.into_inner()
     read
-}
-
-/// The same diagram with everything `k` times as large, and so its text too. `mermaid` lays diagrams out for one size.
-priv fn enlarge(mut s: model.Skeleton, k: f64) {
-    if s.x is .Some(v) { s.x = .Some(v * k) }
-    if s.y is .Some(v) { s.y = .Some(v * k) }
-    if s.width is .Some(v) { s.width = .Some(v * k) }
-    if s.height is .Some(v) { s.height = .Some(v * k) }
-    if s.font_size.is_some() || s.text.is_some() { s.font_size = .Some((s.font_size ?? DIAGRAM_FONT_SIZE) * k) }
-    if s.points is .Some(points) { s.points = .Some([geo.pt(p.x * k, p.y * k) for p in points]) }
-    let label = std.mem.replace<Option<Box<model.Skeleton>>>(mut s.label, .None)
-    if move label is .Some(inner) {
-        let text = inner.view().to_owned()
-        enlarge(mut text, k)
-        s.label = .Some(Box.new(move text))
-    }
 }
