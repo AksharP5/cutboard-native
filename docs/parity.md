@@ -79,7 +79,7 @@ The recorded suites in `app/editor/fixtures` compare the headless Blood editor w
 - Left out: scroll bars, collaboration, custom tools and the props of a host page, `goToCollaborator`, `createContainerFromText`, `elementStats`, and the experimental `COMPLEX_BINDINGS`.
 - Hand-drawn fill lines that stick out of a shape are drawn whole. Upstream's canvas cuts them off 20 pixels from the shape, at the edge of the bitmap it keeps for each element. Its exports don't.
 - While a pen stroke is drawn on a screen with a scale of 2, up to 11 pixels where its pieces meet were off by as much as 24 of 255 levels, until the next full repaint.
-- A colour field in a web page does nothing when a person clicks it on Linux. An agent can set it. Upstream's browser opens its own colour picker.
+- On Linux, colour fields in web pages open the GTK picker. On WebKitGTK 2.52.6, clicking the same field again after closing the picker can take a second click. This also happens in a standalone WebKit view with a custom chooser.
 
 ## Numbers: the last digit
 

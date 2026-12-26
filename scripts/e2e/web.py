@@ -23,6 +23,7 @@ PAGE = """<!doctype html><title>Test page</title>
 #w:hover{background:#f00}*{box-sizing:border-box}input,button,select,#s,a,#w{position:absolute}</style>
 <input id=i style="left:20px;top:20px;width:200px;height:30px">
 <input id=j style="left:20px;top:260px;width:200px;height:30px">
+<input id=c type=color value="#112233" style="left:280px;top:200px;width:60px;height:40px">
 <button id=b style="left:20px;top:70px;width:100px;height:30px">Press</button>
 <select id=o style="left:140px;top:70px;width:100px;height:30px"><option>One<option>Two<option>Three</select>
 <a id=a href="/other" target=_blank style="left:260px;top:20px;width:100px;height:30px;background:#fff">Outside</a>
@@ -36,6 +37,7 @@ const say = (what, detail) => fetch('/say', {method: 'POST', body: JSON.stringif
 const $ = id => document.getElementById(id)
 $('i').oninput = e => say('input', $('i').value)
 $('j').oninput = e => say('second', $('j').value)
+$('c').onchange = e => say('color', $('c').value)
 $('b').onclick = e => say('click', e.isTrusted)
 $('o').onchange = e => say('select', $('o').value)
 $('w').onmouseenter = e => say('hover', 1)
@@ -110,7 +112,7 @@ def try_page(desk, site, shots):
     logged = lambda text: desk.wait_for(lambda: text in log(), text)
     size = site.wait("ready", seconds=20)
     assert size[0] > 480 and size[1:] == [320, "refused", "http://canvas.localhost/"], size
-    desk.wait_for(lambda: desk.pixel(*at(300, 200)) == (211, 249, 216), "page on the canvas")
+    desk.wait_for(lambda: desk.pixel(*at(300, 180)) == (211, 249, 216), "page on the canvas")
     desk.shot(shots / "page.png")
 
     # Until it is active, the page gets nothing.
@@ -146,8 +148,30 @@ def try_page(desk, site, shots):
     hands.type("next")
     site.wait("second", "next")
 
+    # Compare the swatch on the system palette with both the page's value and its pixels.
+    hands.click(*at(310, 220))
+    picker = lambda: next((w["rect"] for w in desk.windows() if w["name"] == "Cutboard" and w["focused"]), None)
+    rect = desk.wait_for(picker, "colour picker")
+    middle = rect["x"] + rect["width"] // 2, rect["y"] + rect["height"] // 2
+
+    def swatch():
+        rgb = desk.pixel(*middle)
+        return rgb if max(rgb) - min(rgb) > 80 else None
+
+    rgb = desk.wait_for(swatch, "palette swatch")
+    desk.shot(shots / "color.png")
+    hands.click(*middle, times=2)
+    site.wait("color", "#%02x%02x%02x" % rgb)
+    desk.wait_for(lambda: desk.pixel(*at(295, 220)) == rgb, "new colour on the canvas")
+
     hands.click(*at(70, 85))
     site.wait("click", True)
+    hands.click(*at(310, 220))
+    desk.wait_for(picker, "colour picker again")
+    hands.key("Escape")
+    desk.wait_for(lambda: len(desk.windows()) == 1, "closed colour picker")
+    desk.wait_for(lambda: desk.pixel(*at(295, 220)) == rgb, "unchanged colour after Escape")
+    assert len([w for w, _ in site.said if w == "color"]) == 1
     hands.move(*at(430, 85))
     site.wait("hover")
     logged("Cursor.Pointer")
