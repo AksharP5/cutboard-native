@@ -24,6 +24,7 @@ priv enum Note {
     Link { view: u64, url: str }
     /// A page asks for files or a colour, or has a file to save. The object is ours.
     Asks { view: u64, request: u64, what: Asking, name: str }
+    ColorPicked { dialog: u64, accepted: bool }
     /// A download is over; nobody is told `error` of one that went well.
     Failed { download: u64, error: str }
     Finished(u64)
@@ -80,6 +81,7 @@ struct Sheet {
     after_press: Vec<Input> = []
     /// What it waits for an answer to, and the pictures to take of it.
     request: u64 = 0
+    color_dialog: u64 = 0
     asking: Asking = .Files
     shots: Vec<Shot> = []
 }
@@ -91,6 +93,7 @@ struct Host {
     unsent: Vec<u8> = []
     mailbox: Mailbox = Mailbox {}
     web: u64 = 0
+    color_display: u64 = 0
     settings: u64 = 0
     policies: u64 = 0
     window_type: u64 = 0
@@ -247,6 +250,7 @@ fn Host.obey(mut h: Host, move order: Order) needs { Native, Library, Hook, std.
             }
         }
         .Choose { page, choice } => { if h.find(page) is .Some(i) { h.choose(i, choice) } }
+        .PickColor { page } => { if h.find(page) is .Some(i) { h.pick_color(i) } }
         .Shoot { page, call, x, y, width, height, out_width, out_height } => {
             if h.find(page) is .Some(i) {
                 h.sheets[i].shots.push(Shot { call, x, y, width, height, out_width, out_height })
@@ -346,6 +350,11 @@ fn Host.read(mut h: Host, move note: Note) needs { Native, Library, Hook, std.Un
             h.report(.Link { page, url })
         }
         .Asks { view, request, what, name } => h.ask(view, request, what, name)
+        .ColorPicked { dialog, accepted } => {
+            if (h.sheets.find_index({ s => s.color_dialog == dialog })) is .Some(i) {
+                h.choose(i, if accepted { .Color(read_color(c"gtk_color_chooser_get_rgba", dialog)) } else { .Nothing })
+            }
+        }
         .Failed { download, error } => { for s in mut h.saves { if s.download == download { s.error = error.clone() } } }
         .Finished(download) => h.finish_save(download)
         .Sound(view) => { if (h.sheets.find_index({ s => s.view == view })) is .Some(i) { h.report(.Playing { page: h.sheets[i].page, is_on: is_so(c"webkit_web_view_is_playing_audio", view) }) } }

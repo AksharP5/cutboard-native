@@ -82,18 +82,48 @@ fn Host.ask(mut h: Host, view: u64, request: u64, what: Asking, name: str) needs
             }
             .Files { many: is_so(c"webkit_file_chooser_request_get_select_multiple", request), types }
         }
-        .Color => {
-            // GdkRGBA: four doubles.
-            let at = gtk(c"g_malloc0", 32)
-            let _ = gtk(c"webkit_color_chooser_request_get_rgba", request, at)
-            let color = "#"
-            for k in 0u64..3 { color.push(hex_byte((f64.from_bits(read_word(at + k * 8)) * 255.0).round().to_u64())) }
-            let _ = gtk(c"g_free", at)
-            .Color { color }
-        }
+        .Color => .Color { color: read_color(c"webkit_color_chooser_request_get_rgba", request) }
         .Download => .Save { name: name.clone(), address: text_at(gtk(c"webkit_uri_request_get_uri", gtk(c"webkit_download_get_request", request))) }
     }
     h.report(.Wants { page: h.sheets[i].page, want: .Some(want) })
+}
+
+/// Both WebKit and GTK give us a GdkRGBA, four doubles.
+priv fn read_color(get: std.ffi.CStr, object: u64) -> str needs { Native, Library, std.Unsafe } {
+    let at = gtk(c"g_malloc0", 32)
+    let _ = gtk(get, object, at)
+    let color = "#"
+    for k in 0u64..3 { color.push(hex_byte((f64.from_bits(read_word(at + k * 8)) * 255.0).round().to_u64())) }
+    let _ = gtk(c"g_free", at)
+    color
+}
+
+/// Keep the web views running while the person chooses a colour.
+fn Host.pick_color(mut h: Host, i: u64) needs { Native, Library, Hook, std.Unsafe } {
+    let request = h.sheets[i].request
+    if request == 0 || !(h.sheets[i].asking is .Color) || h.sheets[i].color_dialog != 0 { return }
+    // Giving the offscreen views' connection the keyboard would let their clipboard claim the system's.
+    if h.color_display == 0 { h.color_display = gtk(c"gdk_display_open") }
+    if h.color_display == 0 { return h.choose(i, .Nothing) }
+    let dialog = gtk(c"gtk_color_chooser_dialog_new", c"Cutboard".as_ptr())
+    if dialog == 0 { return h.choose(i, .Nothing) }
+    let _ = gtk(c"gtk_window_set_screen", dialog, gtk(c"gdk_display_get_default_screen", h.color_display))
+    // The window manager can close it before the response reaches the inbox.
+    h.sheets[i].color_dialog = gtk(c"g_object_ref_sink", dialog)
+    let at = gtk(c"g_malloc0", 32)
+    let _ = gtk(c"webkit_color_chooser_request_get_rgba", request, at)
+    let _ = gtk(c"gtk_color_chooser_set_use_alpha", dialog, 0)
+    let _ = gtk(c"gtk_color_chooser_set_rgba", dialog, at)
+    let _ = gtk(c"g_free", at)
+    connect(dialog, c"response", Hook.color_response().raw(), h.inbox)
+    let _ = gtk(c"gtk_window_present", dialog)
+}
+
+@c_fn("web_on_color_response")
+priv fn on_color_response(dialog: u64, response: i32, inbox: u64) {
+    if !(std.os.target() is .Linux) { return }
+    // GTK_RESPONSE_OK
+    provide { std.Unsafe } { provide { Native, Library, Hook } { leave(inbox, .ColorPicked { dialog, accepted: response == -5 }) } }
 }
 
 priv fn hex_byte(x: u64) -> str {
@@ -120,6 +150,11 @@ fn Host.choose(mut h: Host, i: u64, choice: Choice) needs { Native, Library, std
     }
     let request = std.mem.replace(mut h.sheets[i].request, 0)
     if request == 0 { return }
+    let dialog = std.mem.replace(mut h.sheets[i].color_dialog, 0)
+    if dialog != 0 {
+        let _ = gtk(c"gtk_widget_destroy", dialog)
+        let _ = gtk(c"g_object_unref", dialog)
+    }
     let page = h.sheets[i].page
     let what = h.sheets[i].asking
     h.report(.Wants { page, want: .None })
