@@ -17,22 +17,28 @@ if [ -e "$prefix/bin/cutboard" ] && [ "$(readlink "$prefix/bin/cutboard" || true
     exit 1
 fi
 
-# The new files are complete before they replace the old ones, so a running copy keeps working.
-rm -rf "$app.new"
-mkdir "$app.new"
+# Keep both copies on the same filesystem without claiming any neighbouring names.
+stage=$(mktemp -d "$prefix/lib/.cutboard.XXXXXXXX")
+cleanup() {
+    if [ -d "$stage/old" ] && [ ! -e "$app" ]; then
+        mv "$stage/old" "$app" || return 1
+    fi
+    rm -rf "$stage"
+}
+trap cleanup EXIT
+mkdir "$stage/new"
 for part in cutboard assets licenses uninstall.sh; do
-    [ ! -e "$here/$part" ] || cp -R "$here/$part" "$app.new/"
+    cp -R "$here/$part" "$stage/new/"
 done
-(cd "$here/share" && find . -type f) | sed "s|^\.|$prefix/share|" > "$app.new/installed-files"
-rm -rf "$app.old"
-[ ! -e "$app" ] || mv "$app" "$app.old"
-mv "$app.new" "$app"
-rm -rf "$app.old"
+escaped=$(printf '%s' "$prefix" | sed 's/[\\&|]/\\&/g')
+(cd "$here/share" && find . -type f) | sed "s|^\.|$escaped/share|" > "$stage/new/installed-files"
+[ ! -e "$app" ] || mv "$app" "$stage/old"
+mv "$stage/new" "$app"
 
 ln -sfn "$app/cutboard" "$prefix/bin/cutboard"
 cp -R "$here/share/." "$prefix/share/"
 # Menus do not search ~/.local/bin on every system.
-sed "s|^Exec=cutboard|Exec=\"$prefix/bin/cutboard\"|" "$here/share/applications/dev.akshar.Cutboard.desktop" \
+sed "s|^Exec=cutboard|Exec=\"$escaped/bin/cutboard\"|" "$here/share/applications/dev.akshar.Cutboard.desktop" \
     > "$prefix/share/applications/dev.akshar.Cutboard.desktop"
 "$app/uninstall.sh" --refresh
 echo "Installed Cutboard. Start it from the menu, or run $prefix/bin/cutboard"
