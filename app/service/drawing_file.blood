@@ -138,6 +138,8 @@ pub fn read_drawing(places: Places, path: str, recovers: bool = true) -> ReadDra
         }
     }
     let .Ok(bytes) = move found else { return ReadDrawing { document: model.Document {}, file: move file } }
+    // A zero-byte file can start a drawing, but it has no scene to import.
+    if !is_picture && bytes.is_empty() { return ReadDrawing { document: model.Document {}, file: move file } }
     let (document, extras) = parse_drawing(full, bytes)?
     file.extras = move extras
     ReadDrawing { document: move document, file: move file }
@@ -150,7 +152,6 @@ priv fn stamp_of(path: str) -> Option<(u64, i64)> needs { std.sys.Fs } {
 
 /// The drawing in the bytes of a file, and the fields of the file that aren't Excalidraw's.
 priv fn parse_drawing(path: str, bytes: [u8]) -> (model.Document, Vec<model.Extra>) fails { Failure } {
-    if bytes.is_empty() { return (model.Document {}, []) }
     let broken = failure("INVALID_FILE", "${base_name(path)} is not an Excalidraw drawing.")
     let mime = match extension_of(path) {
         "png" => "image/png"
