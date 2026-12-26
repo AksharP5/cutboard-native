@@ -58,6 +58,22 @@ test "somebody else's change is taken over, and never overwritten" {
     }
 }
 
+test "seeing an incomplete external write doesn't give permission to replace it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let path = "${r.home}/plan.excalidraw"
+            std.sys.Fs.write(path, std.bytes.of_str(drawing(box_at("a"))))?
+            r.show(.Some(path.clone()))?
+            std.sys.Fs.write(path, std.bytes.of_str("{"))?
+            r.wait(3000.0)
+            assert r.live() == "a"
+            r.add("mine")?
+            assert r.refused("save") == "FILE_CONFLICT"
+            assert read(path) == "{"
+        })?
+    }
+}
+
 test "unsaved work comes back after the process ended" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         on_a_rig({ mut r =>
