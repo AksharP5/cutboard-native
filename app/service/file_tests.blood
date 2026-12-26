@@ -30,6 +30,24 @@ test "a drawing is saved whole, with what other programs keep in it" {
     }
 }
 
+test "custom fields survive recovery and save when the drawing starts with a UTF-8 byte order mark" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let path = "${r.home}/plan.excalidraw"
+            let original = "{\"other\\u0041pp\":{\"keep\":true},\"libraryItems\":[\"notes\"],\"type\":\"excalidraw\",\"elements\":[]}"
+            std.sys.Fs.write(path, std.bytes.of_str("\u{feff}$original"))?
+            r.show(.Some(path.clone()))?
+            r.add("mine")?
+            r.show(.None)?
+            r.show(.Some(path.clone()))?
+            assert r.s.file.is_recovered && r.live() == "mine"
+            let _ = r.ask("save")?
+            let saved = std.json.Value.parse(read(path))?
+            assert at(saved, "otherApp.keep") == "true" && at(saved, "libraryItems.0") == "notes"
+        })?
+    }
+}
+
 test "somebody else's change is taken over, and never overwritten" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         on_a_rig({ mut r =>
