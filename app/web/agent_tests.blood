@@ -1,0 +1,21 @@
+namespace web
+
+test "an agent waiting for a page lets the window sleep until the call expires" {
+    provide { Native, platform.Sdl } {
+        let pages = Pages.new(Options {})
+        let place = place_at(0.0, 0.0, 1.0)
+        pages.pages.push(Page {
+            id: "page", number: 1, slot: 0, place, sent_place: place
+            stamp: (0, false, false), content: Content { source: .Document("") }, look: (false, false, false)
+        })
+        let call = pages.ask("page", .Inspect, 100.0)
+        pages.follow_use(0, 100.0)
+        let waiting = pages.next_wake()
+        pages.reply(call, .Done(std.json.object().finish()), 200.0)
+        let _ = pages.take_replies()
+        let after = pages.next_wake()
+        pages.close()
+        assert waiting == .Some(100.0 + PATIENCE_MS)
+        assert after == .Some(200.0 + USE_MS)
+    }
+}
