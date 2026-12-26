@@ -19,6 +19,8 @@ pub struct DrawingFile {
     /// The hash of the file these edits started from, or none if there was no file.
     priv disk: Option<str> = .None
     priv disk_stamp: Option<(u64, i64)> = .None
+    /// A partial external write can be skipped by the watcher, but must still block a save.
+    priv incomplete_stamp: Option<(u64, i64)> = .None
     priv saved: Print = Print {}
     priv kept: Print = Print {}
     /// When the oldest change was made that is in no file yet, and the latest.
@@ -108,12 +110,13 @@ pub fn read_drawing(places: Places, path: str, recovers: bool = true) -> ReadDra
     let is_picture = kind == "png" || kind == "svg"
     let file = DrawingFile { path: if is_picture { .None } else { .Some(full.clone()) } }
     if is_picture { file.is_dirty = true }
+    let stamp: Option<(u64, i64)> = if is_picture { .None } else { stamp_of(full) }
     let found = try std.sys.Fs.read(full)
     match found {
         .Ok(bytes) => {
             if !is_picture {
                 file.disk = .Some(content_hash(bytes))
-                file.disk_stamp = stamp_of(full)
+                file.disk_stamp = stamp
             }
         }
         .Err(e) => if !(e.kind is .NotFound) || is_picture { fail failure(if e.kind is .NotFound { "NOT_FOUND" } else { "UNREADABLE" }, "$e") }
@@ -250,12 +253,17 @@ fn DrawingFile.has_unsaved_work(mut f: DrawingFile, places: Places, e: editor.Ed
 /// Writes the drawing to its file. Refuses to write over changes that something else made there, unless told to.
 fn DrawingFile.save(mut f: DrawingFile, places: Places, e: editor.Editor, force: bool) needs { std.sys.Fs } fails { Failure } {
     let path = f.path.clone() ?? fail failure("NEEDS_PATH", "This drawing has no file yet. Save it with a path that ends in .excalidraw.")
-    if !force && (f.has_conflict || f.has_changed_on_disk(path)) {
+    let previous = if (force && f.is_backed_up) || (!force && f.has_conflict) {
+        DiskCopy {}
+    } else {
+        read_copy(path) catch { why => fail failure("UNREADABLE", "$why") }
+    }
+    if !force && (f.has_conflict || previous.hash != f.disk) {
         f.has_conflict = true
         fail failure("FILE_CONFLICT", "$path was changed by something else since it was opened. Save with force to replace it, or save a copy to another path.")
     }
     let text = f.text(e)
-    try { f.write(places, path, text)? } catch {
+    try { f.write(places, path, text, previous)? } catch {
         why => {
             f.error = .Some("Could not save $why")
             fail failure("WRITE_FAILED", "Could not save $why")
@@ -265,12 +273,12 @@ fn DrawingFile.save(mut f: DrawingFile, places: Places, e: editor.Editor, force:
     let _ = try std.sys.Fs.remove(places.journal(path))
 }
 
-fn DrawingFile.write(mut f: DrawingFile, places: Places, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn DrawingFile.write(mut f: DrawingFile, places: Places, path: str, text: str, previous: DiskCopy) needs { std.sys.Fs } fails { std.sys.IoError } {
     if folder_of(path) is .Some(folder) { if !std.sys.Fs.exists(folder)? { std.sys.Fs.make_dir_all(folder)? } }
-    if !f.is_backed_up && std.sys.Fs.exists(path)? {
+    if !f.is_backed_up && previous.hash.is_some() {
         make_private_folder(places.state)?
         make_private_folder(join(places.state, "backups"))?
-        std.sys.Fs.write(places.backup(path), std.sys.Fs.read(path)?)?
+        std.sys.Fs.write(places.backup(path), previous.bytes)?
         f.is_backed_up = true
     }
     std.sys.Fs.write(path, std.bytes.of_str(text))?
@@ -279,15 +287,24 @@ fn DrawingFile.write(mut f: DrawingFile, places: Places, path: str, text: str) n
     f.disk_stamp = stamp_of(path)
 }
 
-/// Whether the file is not what this process last read or wrote.
-fn DrawingFile.has_changed_on_disk(mut f: DrawingFile, path: str) -> bool needs { std.sys.Fs } {
-    let stamp = stamp_of(path)
-    if stamp == f.disk_stamp { return false }
-    let now = try std.sys.Fs.read(path)
-    let hash: Option<str> = if now is .Ok(bytes) { .Some(content_hash(bytes)) } else { .None }
-    if hash != f.disk { return true }
-    f.disk_stamp = stamp
-    false
+/// The bytes compared with the saved drawing are also the ones to load or back up. Only a missing file has no hash.
+priv struct DiskCopy { bytes: Vec<u8> = [], hash: Option<str> = .None }
+
+priv fn read_copy(path: str) -> DiskCopy needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        why => {
+            if why.kind is .NotFound { return DiskCopy {} }
+            fail why
+        }
+    }
+    let hash = content_hash(bytes)
+    DiskCopy { bytes: move bytes, hash: .Some(move hash) }
+}
+
+/// A timestamp can tell the watcher when to look again, but only the contents can authorise a write.
+priv fn DrawingFile.has_changed_on_disk(f: DrawingFile, path: str) -> bool needs { std.sys.Fs } {
+    let current = read_copy(path) catch { _ => return true }
+    current.hash != f.disk
 }
 
 /// Keeps a copy of unsaved work beside the drawings, to be found at the next start.
