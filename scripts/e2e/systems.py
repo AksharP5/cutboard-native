@@ -355,7 +355,12 @@ def web_page(start, folder):
     wait_for(lambda: agent("inspect")["width"] == seen["width"], "page back in the drawing")
     sound = a.call("browser_audio", '{"muted":true}', file=path)
     assert sound.returncode == 0 and json.loads(sound.stdout)["muted"] is True, sound.stderr
+    # Recreate the web view while the element is out of sight. Inspection still uses its full layout.
+    assert a.call("set_viewport", '{"scrollX":-5000}', file=path).returncode == 0
     agent("restart")
+    hidden = agent("inspect")
+    assert (hidden["width"], hidden["height"]) == (seen["width"], seen["height"]), hidden
+    assert a.call("set_viewport", json.dumps({"scrollX": x}), file=path).returncode == 0
     wait_for(lambda: shows((211, 249, 216)), "page as it was at first")
     assert not any(c.get("value") for c in agent("inspect")["controls"]), "the page wasn't loaded again"
     a.hands.key("Escape")
