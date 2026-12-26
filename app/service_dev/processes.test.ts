@@ -115,6 +115,19 @@ describe.skipIf(!binary)("the program", () => {
     expect(await readdir(at.directory)).toEqual(["drawing.excalidraw", "home"]);
   }, 60_000);
 
+  test("a zero-byte file can start a drawing but importing it cannot erase one", async () => {
+    const at = await home();
+    await writeFile(at.file, "");
+    await at.ask("create_elements", { elements: [box("mine")] });
+    const saved = await readFile(at.file, "utf8");
+    const path = join(at.directory, "partial.excalidraw");
+    await writeFile(path, "");
+
+    await expect(at.ask("import_file", { path })).rejects.toThrow("INVALID_FILE");
+    expect(await readFile(at.file, "utf8")).toBe(saved);
+    await expect(at.ask("inspect_file", { path })).rejects.toThrow("INVALID_FILE");
+  });
+
   test("discarding a recovered edit from the CLI leaves the original file untouched", async () => {
     const at = await home();
     const original = JSON.stringify({ type: "excalidraw", version: 2, elements: [box("saved")], appState: {}, files: {} });
