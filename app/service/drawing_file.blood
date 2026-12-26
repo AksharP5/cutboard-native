@@ -27,7 +27,7 @@ pub struct DrawingFile {
     priv changed_at: Option<f64> = .None
     priv last_change: f64 = 0.0
     priv seen_scene: u64 = 0
-    priv seen_settings: u64 = 0
+    priv seen_settings: Settings = Settings {}
     /// How many steps could be undone when it was saved. Only from there can undoing lead back to what was saved.
     priv saved_steps: u64 = 0
     priv looked_at: f64 = 0.0
@@ -210,12 +210,22 @@ fn DrawingFile.is_saved_now(mut f: DrawingFile, e: editor.Editor, text: str) {
     f.drafted = .None
 }
 
-/// Changes with what a drawing has besides its elements.
-@overflow(wrap)
-priv fn settings_of(e: editor.Editor) -> u64 {
+/// Saved properties that can change without touching any element.
+@derive(Copy, Eq)
+priv struct Settings {
+    background: u64 = 0
+    grid_size: f64 = 0.0
+    grid_step: f64 = 0.0
+    grid_enabled: bool = false
+    files: u64 = 0
+}
+
+priv fn settings_of(e: editor.Editor) -> Settings {
     let s = e.state
-    let grid = s.grid_size.to_u64() * 2 + (if s.grid_mode_enabled { 1 } else { 0 })
-    hash_text(s.view_background_color) + grid * 31 + e.files.len() * 1009
+    Settings {
+        background: hash_text(s.view_background_color), grid_size: s.grid_size, grid_step: s.grid_step,
+        grid_enabled: s.grid_mode_enabled, files: e.files.len()
+    }
 }
 
 /// Whether there are changes that nothing was done about yet.
