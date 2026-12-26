@@ -14,7 +14,7 @@ enum Asking {
 }
 
 /// Where a drawing is after an attempt to show it. `Elsewhere`: another window has it, and that one is in front now.
-enum Shown { Here, Elsewhere, Nowhere }
+enum Shown { Here, Elsewhere, Nowhere(str) }
 
 /// Many window managers only give a window its size once it is on the screen, and by then the drawing was put in the
 /// middle of a window of another size.
@@ -44,14 +44,13 @@ fn Desk.arrive_again(mut d: Desk) needs { std.sys.Fs, platform.Sdl } {
     d.arrive(there.target.clone())
 }
 
-/// Shows a drawing instead of the one that is there, or without a path the untitled one. Says why when it can't.
+/// Shows a drawing instead of the one that is there, or without a path the untitled one.
 fn Desk.show_drawing(mut d: Desk, path: Option<str>) -> Shown needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
     let before = geo.pt(d.editor.state.scroll_x, d.editor.state.scroll_y)
     let shown = try d.host.show(mut d.editor, path, d.time.now())
     if shown is .Err(why) {
         if why.code == "BUSY" && service.raise_other(d.host.session.places, path, .None) { return .Elsewhere }
-        d.say(why.message)
-        return .Nowhere
+        return .Nowhere(why.message.clone())
     }
     d.drawing += 1
     d.view.reset()
@@ -113,7 +112,11 @@ priv fn Desk.go_on(mut d: Desk, move plan: Plan, forgets: bool) needs { std.sys.
 
 priv fn Desk.move_to(mut d: Desk, move path: str, forgets: bool) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
     let left = d.host.session.file.path.clone()
-    if !(d.show_drawing(.Some(path)) is .Here) { return }
+    match d.show_drawing(.Some(path)) {
+        .Nowhere(reason) => return d.say(reason)
+        .Elsewhere => return
+        .Here => {}
+    }
     if forgets && left is .Some(old) { service.forget_unsaved_work(d.host.session.places, old) }
     d.chrome.invalidate()
 }

@@ -34,7 +34,7 @@ cutboard                      # the untitled drawing, which saves itself
 cutboard plan.excalidraw      # a file, saved with Ctrl+S
 ```
 
-Cutboard keeps a copy of unsaved work and brings it back at the next start. If another program changed the file in the meantime, Cutboard doesn't write over it.
+Cutboard keeps a copy of unsaved work and brings it back at the next start. If another program changed the file in the meantime, Cutboard asks before replacing it. If you start Cutboard with a damaged file and there's no recovery copy, it shows the error and opens your autosaved Untitled drawing when available.
 
 A project is a folder, and each drawing in it is a page. **New project** and **Open project** are in the menu. The Pages tab of the sidebar lists the pages of the folder that the open drawing is in, opens them and makes new ones.
 

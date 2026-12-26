@@ -414,14 +414,23 @@ def slow_file(d, start):
 
 
 def unreadable(d, start):
-    """A file that is no drawing says so, and is never written to."""
+    """After an error at startup, the untitled drawing still saves itself."""
+    write(untitled(d), box("previous"))
     path = d.home / "broken.excalidraw"
     path.write_text("{ this is no drawing")
     s = start(path)
+    s.wait_for_question()
     s.shot("unreadable")
     s.hands.key("Escape")
+    s.wait_for_question(False)
     draw(s)
-    time.sleep(1)
+    d.wait_for(lambda: len(ids(untitled(d))) == 2, "new work in Untitled", seconds=8)
+    s.program.kill()
+    s.program.wait(5)
+    again = start()
+    scene = json.loads(cli(d, again.program.args[0], "--no-start", "--json", "scene"))
+    assert [x["id"] for x in scene["elements"]] == ids(untitled(d))
+    assert "previous" in ids(untitled(d))
     assert path.read_text() == "{ this is no drawing"
 
 
