@@ -106,6 +106,7 @@ Upstream is a web page that keeps one drawing in the browser. Cutboard's window 
 - Opening, starting anew and closing ask only when there is unsaved work. Upstream asks before it replaces any drawing that isn't empty.
 - The untitled drawing saves itself. Saving it under a name moves its copy to the backups, and the next untitled drawing is empty.
 - A file that another program changed is noticed when the window gets the keyboard back or saves, not while it is in the background.
+- A zero-byte file can start a new drawing. If another program truncates an open file or leaves it half written, Cutboard keeps showing the last drawing and checks again when the file changes. Saving over the external change still asks for confirmation.
 - On Linux, the wheel button pastes what was selected last, as a browser does, but only text. A picture or HTML that another program offers that way is not pasted.
 - Two presses are a double press by when Cutboard handles them, upstream by when they were made. That differs only when a frame between them takes long.
 - Agents and windows find each other through a folder under `HOME` alone, never `XDG_RUNTIME_DIR`. A home folder shared by several computers therefore shares that folder too; this has not been tried.

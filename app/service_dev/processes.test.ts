@@ -2,7 +2,7 @@
 //   blood build app/service_dev -o /tmp/cutboard && CUTBOARD_TEST_BINARY=/tmp/cutboard bun test ./app/service_dev/processes.test.ts
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, statSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { createConnection, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -114,6 +114,25 @@ describe.skipIf(!binary)("the program", () => {
     expect(statSync(at.file).mtimeMs).toBe(before);
     expect(await readdir(at.directory)).toEqual(["drawing.excalidraw", "home"]);
   }, 60_000);
+
+  test("save protects a replacement with the same size and modification time", async () => {
+    const at = await home();
+    const stamp = new Date("2025-01-01T00:00:00Z");
+    const replace = async (id: string) => {
+      const text = JSON.stringify({ type: "excalidraw", version: 2, elements: [box(id)] });
+      const incoming = join(at.directory, "incoming.excalidraw");
+      await writeFile(incoming, text);
+      await utimes(incoming, stamp, stamp);
+      await rename(incoming, at.file);
+      return text;
+    };
+    await replace("first");
+    await serve(at);
+    const theirs = await replace("other");
+    const save = await at.run(["--file", at.file, "call", "save"]);
+    expect(save.stderr).toContain("FILE_CONFLICT");
+    expect(await readFile(at.file, "utf8")).toBe(theirs);
+  });
 
   test("reads parameters from a word, a file and stdin, and says what is wrong", async () => {
     const at = await home();

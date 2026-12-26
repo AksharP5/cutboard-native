@@ -58,6 +58,45 @@ test "somebody else's change is taken over, and never overwritten" {
     }
 }
 
+test "regaining focus before autosave protects the edit that just happened" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let path = "${r.home}/plan.excalidraw"
+            std.sys.Fs.write(path, std.bytes.of_str(drawing(box_at("original"))))?
+            r.show(.Some(path.clone()))?
+            r.add("mine")?
+            let theirs = drawing(box_at("external", 300.0))
+            std.sys.Fs.write(path, std.bytes.of_str(theirs))?
+            r.s.look_at_file(mut r.e, r.now)
+            assert r.live() == "original mine"
+            assert r.s.file.has_conflict && r.s.file.is_dirty
+            assert r.refused("save") == "FILE_CONFLICT"
+            assert read(path) == theirs
+        })?
+    }
+}
+
+test "a partial external write leaves the revision alone until the drawing is complete" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let path = "${r.home}/plan.excalidraw"
+            std.sys.Fs.write(path, std.bytes.of_str(drawing(box_at("a"))))?
+            r.show(.Some(path.clone()))?
+            let before = r.s.revision
+            for partial in ["", "{"] {
+                std.sys.Fs.write(path, std.bytes.of_str(partial))?
+                r.wait(5000.0)
+                assert r.live() == "a" && r.s.revision == before
+            }
+            std.sys.Fs.write(path, std.bytes.of_str(drawing(box_at("finished"))))?
+            r.wait(3000.0)
+            assert r.live() == "finished" && !r.s.file.is_dirty
+            let _ = r.ask("undo")?
+            assert r.live() == "a"
+        })?
+    }
+}
+
 test "seeing an incomplete external write doesn't give permission to replace it" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         on_a_rig({ mut r =>

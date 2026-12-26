@@ -110,29 +110,49 @@ pub fn Session.place_draft(mut s: Session, e: editor.Editor, aside: str, trouble
 /// says that there is a conflict.
 pub fn Session.look_at_file(mut s: Session, mut e: editor.Editor, now: f64) needs { std.sys.Fs, std.tasks.Tasks } {
     let path = s.file.path.clone() ?? return
-    if s.file.has_conflict || !s.file.has_changed_on_disk(path) { return }
-    s.revision += 1
-    if s.file.is_dirty {
-        s.file.has_conflict = true
+    if s.file.has_conflict { return }
+    let stamp = stamp_of(path)
+    if stamp == s.file.disk_stamp && (stamp.is_some() || s.file.disk.is_none()) { return }
+    if stamp.is_some() && stamp == s.file.incomplete_stamp { return }
+    s.file.incomplete_stamp = .None
+    let current = read_copy(path) catch { _ => return }
+    if current.hash == s.file.disk {
+        s.file.disk_stamp = stamp
         return
     }
-    let read = try std.sys.Fs.read(path)
-    let .Ok(bytes) = move read else {
+    // Focus can return before the next autosave checks the editor.
+    s.file.check_dirty(e)
+    if s.file.is_dirty {
+        s.file.has_conflict = true
+        s.revision += 1
+        return
+    }
+    if current.hash.is_none() {
         // It was moved or deleted. What is here is now the only copy.
         s.file.is_dirty = true
         s.file.disk = .None
         s.file.disk_stamp = .None
         s.file.saved.content = 0
         s.file.saved.versions = 0
+        s.revision += 1
+        return
+    }
+    let DiskCopy { bytes, hash } = move current
+    // An empty file can start a drawing, but truncation isn't a replacement for an open one.
+    if bytes.is_empty() {
+        s.file.incomplete_stamp = stamp
         return
     }
     let parsed = try parse_drawing(path, bytes)
-    // A partial write is still an external change. Only accept the stamp of a drawing we could read.
-    let .Ok((document, extras)) = move parsed else { return }
+    let .Ok((document, extras)) = move parsed else {
+        s.file.incomplete_stamp = stamp
+        return
+    }
+    s.revision += 1
     let _ = s.replace_drawing(mut e, move document, now)
     s.file.extras = move extras
-    s.file.disk = .Some(content_hash(bytes))
-    s.file.disk_stamp = stamp_of(path)
+    s.file.disk = move hash
+    s.file.disk_stamp = stamp
     let text = s.file.text(e)
     s.file.is_saved_now(e, text)
     let _ = s.observe(e)
