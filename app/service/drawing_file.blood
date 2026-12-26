@@ -16,7 +16,7 @@ pub struct DrawingFile {
     pub has_conflict: bool = false
     /// Top-level fields of the file that Cutboard doesn't know.
     priv extras: Vec<model.Extra> = []
-    /// The hash of the file as this process last read or wrote it, and none if there was no file.
+    /// The hash of the file these edits started from, or none if there was no file.
     priv disk: Option<str> = .None
     priv disk_stamp: Option<(u64, i64)> = .None
     priv saved: Print = Print {}
@@ -109,29 +109,30 @@ pub fn read_drawing(places: Places, path: str, recovers: bool = true) -> ReadDra
     let file = DrawingFile { path: if is_picture { .None } else { .Some(full.clone()) } }
     if is_picture { file.is_dirty = true }
     let found = try std.sys.Fs.read(full)
-    let document = model.Document {}
-    match move found {
+    match found {
         .Ok(bytes) => {
             if !is_picture {
                 file.disk = .Some(content_hash(bytes))
                 file.disk_stamp = stamp_of(full)
             }
-            let (read, extras) = parse_drawing(full, bytes)?
-            document = move read
-            file.extras = move extras
         }
         .Err(e) => if !(e.kind is .NotFound) || is_picture { fail failure(if e.kind is .NotFound { "NOT_FOUND" } else { "UNREADABLE" }, "$e") }
     }
-    if recovers && !is_picture && read_journal(places, full) is .Some(journal) {
+    // A complete recovery copy also works when the file was only partly written.
+    if recovers && !is_picture && read_journal(places, full) is .Some(journal) && journal.document != "" {
         let parsed = try parse_drawing(full, journal.document)
         if parsed is .Ok((kept, extras)) {
             file.is_recovered = true
             file.is_dirty = true
             file.has_conflict = journal.disk != file.disk
+            file.disk = journal.disk.clone()
             file.extras = move extras
-            document = move kept
+            return ReadDrawing { document: move kept, file: move file }
         }
     }
+    let .Ok(bytes) = move found else { return ReadDrawing { document: model.Document {}, file: move file } }
+    let (document, extras) = parse_drawing(full, bytes)?
+    file.extras = move extras
     ReadDrawing { document: move document, file: move file }
 }
 
@@ -249,7 +250,7 @@ fn DrawingFile.has_unsaved_work(mut f: DrawingFile, places: Places, e: editor.Ed
 /// Writes the drawing to its file. Refuses to write over changes that something else made there, unless told to.
 fn DrawingFile.save(mut f: DrawingFile, places: Places, e: editor.Editor, force: bool) needs { std.sys.Fs } fails { Failure } {
     let path = f.path.clone() ?? fail failure("NEEDS_PATH", "This drawing has no file yet. Save it with a path that ends in .excalidraw.")
-    if f.has_changed_on_disk(path) && !force {
+    if !force && (f.has_conflict || f.has_changed_on_disk(path)) {
         f.has_conflict = true
         fail failure("FILE_CONFLICT", "$path was changed by something else since it was opened. Save with force to replace it, or save a copy to another path.")
     }

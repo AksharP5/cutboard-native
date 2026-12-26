@@ -62,10 +62,22 @@ priv fn run_at(door: service.Door, places: service.Places, asked: service.OpenWi
     let settings = Settings.read(places.old_data)
     let window = app.open_window(settings.window())?
     let desk = Desk.open(move window, move settings, places, door.address)?
-    if desk.show_drawing(asked.file) is .Elsewhere {
-        desk.close()
-        app.close()
-        return
+    match desk.show_drawing(asked.file) {
+        .Here => {}
+        .Elsewhere => {
+            desk.close()
+            app.close()
+            return
+        }
+        .Nowhere(reason) => {
+            // The empty editor has no owner or recovery file. Open the real Untitled before accepting edits.
+            if asked.file.is_none() || asked.link.is_some() || !(desk.show_drawing(.None) is .Here) {
+                desk.close()
+                app.close()
+                fail platform.Error { action: "open the drawing", reason }
+            }
+            desk.say(reason)
+        }
     }
     if asked.link is .Some(link) {
         if service.is_library(link) {
