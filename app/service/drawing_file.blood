@@ -163,38 +163,17 @@ priv fn parse_drawing(path: str, bytes: [u8]) -> (model.Document, Vec<model.Extr
     }
     let loaded = model.read_file_contents(text, .Unpublished) catch { _ => fail broken }
     match move loaded {
-        .Scene(document) => (move document, (try unknown_fields(text)).ok() ?? [])
+        .Scene(document) => {
+            let extras = std.mem.take(mut document.extra)
+            (move document, move extras)
+        }
         .Library(_) => fail failure("INVALID_FILE", "${base_name(path)} is a library. Add it with library-import.")
     }
 }
 
-priv const KNOWN_FIELDS: [str; 6] = ["type", "version", "source", "elements", "appState", "files"]
-
-priv fn unknown_fields(text: str) -> Vec<model.Extra> fails { std.json.Bad } {
-    let out: Vec<model.Extra> = []
-    let p = std.json.Pull.new(text)
-    p.enter_object()?
-    while p.next_field_key()? is .Some(raw) {
-        let name = field_name(raw)
-        if KNOWN_FIELDS.any({ k => k == name }) { p.skip_value()? } else { out.push(model.Extra { key: move name, value: p.decode<std.json.Value>()? }) }
-    }
-    out
-}
-
-/// The text to save, with the fields that Cutboard doesn't know at the end.
+/// The text to save, including properties from other programs.
 fn DrawingFile.text(f: DrawingFile, e: editor.Editor) -> str {
-    let text = document_text(e)
-    if f.extras.is_empty() { return text }
-    let out = std.bytes.Bytes.with_capacity(text.len() + 256)
-    out.push_str(text[..text.len() - 2])
-    for x in f.extras {
-        out.push_str(",\n  ")
-        std.json.push_str(mut out, x.key)
-        out.push_str(": ")
-        model.push_js_value(mut out, x.value, 1)
-    }
-    out.push_str("\n}")
-    out.into_str() ?? move text
+    model.serialize_as_json(e.scene.elements, e.state.clean_for_export(), e.files, model.EXPORT_SOURCE, f.extras)
 }
 
 /// Notes that the drawing as it is now is what the file has.
