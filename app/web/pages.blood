@@ -405,27 +405,30 @@ fn Pages.lay(mut p: Pages, i: u64) needs { Native, platform.Sdl } {
     let density = p.metrics.scale
     let width = p.metrics.pixel_width.to_f64()
     let height = p.metrics.pixel_height.to_f64()
-    let needed: Option<Frame> = if place.is_visible || p.pages[i].is_fullscreen { frame_of(place, density, width, height, 0.0) } else { .None }
-    if needed.is_some() != p.pages[i].is_shown {
-        p.pages[i].is_shown = needed.is_some()
-        p.views.tell(.Show { page: number, is_shown: needed.is_some() })
+    let needed: Option<Frame> = if place.is_visible { frame_of(place, density, width, height, 0.0) } else { .None }
+    let show = needed.is_some() || p.pages[i].is_fullscreen
+    if show != p.pages[i].is_shown {
+        p.pages[i].is_shown = show
+        p.views.tell(.Show { page: number, is_shown: show })
     }
-    let .Some(need) = needed else { return }
     if p.pages[i].is_fullscreen { return p.views.put(number, whole_window(p.metrics), density, p.metrics.height) }
+    if !show && !p.pages[i].is_used { return }
     let last = p.pages[i].sent_place
     let is_same = place.is_same_size(last) && place.zoom == last.zoom && place.angle == last.angle && place.opacity == last.opacity
-    let does = if p.pages[i].frame is .Some(shown) { is_same && shown.does(need) } else { false }
+    // An agent can restart an offscreen page. Lay out its document even though no pixels are visible.
+    let need = needed ?? Frame { x: 0, y: 0, w: 0, h: 0, phase_x: 0.0, phase_y: 0.0 }
+    let does = if p.pages[i].frame is .Some(shown) { is_same && (!show || shown.does(need)) } else { false }
     if !does {
-        let frame = frame_of(place, density, width, height, MARGIN) ?? need
+        let frame = if show { frame_of(place, density, width, height, MARGIN) ?? need } else { need }
         p.pages[i].frame = .Some(frame)
         p.pages[i].sent_place = place
         p.pages[i].drawn = .Some((0, Region { x: 0, y: 0, w: frame.w, h: frame.h, scale: 1.0, phase_x: 0.0, phase_y: 0.0 }))
         let x = (frame.phase_x - frame.x.to_f64()) / density
         let y = (frame.phase_y - frame.y.to_f64()) / density
         let view = (frame.w.to_f64() / density, frame.h.to_f64() / density)
-        p.run(i, place_script(1, place, place.angle, place.opacity, viewport_scale(p.pages[i].content.is_video, place.zoom), x, y, view.0, view.1))
+        p.run(i, place_script(0, place, place.angle, place.opacity, viewport_scale(p.pages[i].content.is_video, place.zoom), x, y, view.0, view.1))
     }
-    if p.pages[i].frame is .Some(frame) { p.views.put(number, frame.put(place, density, p.covered), density, p.metrics.height) }
+    if show && p.pages[i].frame is .Some(frame) { p.views.put(number, frame.put(place, density, p.covered), density, p.metrics.height) }
 }
 
 /// Puts the page's picture where the element is now.
