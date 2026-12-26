@@ -252,6 +252,13 @@ fn DrawingFile.has_unsaved_work(mut f: DrawingFile, places: Places, e: editor.Ed
 
 /// Writes the drawing to its file. Refuses to write over changes that something else made there, unless told to.
 fn DrawingFile.save(mut f: DrawingFile, places: Places, e: editor.Editor, force: bool) needs { std.sys.Fs } fails { Failure } {
+    let text = f.text(e)
+    f.save_text(places, text, force)?
+    f.is_saved_now(e, text)
+}
+
+/// A standalone edit already has the exact text it compared and needs no undo history after writing it.
+fn DrawingFile.save_text(mut f: DrawingFile, places: Places, text: str, force: bool) needs { std.sys.Fs } fails { Failure } {
     let path = f.path.clone() ?? fail failure("NEEDS_PATH", "This drawing has no file yet. Save it with a path that ends in .excalidraw.")
     let previous = if (force && f.is_backed_up) || (!force && f.has_conflict) {
         DiskCopy {}
@@ -262,14 +269,12 @@ fn DrawingFile.save(mut f: DrawingFile, places: Places, e: editor.Editor, force:
         f.has_conflict = true
         fail failure("FILE_CONFLICT", "$path was changed by something else since it was opened. Save with force to replace it, or save a copy to another path.")
     }
-    let text = f.text(e)
     try { f.write(places, path, text, previous)? } catch {
         why => {
             f.error = .Some("Could not save $why")
             fail failure("WRITE_FAILED", "Could not save $why")
         }
     }
-    f.is_saved_now(e, text)
     let _ = try std.sys.Fs.remove(places.journal(path))
 }
 

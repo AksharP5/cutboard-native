@@ -66,16 +66,24 @@ fn call_alone(o: Whereabouts, method: str, move params: std.json.Value) -> str
     let e = new_editor(o.font_path, now)?
     defer e.close().close()
     let s = Session.new(o.places, o.font_path, std.sys.Process.pid().to_u64())
+    s.is_single_call = true
     let claim = s.open_patiently(mut e, o.file, o.drawing(), now)?
     defer claim.release()
-    let only_looks = if s.commands.find(method) is .Some(at) { s.commands.list[at].effect is .Reads } else { false }
-    let before = if only_looks { "" } else { content_hash(s.file.text(e)) }
+    // Save and discard own the file operation. In particular, discarding a recovery copy must never write it back.
+    let before: Option<str> = if method == "save" || method == "discard_changes" || s.file.path.is_none() {
+        .None
+    } else if s.commands.find(method) is .Some(at) && !(s.commands.list[at].effect is .Reads) {
+        .Some(content_hash(s.file.text(e)))
+    } else { .None }
     let result = if move errand is .Some(outcome) { s.conclude(mut e, 1, .Ok(move outcome), params, text_if(params, "jobId") ?? "1", now)? } else {
         s.call(mut e, Call { client: 1, method: method.clone(), params: move params }, now)?
     }
     s.finish_typing(mut e, now)
     s.finish_interaction(mut e, now)
-    if !only_looks && s.file.path.is_some() && content_hash(s.file.text(e)) != before { s.file.save(s.places, e, false)? }
+    if before is .Some(hash) {
+        let text = s.file.text(e)
+        if content_hash(text) != hash { s.file.save_text(s.places, text, false)? }
+    }
     result
 }
 

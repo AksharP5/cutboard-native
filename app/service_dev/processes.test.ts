@@ -115,6 +115,22 @@ describe.skipIf(!binary)("the program", () => {
     expect(await readdir(at.directory)).toEqual(["drawing.excalidraw", "home"]);
   }, 60_000);
 
+  test("discarding a recovered edit from the CLI leaves the original file untouched", async () => {
+    const at = await home();
+    const original = JSON.stringify({ type: "excalidraw", version: 2, elements: [box("saved")], appState: {}, files: {} });
+    await writeFile(at.file, original);
+    const window = await openWindow(at, { CUTBOARD_STAND_IN: "1" }, "--file", at.file);
+    await at.ask("create_elements", { elements: [box("unsaved", 200)] });
+    while (!(await at.ask("get_state")).dirty) await Bun.sleep(25);
+    window.child.kill("SIGKILL");
+    await window.child.exited;
+
+    expect(await at.live()).toEqual(["saved", "unsaved"]);
+    await at.ask("discard_changes");
+    expect(await at.live()).toEqual(["saved"]);
+    expect(await readFile(at.file, "utf8")).toBe(original);
+  });
+
   test("save protects a replacement with the same size and modification time", async () => {
     const at = await home();
     const stamp = new Date("2025-01-01T00:00:00Z");
