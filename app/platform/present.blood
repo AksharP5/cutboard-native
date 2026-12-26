@@ -14,7 +14,15 @@ pub struct Area { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
 
 /// `source` of the layer, stretched over `target` of the window, turned clockwise by `turn` radians about the target's centre and faded.
 @derive(Copy, Eq, Show)
-pub struct Draw { pub layer: Layer, pub source: Area, pub target: Area, pub turn: f64 = 0.0, pub opacity: f64 = 1.0 }
+pub struct Draw {
+    pub layer: Layer
+    pub source: Area
+    pub target: Area
+    pub turn: f64 = 0.0
+    pub opacity: f64 = 1.0
+    /// Every source pixel is opaque, so an unfaded copy can skip blending.
+    pub is_opaque: bool = false
+}
 
 /// `[R, G, B, A]` bytes in memory.
 priv const RGBA32: u32 = 0x1676_2004
@@ -33,7 +41,6 @@ pub fn Window.add_layer(mut w: Window, width: u32, height: u32, smooth: bool) ->
 priv fn make_texture(renderer: u64, slot: LayerSlot) -> u64 needs { Sdl } fails { Error } {
     let texture = Sdl.create_texture(renderer, RGBA32, STATIC_ACCESS, slot.width.to_i32(), slot.height.to_i32())
     if texture == 0 { fail sdl_error("allocate a layer") }
-    let _ = Sdl.set_texture_blend_mode(texture, PREMULTIPLIED)
     let _ = Sdl.set_texture_scale_mode(texture, if slot.smooth { 1 } else { 0 })
     texture
 }
@@ -110,6 +117,7 @@ priv fn compose(w: Window, background: [u8; 3], draws: [Draw]) needs { Sdl } fai
         let source = corners(d.source)
         let target = corners(d.target)
         let texture = w.layers[d.layer.index].texture
+        let _ = Sdl.set_texture_blend_mode(texture, if d.is_opaque && d.opacity == 1.0 { 0 } else { PREMULTIPLIED })
         if d.opacity != 1.0 { fade(texture, d.opacity) }
         let drawn = if d.turn == 0.0 {
             Sdl.render_texture(w.renderer, texture, source, target)

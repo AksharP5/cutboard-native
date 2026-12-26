@@ -8,8 +8,8 @@ pub struct Canvas {
     /// The document as last painted.
     pub picture: raster.Pixels = raster.Pixels {}
     pub overlay: Overlay = Overlay.new()
-    /// `picture` with the overlay over it: what to show.
-    pub frame: raster.Pixels = raster.Pixels {}
+    /// Scratch space for the parts of the picture that need an overlay.
+    priv composite: raster.Pixels = raster.Pixels {}
     priv renderer: raster.Renderer = raster.Renderer.new()
     priv damage: Damage = Damage {}
     priv rects: Vec<raster.IntRect> = []
@@ -76,13 +76,19 @@ pub fn Canvas.reset(mut c: Canvas) {
 /// Call after `Fonts.add`, for the text that lacked the fonts.
 pub fn Canvas.fonts_changed(mut c: Canvas) { c.scene.forget_drawings() }
 
-/// What `paint` did to `frame`: the pixels moved by `dx`, `dy`, and then `rects`, which don't overlap, were drawn again.
+/// Move the previous frame by `dx`, `dy`, then replace `rects` with pixels from `Canvas.updates`.
 pub struct Painted { pub dx: i32, pub dy: i32, pub rects: Vec<raster.IntRect> }
 
-/// Brings `frame` up to date with the document and the state.
+/// Only the rectangles returned by `paint` are current. The window keeps the rest of the frame.
+pub fn Canvas.updates(c: Canvas) -> view raster.Pixels {
+    if c.overlay.scene_ink.marks.is_empty() && c.overlay.screen_ink.marks.is_empty() { return c.picture }
+    c.composite
+}
+
+/// Paints the changes since the last frame. Set `whole` when the window has lost its copy.
 pub fn Canvas.paint(
     mut c: Canvas, scene: model.Scene, state: model.AppState, input: SceneInput, over: OverlayInput, mut fonts: typeface.Fonts,
-    mut images: ImageCache
+    mut images: ImageCache, whole: bool = false
 ) -> Painted needs { std.tasks.Tasks } {
     let below = c.paint_scene(scene, state, input, mut fonts, mut images)
     let grid = PixelGrid { zoom: state.zoom, dpr: input.dpr }
@@ -90,22 +96,25 @@ pub fn Canvas.paint(
     let width = c.picture.width
     let height = c.picture.height
     c.changed.reset(width, height)
-    if c.frame.width != width || c.frame.height != height {
-        c.frame.resize(width, height)
-        c.changed.add_all()
-    }
-    if below.dx != 0 || below.dy != 0 { let _ = c.frame.scroll(below.dx, below.dy) }
+    if whole { c.changed.add_all() }
     for r in below.rects { c.changed.add(r) }
     c.overlay.update(scene, state, over, grid, scroll, c.scene.content_bounds(scene, state), mut fonts)
     c.overlay.scene_ink.compare(mut c.changed, scroll, 0.0, 0.0, false)
     c.overlay.screen_ink.compare(mut c.changed, geo.Point.ZERO, below.dx.to_f64(), below.dy.to_f64(), true)
     c.changed.finish()
-    if c.changed.rects.len() > 0 {
-        copy_rects(mut c.frame, c.picture, c.changed.rects)
+    let scene_ink = !c.overlay.scene_ink.marks.is_empty()
+    let screen_ink = !c.overlay.screen_ink.marks.is_empty()
+    if (scene_ink || screen_ink) && !c.changed.rects.is_empty() {
+        c.composite.resize(width, height)
+        copy_rects(mut c.composite, c.picture, c.changed.rects)
         let glyphs = typeface.GlyphShapes { fonts }
-        let at = geo.Affine.translation(scroll.x, scroll.y)
-        c.renderer.render(c.overlay.scene_ink.list, at, mut c.frame, c.changed.rects, .None, images.store, c.scene.lists(), glyphs)
-        c.renderer.render(c.overlay.screen_ink.list, geo.Affine.IDENTITY, mut c.frame, c.changed.rects, .None, images.store, c.scene.lists(), glyphs)
+        if scene_ink {
+            let at = geo.Affine.translation(scroll.x, scroll.y)
+            c.renderer.render(c.overlay.scene_ink.list, at, mut c.composite, c.changed.rects, .None, images.store, c.scene.lists(), glyphs)
+        }
+        if screen_ink {
+            c.renderer.render(c.overlay.screen_ink.list, geo.Affine.IDENTITY, mut c.composite, c.changed.rects, .None, images.store, c.scene.lists(), glyphs)
+        }
     }
     Painted { dx: below.dx, dy: below.dy, rects: c.changed.rects.clone() }
 }

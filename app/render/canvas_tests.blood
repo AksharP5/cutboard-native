@@ -1,6 +1,14 @@
 /// Repairing the picture must leave the pixels a full repaint would.
 namespace render
 
+/// Applies the updates a window would receive, including the move that keeps pixels on the GPU.
+priv fn update_screen(p: Painted, canvas: Canvas, mut screen: raster.Pixels) {
+    let pixels: view raster.Pixels = canvas.updates()
+    screen.resize(pixels.width, pixels.height)
+    if p.dx != 0 || p.dy != 0 { let _ = screen.scroll(p.dx, p.dy) }
+    for r in p.rects { screen.blit(pixels, r, r.x, r.y) }
+}
+
 /// How many pixels differ by more than rounding, and the most any channel does.
 priv fn unlike(a: raster.Pixels, b: raster.Pixels) -> (u64, i32) {
     let count: u64 = 0
@@ -92,13 +100,16 @@ test "a repaired picture is the picture drawn from scratch" {
             state.frame_rendering.name = true
             let input = SceneInput { dpr: dpr, clock: shape.LocalTime { now: 1.7e12 } }
             let canvas = Canvas.new()
-            let _ = canvas.paint(scene, state, input, over, mut fonts, mut images)
+            let screen = raster.Pixels {}
+            let first = canvas.paint(scene, state, input, over, mut fonts, mut images)
+            update_screen(first, canvas, mut screen)
             for step in 0..16 {
                 let what = change(mut random, mut scene, mut state, mut input)
-                let _ = canvas.paint(scene, state, input, over, mut fonts, mut images)
+                let changes = canvas.paint(scene, state, input, over, mut fonts, mut images)
+                update_screen(changes, canvas, mut screen)
                 let fresh = Canvas.new()
                 let _ = fresh.paint(scene, state, input, over, mut fonts, mut images)
-                let (count, most) = unlike(canvas.frame, fresh.frame)
+                let (count, most) = unlike(screen, fresh.updates())
                 // Curves are cut to fixed point relative to the repaired part, which now and then tips a pixel.
                 if most > 64 || count > 24 { wrong.push("$name, step $step, $what: $count pixels, off by $most") }
             }

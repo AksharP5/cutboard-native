@@ -10,6 +10,7 @@ pub struct Face {
     /// Emojis and other pictures the interface shows.
     priv images: raster.ImageStore = raster.ImageStore.new()
     priv rects: Vec<raster.IntRect> = []
+    priv coverage: render.Damage = render.Damage.new()
     priv scale: f64 = 1.0
     /// The layer has none of the picture.
     priv is_empty: bool = true
@@ -51,12 +52,15 @@ fn Face.paint(mut f: Face, window: platform.Window, mut e: editor.Editor, mut c:
     c.paint(mut f.list, area, lists, mut f.images)
     let view = geo.Affine { a: s, b: 0.0, c: 0.0, d: s, e: 0.0, f: 0.0 }
     f.renderer.render(f.list, view, mut f.pixels, f.rects, .Some(raster.Color.TRANSPARENT), f.images, lists, typeface.GlyphShapes { fonts: c.fonts })
+    f.coverage.update_coverage(f.pixels, f.rects)
     let sent = [platform.Rect { x: r.x, y: r.y, w: r.w, h: r.h } for r in f.rects]
     window.upload(f.layer, f.pixels.data, sent)?
     true
 }
 
-fn Face.draw(f: Face) -> platform.Draw {
-    let whole = area(0, 0, f.pixels.width.to_i32(), f.pixels.height.to_i32())
-    platform.Draw { layer: f.layer, source: whole, target: whole }
+fn Face.draw(f: Face, mut out: Vec<platform.Draw>) {
+    for r in f.coverage.rects {
+        let part = area(r.x, r.y, r.w, r.h)
+        out.push(platform.Draw { layer: f.layer, source: part, target: part })
+    }
 }

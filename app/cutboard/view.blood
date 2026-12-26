@@ -69,7 +69,7 @@ pub fn View.show(mut v: View, mut window: platform.Window, mut e: editor.Editor,
     let over = render.OverlayInput {
         pointer: e.pointers.coords, is_angle_locked: e.modifiers.shift, is_small_device: !(e.ui.form_factor is .Desktop), trails: trails_of(e, now), typed: e.text_editor_view(now)
     }
-    let painted = v.canvas.paint(e.scene, e.state, input, over, mut e.fonts, mut images)
+    let painted = v.canvas.paint(e.scene, e.state, input, over, mut e.fonts, mut images, v.is_empty)
     e.pending_erasure = std.mem.take(mut input.pending_erasure)
     e.flowchart.creator.pending_nodes = std.mem.take(mut input.pending_flowchart_nodes)
     v.valid_embeds = std.mem.take(mut input.valid_embeds)
@@ -101,25 +101,25 @@ priv fn View.find_embeds(mut v: View, scene: model.Scene) {
 }
 
 priv fn View.upload(mut v: View, window: platform.Window, painted: render.Painted) needs { platform.Sdl } fails { platform.Error } {
-    let rects = [platform.Rect { x: r.x, y: r.y, w: r.w, h: r.h } for r in painted.rects]
-    if v.is_empty {
-        rects = [v.whole()]
-        v.is_empty = false
-    } else {
-        v.ring.move_by(painted.dx, painted.dy)
+    v.ring.move_by(painted.dx, painted.dy)
+    if !painted.rects.is_empty() || painted.dx != 0 || painted.dy != 0 { v.is_stale = true }
+    let pixels: view raster.Pixels = v.canvas.updates()
+    for r in painted.rects {
+        let part = platform.Rect { x: r.x, y: r.y, w: r.w, h: r.h }
+        for piece in v.ring.pieces(part) { window.upload_part(v.layer, pixels.data, pixels.width, piece.from, piece.x, piece.y)? }
     }
-    if rects.len() > 0 || painted.dx != 0 || painted.dy != 0 { v.is_stale = true }
-    for r in rects {
-        for piece in v.ring.pieces(r) { window.upload_part(v.layer, v.canvas.frame.data, v.canvas.frame.width, piece.from, piece.x, piece.y)? }
-    }
+    v.is_empty = false
 }
 
 priv fn View.whole(v: View) -> platform.Rect { platform.Rect { x: 0, y: 0, w: v.ring.width, h: v.ring.height } }
 
 priv fn View.draws(v: View) -> Vec<platform.Draw> {
-    let out = [platform.Draw { layer: v.layer, source: area(p.x, p.y, p.from.w, p.from.h), target: area(p.from.x, p.from.y, p.from.w, p.from.h) } for p in v.ring.pieces(v.whole())]
+    let is_opaque = if v.canvas.scene.background is .Some(color) { color.a == 255 } else { false }
+    let out = [platform.Draw {
+        layer: v.layer, source: area(p.x, p.y, p.from.w, p.from.h), target: area(p.from.x, p.from.y, p.from.w, p.from.h), is_opaque
+    } for p in v.ring.pieces(v.whole())]
     for page in v.pages { out.push(page) }
-    out.push(v.face.draw())
+    v.face.draw(mut out)
     out
 }
 
