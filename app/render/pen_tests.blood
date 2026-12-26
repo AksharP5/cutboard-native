@@ -11,6 +11,7 @@ priv fn draws_on(e: model.Element, points: [geo.Point], mut state: model.AppStat
     let scene = model.Scene.new([model.Element { id: "below", ty: .Rectangle, x: 40.0, y: 40.0, width: 200.0, height: 150.0, background_color: "#ffc9c9" }, e.clone()])
     state.new_element = .Some(e.id.clone())
     let canvas = Canvas.new()
+    let screen = raster.Pixels {}
     let small: u64 = 0
     let frames: u64 = 0
     for i in 0..points.len() {
@@ -18,14 +19,15 @@ priv fn draws_on(e: model.Element, points: [geo.Point], mut state: model.AppStat
         scene.touch(1)
         if i == points.len() - 1 { state.new_element = .None }
         let painted = canvas.paint(scene, state, input, over, mut fonts, mut images)
+        update_screen(painted, canvas, mut screen)
         let area: i64 = 0
         for r in painted.rects { area += r.w.to_i64() * r.h.to_i64() }
         frames += 1
-        if area < canvas.frame.width.to_i64() * canvas.frame.height.to_i64() / 8 { small += 1 }
+        if area < screen.width.to_i64() * screen.height.to_i64() / 8 { small += 1 }
         if i % 9 != 0 && i + 1 < points.len() { continue }
         let fresh = Canvas.new()
         let _ = fresh.paint(scene, state, input, over, mut fonts, mut images)
-        let (count, most) = unlike(canvas.frame, fresh.frame)
+        let (count, most) = unlike(screen, fresh.updates())
         if most > 64 || count > 24 { wrong.push("sample $i: $count pixels, off by $most") }
     }
     let box = geo.Bounds.of_points(points)

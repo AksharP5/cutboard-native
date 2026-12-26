@@ -54,6 +54,42 @@ pub fn Damage.add_world(mut d: Damage, b: geo.Bounds, scroll: geo.Point) {
 
 pub fn Damage.add_all(mut d: Damage) { d.add(raster.IntRect.new(0, 0, d.width, d.height)) }
 
+/// Keeps the non-transparent tiles of a layer. A repair can clear the last pixel of a tile or leave another
+/// one outside the repaired area, so check the entire tile whenever any of it changed.
+pub fn Damage.update_coverage(mut d: Damage, pixels: raster.Pixels, repairs: [raster.IntRect]) {
+    if d.width != pixels.width.to_i32() || d.height != pixels.height.to_i32() {
+        d.reset(pixels.width, pixels.height)
+        d.check_tiles(pixels, pixels.rect())
+    } else {
+        for r in repairs { d.check_tiles(pixels, r.intersect(pixels.rect())) }
+    }
+    d.finish()
+}
+
+priv fn Damage.check_tiles(mut d: Damage, pixels: raster.Pixels, r: raster.IntRect) {
+    if r.is_empty() { return }
+    d.is_dirty = true
+    for row in r.y / TILE..=(r.y + r.h - 1) / TILE {
+        for col in r.x / TILE..=(r.x + r.w - 1) / TILE {
+            let tile = raster.IntRect.new(col * TILE, row * TILE, TILE, TILE).intersect(pixels.rect())
+            d.tiles[row.to_u64() * d.columns + col.to_u64()] = has_ink(pixels, tile)
+        }
+    }
+}
+
+priv fn has_ink(pixels: raster.Pixels, tile: raster.IntRect) -> bool {
+    for y in tile.y..tile.y + tile.h {
+        let at = (y.to_u64() * pixels.width.to_u64() + tile.x.to_u64()) * 4
+        let end = at + tile.w.to_u64() * 4
+        while at + 8 <= end {
+            if std.bytes.load_u64_le(pixels.data, at) != 0 { return true }
+            at += 8
+        }
+        if at < end && std.bytes.load_u32_le(pixels.data, at) != 0 { return true }
+    }
+    false
+}
+
 /// Fills `rects` with the damaged tiles, joined into runs and runs of the same extent into blocks.
 pub fn Damage.finish(mut d: Damage) {
     d.rects.clear()
