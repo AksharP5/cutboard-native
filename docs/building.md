@@ -31,11 +31,11 @@ On macOS use `SDL_VIDEODRIVER=dummy`: the offscreen driver needs EGL, which macO
 | Windows x86-64 | `scripts/build/windows.sh`, then `link.ps1` | Linux or macOS, then Windows | `cutboard-VERSION-windows-x86_64.zip` |
 | macOS arm64 | `scripts/build/macos.sh` | An Apple silicon Mac | `cutboard-VERSION-macos-arm64.dmg` |
 
-The scripts build `cutboard.main`, or the platform demo while `app/cutboard` does not exist. `ENTRY=platform.demo.main` chooses it at any time. Downloads are kept in `build/cache`, and `build` can be deleted whenever you like.
+The scripts build `cutboard.main`. Set `ENTRY=platform.demo.main` to build the platform demo. Downloads are kept in `build/cache`, and `build` can be deleted whenever you like.
 
 Blood builds for the instruction sets of the last ten years: x86-64-v3 (AVX2, Intel Haswell and AMD Excavator onwards), Armv8.2 with dot products (Raspberry Pi 5, Graviton 2) and the Apple M1. On an older processor the program stops at the first instruction it does not have. `BLOOD_CPU` lowers the level.
 
-Fonts and other files read at run time are listed in `ASSETS` in `release.env`. They go to `assets/` beside the program, and on macOS to `Contents/Resources/assets`. `platform.resource_dir()` finds the folder that holds `assets/` on each system. A file that is missing from the checkout is reported and left out. Licences go to `licenses/`: the project's own, SDL's, Blood's, and every `app/*/LICENSES.txt`.
+Fonts and other files read at run time are listed in `ASSETS` in `release.env`. They go to `assets/` beside the program, and on macOS to `Contents/Resources/assets`. Packaging stops if any listed file is missing or empty. The `licenses/` folder holds the project's licence, SDL's, Blood's and every `app/*/LICENSES.txt`.
 
 ### Linux
 
@@ -95,13 +95,13 @@ exec /Applications/Cutboard.app/Contents/MacOS/cutboard "$@"
 
 ## Checking a release
 
-Every release can be run without touching the desktop, which is enough to see that it starts, finds its files and draws:
+After building a Linux archive for the current machine, run the same check as CI.
 
 ```sh
-SDL_VIDEODRIVER=offscreen ./cutboard --for 1000 --shot shot.pam   # the platform demo
+scripts/build/check-linux.sh
 ```
 
-Use `SDL_VIDEODRIVER=dummy` on macOS and where there is no OpenGL at all, such as a bare container. To see it in a real window without disturbing your own session, run it in a nested compositor: `WLR_BACKENDS=headless sway` and `grim` give a Wayland screen to draw on and take pictures of.
+The check installs the archive in a temporary home, draws a labelled rectangle through the installed command, reopens the drawing to export a PNG and checks that uninstalling leaves the drawing intact. To test the window on a private Wayland desktop, use `python3 scripts/e2e/draw.py PROGRAM --only 'draw everything'`.
 
 ### On a real desktop
 

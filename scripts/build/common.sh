@@ -5,10 +5,7 @@ cd "$ROOT"
 . packaging/release.env
 export PATH="$HOME/.blood/bin:$PATH"
 
-# The program to build. The platform demo stands in until the app exists.
-if [ -z "${ENTRY:-}" ]; then
-    if [ -d app/cutboard ]; then ENTRY=cutboard.main; else ENTRY=platform.demo.main; fi
-fi
+ENTRY=${ENTRY:-cutboard.main}
 JOBS=${JOBS:-$(getconf _NPROCESSORS_ONLN)}
 
 say() { printf '\n== %s\n' "$*"; }
@@ -43,7 +40,7 @@ compile() {
 assets() {
     local file
     for file in $ASSETS; do
-        [ -f "assets/$file" ] || { echo "note: assets/$file does not exist yet" >&2; continue; }
+        [ -s "assets/$file" ] || { echo "missing or empty release asset: assets/$file" >&2; exit 1; }
         mkdir -p "$1/assets/$(dirname "$file")"
         cp "assets/$file" "$1/assets/$file"
     done
