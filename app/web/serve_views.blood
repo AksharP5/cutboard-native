@@ -78,6 +78,13 @@ fn Host.start(mut h: Host, origin: str, data: str, cache: str, muted: bool, sand
     h.report(.Ready)
 }
 
+/// Release queued keys after the default mouse action has moved focus, including inside nested frames.
+priv const PRESS_SCRIPT: str = r#"
+addEventListener("mousedown", event => {
+  if (event.isTrusted) requestAnimationFrame(() => webkit.messageHandlers.say.postMessage("pressed"));
+}, true);
+"#
+
 fn Host.open(mut h: Host, page: u32, slot: u32) needs { Native, Library, Hook, std.Unsafe } {
     let manager = gtk(c"webkit_user_content_manager_new")
     connect(manager, c"script-message-received::say", Hook.say().raw(), h.inbox)
@@ -88,7 +95,7 @@ fn Host.open(mut h: Host, page: u32, slot: u32) needs { Native, Library, Hook, s
         let _ = gtk(c"webkit_user_content_manager_add_script", manager, script)
         let _ = gtk(c"webkit_user_script_unref", script)
         // WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES
-        let inspector = gtk(c"webkit_user_script_new_for_world", c_text(inspector_script()).as_ptr(), 0, 1, WORLD.as_ptr())
+        let inspector = gtk(c"webkit_user_script_new_for_world", c_text("$PRESS_SCRIPT${inspector_script()}").as_ptr(), 0, 1, WORLD.as_ptr())
         let _ = gtk(c"webkit_user_content_manager_add_script", manager, inspector)
         let _ = gtk(c"webkit_user_script_unref", inspector)
     }

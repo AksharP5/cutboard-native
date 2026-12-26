@@ -80,7 +80,6 @@ The recorded suites in `app/editor/fixtures` compare the headless Blood editor w
 - Hand-drawn fill lines that stick out of a shape are drawn whole. Upstream's canvas cuts them off 20 pixels from the shape, at the edge of the bitmap it keeps for each element. Its exports don't.
 - While a pen stroke is drawn on a screen with a scale of 2, up to 11 pixels where its pieces meet were off by as much as 24 of 255 levels, until the next full repaint.
 - A colour field in a web page does nothing when a person clicks it on Linux. An agent can set it. Upstream's browser opens its own colour picker.
-- Whoever types within about 60 ms of clicking into a web page in a drawing can lose the first letter.
 
 ## Numbers: the last digit
 

@@ -75,6 +75,9 @@ struct Sheet {
     /// Who has the focus in the page: the person, an agent, or both.
     is_persons: bool = false
     is_used: bool = false
+    /// WebKit processes mouse events and keyboard input on separate queues.
+    pressed_at: u64 = 0
+    after_press: Vec<Input> = []
     /// What it waits for an answer to, and the pictures to take of it.
     request: u64 = 0
     asking: Asking = .Files
@@ -374,6 +377,12 @@ fn Host.hear(mut h: Host, i: u64, words: str) needs { Native, Library, Hook, std
         "fullscreen" => h.report(.Fullscreen { page: h.sheets[i].page, is_on: value != 0 })
         "picked" => h.close_menu(i, value)
         "loaded" => h.report(.Loaded { page: h.sheets[i].page })
+        "pressed" => {
+            if value != 0 && value.to_u64() != h.sheets[i].pressed_at { return }
+            h.sheets[i].pressed_at = 0
+            let waiting = std.mem.replace(mut h.sheets[i].after_press, [])
+            for input in waiting { h.input(i, input) }
+        }
         "again" => run_script(mut h.sheets[i], "cutboard.settle(${parts[1]},${parts[2]})")
         "drawn" => h.take_shot(i, value.to_u32())
         _ => {}

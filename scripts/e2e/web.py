@@ -22,6 +22,7 @@ PAGE = """<!doctype html><title>Test page</title>
 <style>body{margin:0;background:#d3f9d8;font:16px sans-serif}#v{position:fixed;right:10px;bottom:10px;width:80px;height:40px;background:#364fc7}
 #w:hover{background:#f00}*{box-sizing:border-box}input,button,select,#s,a,#w{position:absolute}</style>
 <input id=i style="left:20px;top:20px;width:200px;height:30px">
+<input id=j style="left:20px;top:260px;width:200px;height:30px">
 <button id=b style="left:20px;top:70px;width:100px;height:30px">Press</button>
 <select id=o style="left:140px;top:70px;width:100px;height:30px"><option>One<option>Two<option>Three</select>
 <a id=a href="/other" target=_blank style="left:260px;top:20px;width:100px;height:30px;background:#fff">Outside</a>
@@ -34,6 +35,7 @@ PAGE = """<!doctype html><title>Test page</title>
 const say = (what, detail) => fetch('/say', {method: 'POST', body: JSON.stringify([what, detail])})
 const $ = id => document.getElementById(id)
 $('i').oninput = e => say('input', $('i').value)
+$('j').oninput = e => say('second', $('j').value)
 $('b').onclick = e => say('click', e.isTrusted)
 $('o').onchange = e => say('select', $('o').value)
 $('w').onmouseenter = e => say('hover', 1)
@@ -108,7 +110,7 @@ def try_page(desk, site, shots):
     logged = lambda text: desk.wait_for(lambda: text in log(), text)
     size = site.wait("ready", seconds=20)
     assert size[0] > 480 and size[1:] == [320, "refused", "http://canvas.localhost/"], size
-    time.sleep(0.4)
+    desk.wait_for(lambda: desk.pixel(*at(300, 200)) == (211, 249, 216), "page on the canvas")
     desk.shot(shots / "page.png")
 
     # Until it is active, the page gets nothing.
@@ -122,9 +124,11 @@ def try_page(desk, site, shots):
     hands.move(*at(100, 35))
     # A computer that draws the page itself takes a while until it is active.
     time.sleep(1)
-    hands.click(*at(100, 35))
-    site.wait("down", [0, 100, 35, 1])
+    # Type right after the press, both on first focus and when switching fields.
+    hands.button(True)
+    hands.button(False)
     hands.type("Hello, you")
+    site.wait("down", [0, 100, 35, 1])
     site.wait("input", "Hello, you")
     site.wait("key", [False, True, "H", "KeyH"])
     hands.key("Backspace")
@@ -136,6 +140,11 @@ def try_page(desk, site, shots):
     site.wait("input", "Hello, yoHello, yo")
     hands.key("ctrl+z")
     desk.shot(shots / "typed.png")
+    hands.move(*at(100, 275))
+    hands.button(True)
+    hands.button(False)
+    hands.type("next")
+    site.wait("second", "next")
 
     hands.click(*at(70, 85))
     site.wait("click", True)
@@ -147,8 +156,7 @@ def try_page(desk, site, shots):
     site.wait("scroll")
     top = [d for w, d in site.said if w == "scroll"][-1]
     hands.scroll(notches=1)
-    time.sleep(0.4)
-    assert [d for w, d in site.said if w == "scroll"][-1] > top
+    desk.wait_for(lambda: any(w == "scroll" and d > top for w, d in site.said), "mouse wheel scroll", seconds=8)
 
     hands.click(*at(190, 85))
     time.sleep(0.5)

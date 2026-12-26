@@ -27,12 +27,25 @@ priv fn send_event(kind: u64, window: u64, fields: [u64], is_key: bool = false) 
 priv fn stamp() -> u64 needs { Native, Library, std.Unsafe } { (gtk(c"g_get_monotonic_time") / 1000 & 0xffff_ffff) << 32 }
 
 fn Host.input(mut h: Host, i: u64, input: Input) needs { Native, Library, Hook, std.Unsafe } {
+    // A key can overtake the press that puts the caret in a different field.
+    let waits = input is .Press { .. } | .Key { .. } | .Commit { .. } | .Compose { .. }
+    if h.sheets[i].pressed_at != 0 && (waits || !h.sheets[i].after_press.is_empty()) {
+        return h.sheets[i].after_press.push(input.clone())
+    }
     let window = gtk(c"gtk_widget_get_window", h.sheets[i].view)
     if window == 0 { return }
     let time = stamp()
     match input {
         .Move { x, y, state } => send_event(MOTION, window, [time, x.to_bits(), y.to_bits(), 0, state.to_u64(), 0, x.to_bits(), y.to_bits()])
-        .Press { x, y, button, state } => send_event(BUTTON_PRESS, window, [time, x.to_bits(), y.to_bits(), 0, state.to_u64() | button.to_u64() << 32, 0, x.to_bits(), y.to_bits()])
+        .Press { x, y, button, state } => {
+            send_event(BUTTON_PRESS, window, [time, x.to_bits(), y.to_bits(), 0, state.to_u64() | button.to_u64() << 32, 0, x.to_bits(), y.to_bits()])
+            if h.sheets[i].is_persons {
+                // A disabled control or a navigation may swallow the press.
+                let now = gtk(c"g_get_monotonic_time")
+                h.sheets[i].pressed_at = now
+                run_script(mut h.sheets[i], "setTimeout(() => webkit.messageHandlers.say.postMessage('pressed $now'), 500)")
+            }
+        }
         .Release { x, y, button, state } => send_event(BUTTON_RELEASE, window, [time, x.to_bits(), y.to_bits(), 0, state.to_u64() | button.to_u64() << 32, 0, x.to_bits(), y.to_bits()])
         // subwindow, time, position, position on the screen, mode, detail (GDK_NOTIFY_ANCESTOR), focus, state
         .Leave => send_event(LEAVE, window, [0, 0, time >> 32, 0, 0, 0, 0, 0, 0])
