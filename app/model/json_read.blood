@@ -12,6 +12,8 @@ pub struct Document {
     pub app_state: std.json.Value = std.json.Value.Null
     pub files: Files = Files {}
     pub source: str = ""
+    /// Top-level properties kept when saving the file.
+    pub extra: Vec<Extra> = []
 }
 
 /// A parsed `.excalidrawlib` file, before restore.
@@ -73,6 +75,7 @@ priv fn read_top_level(text: [u8], default_status: LibraryStatus) -> Loaded fail
     let elements: Shape = .Missing
     let items: Option<Vec<LibraryItem>> = .None
     let old_items: Vec<LibraryItem> = []
+    let extra_fields: Vec<(str, u64, u64)> = []
     if !(p.peek_kind()? is .Object) { fail InvalidFile {} }
     p.enter_object()?
     while p.next_field_key()? is .Some(raw) {
@@ -108,16 +111,21 @@ priv fn read_top_level(text: [u8], default_status: LibraryStatus) -> Loaded fail
                     if read_file(key, mut p)? is .Some(file) { document.files.by_id.insert(move key, file) }
                 }
             }
-            "libraryItems" => {
-                items = .None
-                if kind is .Array {
-                    items = .Some(read_items(mut reader, text, mut p, default_status)?)
-                } else {
-                    p.skip_value()?
+            "files" | "source" => p.skip_value()?
+            _ => {
+                // The type can come last. Library fields are custom properties in a drawing.
+                let start = p.offset()
+                match name {
+                    "libraryItems" if kind is .Array => { items = .Some(read_items(mut reader, text, mut p, default_status)?) }
+                    "libraryItems" => {
+                        items = .None
+                        p.skip_value()?
+                    }
+                    "library" if kind is .Array => { old_items = read_items(mut reader, text, mut p, default_status)? }
+                    _ => p.skip_value()?
                 }
+                extra_fields.push((move name, start, p.offset()))
             }
-            "library" if kind is .Array => { old_items = read_items(mut reader, text, mut p, default_status)? }
-            _ => p.skip_value()?
         }
     }
     if !p.at_end() { fail InvalidFile {} }
@@ -125,6 +133,9 @@ priv fn read_top_level(text: [u8], default_status: LibraryStatus) -> Loaded fail
         if elements is .Other { fail InvalidFile {} }
         let object = document.app_state.is_object() || document.app_state.is_array()
         if elements is .List && !object && !is_falsy(document.app_state) { fail InvalidFile {} }
+        for (name, start, end) in move extra_fields {
+            document.extra.push(Extra { key: move name, value: std.json.Value.parse_bytes(text[start..end])? })
+        }
         return .Scene(move document)
     }
     if ty == "excalidrawlib" && (version == 1.0 || version == 2.0) {
