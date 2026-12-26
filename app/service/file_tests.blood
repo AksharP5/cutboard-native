@@ -148,6 +148,23 @@ test "unsaved work comes back after the process ended" {
     }
 }
 
+test "editing just the grid step in Properties leaves a recovery copy" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let path = "${r.home}/grid.excalidraw"
+            r.show(.Some(path.clone()))?
+            let _ = r.ask("set_viewport", "{\"gridSize\":20}")?
+            let _ = r.ask("save")?
+            editor.on_stats(mut r.e, .Commit { property: .GridStep, text: "17", by_enter: true })
+            r.wait(1000.0)
+            let recovered = read_drawing(r.s.places, path)?
+            assert recovered.file.is_recovered
+            assert at(recovered.document.app_state, "gridStep") == "17"
+            assert at(std.json.Value.parse(read(path))?, "appState.gridStep") != "17"
+        })?
+    }
+}
+
 test "recovery never silently replaces a file changed while Cutboard was closed" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         on_a_rig({ mut r =>
