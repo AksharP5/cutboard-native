@@ -214,6 +214,21 @@ export const cases: Case[] = [
     await r.up(480, 420, { wait: 400 });
     await r.wait(150);
   }, [embed("e", 300, 300, "https://vimeo.com/123456789")]),
+  one("the link icon starts and stops responding without moving the shape", async (o, r) => {
+    const [x, y] = icon(r, "a");
+    await r.move(x, y, { wait: 100 });
+    await r.click(301, 340);
+    await o.action("hyperlink");
+    await o.link("type", page, "a");
+    await r.click(900, 700);
+    await r.move(x, y, { wait: 100 });
+    await r.wait(400);
+    await r.click(301, 340);
+    await o.link("remove", "", "a");
+    await r.click(900, 700);
+    await r.move(x, y, { wait: 100 });
+    await r.wait(400);
+  }, [linked("a", 300, 300, null)]),
   ...randomCases("links", 80, 14, rng => ({ elements: linkedScene(rng), state: { viewModeEnabled: rng.chance(0.1) } }), [
     visitIcon, visitIcon, visitIcon, edit, edit, wander, wander, moves.click, moves.drag, moves.box, moves.undo, moves.redo, moves.escape,
   ]).map(inWorld),
