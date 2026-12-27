@@ -62,17 +62,19 @@ priv fn hits_link(e: Editor, i: u64, p: geo.Point) -> bool {
 }
 
 /// `getElementLinkAtPosition`: the element whose link is at the point, looking no lower than `hit`.
-pub fn get_element_link_at_position(e: Editor, p: geo.Point, hit: Option<u64>) -> Option<str> {
+pub fn get_element_link_at_position(mut e: Editor, p: geo.Point, hit: Option<u64>) -> Option<str> {
     let lowest: u64 = 0
     if hit is .Some(i) {
         if e.scene.elements[i].locked { return .None }
         lowest = i
     }
-    let i = e.scene.elements.len()
-    while i > lowest {
-        i -= 1
-        let x = e.scene.elements[i]
-        if x.link.is_some() && !x.is_deleted && hits_link(e, i, p) { return .Some(x.id.clone()) }
+    sync_hit_index(mut e)
+    let next = e.near.linked.len()
+    while next > 0 {
+        next -= 1
+        let i = e.near.linked[next]
+        if i < lowest { break }
+        if hits_link(e, i, p) { return .Some(e.scene.elements[i].id.clone()) }
     }
     .None
 }
@@ -112,7 +114,7 @@ priv fn show_link_tooltip(mut e: Editor) {
 pub fn maybe_click_link(mut e: Editor, event: Pointer, p: geo.Point) -> bool {
     if e.ui.is_touch_screen {
         let hit = e.get_element_at_position(p, HitOptions { include_locked: true })
-        e.links.hit = get_element_link_at_position(e, p, hit)
+        e.links.hit = get_element_link_at_position(mut e, p, hit)
     }
     let .Some(i) = e.find(e.links.hit) else { return false }
     let .Some(down) = e.pointers.down else { return false }
