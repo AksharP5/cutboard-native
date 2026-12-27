@@ -25,7 +25,12 @@ afterEach(async () => {
 async function home() {
   const directory = await mkdtemp(join(tmpdir(), "cutboard-service-"));
   cleanups.push(() => rm(directory, { recursive: true, force: true }));
-  const env = { PATH: process.env.PATH ?? "", CUTBOARD_HOME: join(directory, "home"), CUTBOARD_FONTS: fonts };
+  const env = {
+    PATH: process.env.PATH ?? "",
+    CUTBOARD_HOME: join(directory, "home"),
+    CUTBOARD_FONTS: fonts,
+    CODEX_BIN: join(directory, "codex"),
+  };
   await mkdir(env.CUTBOARD_HOME);
   const file = join(directory, "drawing.excalidraw");
   const run = async (args: string[], stdin?: string) => {
@@ -208,9 +213,8 @@ describe.skipIf(!binary)("the program", () => {
 
   test("searches go on beside everything else, and end when they are cancelled or nobody waits for them", async () => {
     const at = await home();
-    const codex = join(at.directory, "codex");
     // Notes that it runs and that it was ended; "quick" gets an answer whose picture is in this computer's network.
-    await writeFile(codex, `#!/bin/sh
+    await writeFile(at.env.CODEX_BIN, `#!/bin/sh
 for word; do last=$word; done
 case "$last" in *quick*) cat > result.json <<'END'
 {"candidates":[{"title":"Mark","entity":"Fixture","sourcePageUrl":"https://fixture.example/","sourceKind":"official","rationale":"It is.","assetUrl":"http://127.0.0.1/mark.svg","svgColor":null,"license":null,"licenseUrl":null}]}
@@ -220,7 +224,6 @@ trap 'echo ended >> ${at.directory}/ended; exit' TERM
 echo started >> ${at.directory}/started
 sleep 60 & wait
 `, { mode: 0o755 });
-    at.env.CODEX_BIN = codex;
     const count = async (name: string) => existsSync(join(at.directory, name)) ? (await readFile(join(at.directory, name), "utf8")).split("\n").length - 1 : 0;
     const until = async (name: string, wanted: number) => { while (await count(name) < wanted) await Bun.sleep(10); };
     const slow = (jobId?: string) => ({ query: "slow", research: true, ...(jobId ? { jobId } : {}) });
@@ -253,13 +256,11 @@ sleep 60 & wait
 
   test("a search over MCP leaves other tools free, and rpc answers one when it is done", async () => {
     const at = await home();
-    const codex = join(at.directory, "codex");
-    await writeFile(codex, `#!/bin/sh
+    await writeFile(at.env.CODEX_BIN, `#!/bin/sh
 trap 'echo ended >> ${at.directory}/ended; exit' TERM
 echo started >> ${at.directory}/started
 sleep 60 & wait
 `, { mode: 0o755 });
-    at.env.CODEX_BIN = codex;
     const has = async (name: string, lines: number) => { while (!existsSync(join(at.directory, name)) || (await readFile(join(at.directory, name), "utf8")).split("\n").length <= lines) await Bun.sleep(10); };
     const mcp = new Client({ name: "cutboard-test", version: "1.0.0" });
     await mcp.connect(new StdioClientTransport({ command: binary, args: ["--file", at.file, "mcp"], cwd: at.directory, env: at.env, stderr: "pipe" }));
