@@ -9,6 +9,8 @@ test "a drawing is saved whole, with what other programs keep in it" {
             r.show(.Some(path.clone()))?
             assert r.live() == "a" && at(r.ask("get_state")?, "dirty") == "false"
             let _ = r.ask("create_elements", "{\"elements\":[${box_at("b", 200.0)}]}")?
+            assert at(r.ask("get_state")?, "dirty") == "true"
+            assert !std.sys.Fs.exists(r.s.places.journal(path))?
             r.wait(3000.0)
             assert at(r.ask("get_state")?, "dirty") == "true"
             assert !read(path).contains("\"b\"")
@@ -21,11 +23,18 @@ test "a drawing is saved whole, with what other programs keep in it" {
             let backups = std.sys.Fs.list("${r.home}/state/backups")?
             assert backups.len() == 1
             assert read("${r.home}/state/backups/${backups[0].name}") == drawing(box_at("a"))
-            // Undoing back to what was saved is no change.
-            let _ = r.ask("create_elements", "{\"elements\":[${box_at("c", 400.0)}]}")?
-            let _ = r.ask("undo")?
-            r.wait(3000.0)
+            // Selecting adds an undo step. Leaving that selection in place is still a return to the file.
+            for phase in ["down", "up"] {
+                let _ = r.ask("canvas_input", "{\"event\":{\"type\":\"pointer\",\"phase\":\"$phase\",\"x\":1,\"y\":40}}")?
+            }
             assert at(r.ask("get_state")?, "dirty") == "false"
+            let _ = r.ask("set_position", "{\"ids\":[\"a\"],\"property\":\"x\",\"value\":400}")?
+            r.wait(3000.0)
+            assert std.sys.Fs.exists(r.s.places.journal(path))?
+            let _ = r.ask("undo")?
+            assert at(r.ask("get_state")?, "dirty") == "false"
+            r.wait(3000.0)
+            assert !std.sys.Fs.exists(r.s.places.journal(path))?
         })?
     }
 }
@@ -174,6 +183,7 @@ test "editing just the grid step in Properties leaves a recovery copy" {
             let _ = r.ask("set_viewport", "{\"gridSize\":20}")?
             let _ = r.ask("save")?
             editor.on_stats(mut r.e, .Commit { property: .GridStep, text: "17", by_enter: true })
+            assert at(r.ask("get_state")?, "dirty") == "true"
             r.wait(1000.0)
             let recovered = read_drawing(r.s.places, path)?
             assert recovered.file.is_recovered

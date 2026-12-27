@@ -134,7 +134,16 @@ describe.skipIf(!binary)("the program", () => {
     await writeFile(at.file, original);
     const window = await openWindow(at, { CUTBOARD_STAND_IN: "1" }, "--file", at.file);
     await at.ask("create_elements", { elements: [box("unsaved", 200)] });
-    while (!(await at.ask("get_state")).dirty) await Bun.sleep(25);
+    expect((await at.ask("get_state")).dirty).toBe(true);
+
+    const copies = new Bun.Glob("state/recovery/*.json");
+    const deadline = performance.now() + 3000;
+    while (copies.scanSync(at.env.CUTBOARD_HOME).next().done) {
+      if (performance.now() >= deadline) throw new Error("Timed out waiting for the recovery copy");
+      await Bun.sleep(25);
+    }
+    // The stand-in answers the next call only after it finishes writing the copy.
+    expect((await at.ask("get_state", {}, "--no-start")).persistenceError).toBeNull();
     window.child.kill("SIGKILL");
     await window.child.exited;
 

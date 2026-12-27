@@ -28,8 +28,8 @@ pub struct DrawingFile {
     priv last_change: f64 = 0.0
     priv seen_scene: u64 = 0
     priv seen_settings: Settings = Settings {}
-    /// How many steps could be undone when it was saved. Only from there can undoing lead back to what was saved.
-    priv saved_steps: u64 = 0
+    /// Where the last change to elements was in the undo stack when the drawing was saved.
+    priv saved_step: u64 = 0
     priv looked_at: f64 = 0.0
     priv is_backed_up: bool = false
     /// What is being written aside, and waits to take the place of the file or of the copy of unsaved work.
@@ -49,7 +49,7 @@ pub struct Draft {
 }
 
 /// What the file will be once the draft is in its place.
-priv struct Drafted { aside: str, print: Print, steps: u64, hash: str }
+priv struct Drafted { aside: str, print: Print, step: u64, hash: str }
 
 /// Tells versions of a drawing apart without writing them out.
 @derive(Copy, Eq)
@@ -84,7 +84,7 @@ priv fn print_of(e: editor.Editor) -> Print {
         if x.is_deleted { continue }
         versions = versions * 31 + x.version * 7919 + x.version_nonce.to_u64()
     }
-    Print { versions, settings: hash_text(e.state.clean_for_export().encode()) + e.files.len() }
+    Print { versions: versions * 31 + e.files.len(), settings: hash_text(e.state.clean_for_export().encode()) }
 }
 
 /// The hash of what is drawn, whatever its history was: two versions of an element that look the same are the same.
@@ -189,7 +189,7 @@ fn DrawingFile.is_saved_now(mut f: DrawingFile, e: editor.Editor, text: str) {
     f.changed_at = .None
     f.seen_scene = e.scene.nonce
     f.seen_settings = settings_of(e)
-    f.saved_steps = e.history.undo_stack.len()
+    f.saved_step = last_element_step(e)
     f.error = .None
     f.drafted = .None
 }
@@ -213,23 +213,33 @@ priv fn settings_of(e: editor.Editor) -> Settings {
 }
 
 /// Whether there are changes that nothing was done about yet.
-fn DrawingFile.has_new_changes(mut f: DrawingFile, e: editor.Editor, now: f64) -> bool {
-    let settings = settings_of(e)
-    if e.scene.nonce != f.seen_scene || settings != f.seen_settings {
-        f.seen_scene = e.scene.nonce
-        f.seen_settings = settings
+fn DrawingFile.has_new_changes(mut f: DrawingFile, mark: Mark, now: f64) -> bool {
+    if mark.scene != f.seen_scene || mark.settings != f.seen_settings {
+        f.seen_scene = mark.scene
+        f.seen_settings = mark.settings
         f.last_change = now
         if f.changed_at.is_none() { f.changed_at = .Some(now) }
     }
     f.changed_at.is_some()
 }
 
+/// A selection can add an undo step without changing any element. Saved settings are compared separately.
+priv fn last_element_step(e: editor.Editor) -> u64 {
+    let steps = e.history.undo_stack
+    let end = steps.len()
+    while end > 0 && steps[end - 1].elements.is_empty() { end -= 1 }
+    end
+}
+
 /// Whether the drawing differs from its file. Undoing back to what was saved counts as saved.
 fn DrawingFile.check_dirty(mut f: DrawingFile, e: editor.Editor) {
+    if f.is_recovered { f.is_dirty = true; return }
     let print = print_of(e)
-    let same = print.versions == f.saved.versions && print.settings == f.saved.settings
-    let is_back = same || (e.history.undo_stack.len() == f.saved_steps && content_of(f.text(e)) == f.saved.content)
-    f.is_dirty = !is_back || f.is_recovered
+    if print.settings != f.saved.settings { f.is_dirty = true; return }
+    if print.versions == f.saved.versions { f.is_dirty = false; return }
+    // Undo restores identical elements with new versions. Remember a match so the next selection stays cheap.
+    f.is_dirty = last_element_step(e) != f.saved_step || content_of(f.text(e)) != f.saved.content
+    if !f.is_dirty { f.saved.versions = print.versions }
 }
 
 /// Whether there is work that isn't in the file. When there is none, neither is a copy of it kept: it would bring back
@@ -340,7 +350,7 @@ fn DrawingFile.draft(mut f: DrawingFile, places: Places, e: editor.Editor, name:
     if is_own { print.content = content_of(text) }
     let target = if is_own { path.clone() } else { places.journal(path) }
     let aside = "$target.$name.part"
-    f.drafted = .Some(Drafted { aside: aside.clone(), print, steps: e.history.undo_stack.len(), hash: if is_own { content_hash(text) } else { "" } })
+    f.drafted = .Some(Drafted { aside: aside.clone(), print, step: last_element_step(e), hash: if is_own { content_hash(text) } else { "" } })
     .Some(Draft { aside, target, text, backup: if is_own && !f.is_backed_up { .Some(places.backup(path)) } else { .None } })
 }
 
@@ -378,7 +388,7 @@ fn DrawingFile.place(mut f: DrawingFile, places: Places, e: editor.Editor, aside
     f.error = .None
     if !is_own { return }
     f.saved = d.print
-    f.saved_steps = d.steps
+    f.saved_step = d.step
     f.is_recovered = false
     f.is_backed_up = true
     f.disk = .Some(d.hash.clone())
