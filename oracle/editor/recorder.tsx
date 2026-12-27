@@ -57,6 +57,7 @@ export type Case = {
   watch?: (r: Recorder) => { [key: string]: unknown };
   /** The script plays with files, the clipboard and the network; see `outside.ts`. */
   inWorld?: boolean;
+  scrollbars?: boolean;
 };
 
 /** Not compared: random, or a clock. */
@@ -600,14 +601,14 @@ const goToElement: ExcalidrawProps["onLinkOpen"] = (element, event) => {
 };
 
 /** Runs one case in a fresh editor. */
-export async function record({ name, setup, script, watch, inWorld }: Case) {
+export async function record({ name, setup, script, watch, inWorld, scrollbars }: Case) {
   HTMLDivElement.prototype.getBoundingClientRect = function () { return this.classList.contains("frame-name") ? nameBox(this) : boxOf.call(this); };
   localStorage.clear();
   world.isOn = Boolean(inWorld);
   world.answers = {};
   reseed(7);
   setDateTimeForTests("2026-01-01-0000");
-  await render(<Excalidraw handleKeyboardGlobally onLinkOpen={goToElement} />);
+  await render(<Excalidraw handleKeyboardGlobally renderScrollbars={scrollbars} onLinkOpen={goToElement} />);
   vi.useFakeTimers({ now: START, toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance", "requestAnimationFrame", "cancelAnimationFrame"] });
   // What the case before tapped is kept in the module.
   (h.app.constructor as unknown as { resetTapTwice(): void }).resetTapTwice();
@@ -636,6 +637,7 @@ export async function record({ name, setup, script, watch, inWorld }: Case) {
     return {
       name,
       frameNames: true,
+      scrollbars,
       inWorld: Boolean(inWorld),
       formFactor: h.app.editorInterface.formFactor,
       elements: named,

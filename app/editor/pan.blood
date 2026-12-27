@@ -1,6 +1,7 @@
 /// Dragging the canvas: with the wheel or the right button, with Space held, with the hand tool, or with any button
 /// in view mode. A right press only pans once it travelled; released before that it opens the context menu. The wheel
-/// button pastes on Linux when it is released without having panned. Port of `components/App.pan.ts`.
+/// button pastes on Linux when it is released without having panned. Port of `components/App.pan.ts` and the
+/// scrollbar handlers in `components/App.tsx`.
 namespace editor
 
 @derive(Copy) pub struct Pan {
@@ -8,19 +9,26 @@ namespace editor
     priv session: Option<PanSession> = .None
 }
 
-@derive(Copy)
-priv struct PanSession {
-    start: geo.Point
-    last: geo.Point
-    is_secondary: bool
-    is_engaged: bool
-    /// Its release pastes the primary selection, as it does by itself in a browser on Linux.
-    pastes: bool
-}
+@derive(Copy) priv enum PanMode { Drag, MenuOnRelease, PasteOnRelease, HorizontalBar, VerticalBar }
+@derive(Copy) priv struct PanSession { last: geo.Point, mode: PanMode }
 
 priv const SECONDARY_BUTTON_PAN_THRESHOLD: f64 = 5.0
 
 pub fn Pan.is_active(p: Pan) -> bool { p.session.is_some() }
+
+fn Pan.drags_bar(p: Pan) -> bool {
+    let .Some(s) = p.session else { return false }
+    s.mode is .HorizontalBar | .VerticalBar
+}
+
+/// `isOverScrollBars`. A line being drawn click by click keeps the pointer.
+fn Editor.scrollbar_at(e: Editor, event: Pointer) -> Option<PanMode> {
+    if e.state.multi_element.is_some() { return .None }
+    let at = geo.pt(event.x - e.state.offset_left, event.y - e.state.offset_top)
+    if e.ui.scroll_bars.horizontal is .Some(bar) && bar.contains(at) { return .Some(.HorizontalBar) }
+    if e.ui.scroll_bars.vertical is .Some(bar) && bar.contains(at) { return .Some(.VerticalBar) }
+    .None
+}
 
 /// `isNavigating`: the pointer moves the viewport rather than acting on the drawing.
 pub fn Editor.is_navigating(e: Editor) -> bool { e.pan.is_space_held || e.pan.is_active() || e.state.is_hand_tool_active() }
@@ -35,7 +43,8 @@ priv fn pan_start(mut e: Editor, event: Pointer) -> bool {
     let at = geo.pt(event.x, event.y)
     // Over the edited text upstream finds its text area under the pointer, and pastes nothing.
     let pastes = IS_LINUX && event.button is .Middle && !(e.text_editor.is_open && is_over_edited_text(e, e.state.to_scene(at.x, at.y)))
-    e.pan.session = .Some(PanSession { start: at, last: at, is_secondary, is_engaged: !is_secondary, pastes })
+    let mode: PanMode = if is_secondary { .MenuOnRelease } else if pastes { .PasteOnRelease } else { .Drag }
+    e.pan.session = .Some(PanSession { last: at, mode })
     e.request(.FocusCanvas)
     if !is_secondary { e.set_cursor(.Grabbing) }
     true
@@ -44,16 +53,32 @@ priv fn pan_start(mut e: Editor, event: Pointer) -> bool {
 priv fn pan_move(mut e: Editor, event: Pointer) {
     let .Some(s) = e.pan.session else { return }
     let at = geo.pt(event.x, event.y)
-    if !s.is_engaged {
-        if geo.js.hypot(at.x - s.start.x, at.y - s.start.y) <= SECONDARY_BUTTON_PAN_THRESHOLD { return }
-        e.pan.session = .Some(PanSession { last: at, is_engaged: true, ..s })
-        e.set_cursor(.Grabbing)
-        return
-    }
-    let has_dragged = (at.x - s.last.x).abs() > 1.0 || (at.y - s.last.y).abs() > 1.0
-    e.pan.session = .Some(PanSession { last: at, pastes: s.pastes && !has_dragged, ..s })
+    let dx = at.x - s.last.x
+    let dy = at.y - s.last.y
     let v = e.view()
-    let _ = e.translate(.Some(View { scroll_x: v.scroll_x + (at.x - s.last.x) / v.zoom, scroll_y: v.scroll_y + (at.y - s.last.y) / v.zoom, zoom: v.zoom }))
+    match s.mode {
+        .MenuOnRelease => {
+            if geo.js.hypot(dx, dy) <= SECONDARY_BUTTON_PAN_THRESHOLD { return }
+            e.pan.session = .Some(PanSession { last: at, mode: .Drag })
+            e.set_cursor(.Grabbing)
+            return
+        }
+        .HorizontalBar => {
+            let scale = if e.ui.scroll_bars.horizontal is .Some(bar) { bar.delta_multiplier } else { 1.0 }
+            v.scroll_x -= dx * scale / v.zoom
+        }
+        .VerticalBar => {
+            let scale = if e.ui.scroll_bars.vertical is .Some(bar) { bar.delta_multiplier } else { 1.0 }
+            v.scroll_y -= dy * scale / v.zoom
+        }
+        .Drag | .PasteOnRelease => {
+            if dx.abs() > 1.0 || dy.abs() > 1.0 { s.mode = .Drag }
+            v.scroll_x += dx / v.zoom
+            v.scroll_y += dy / v.zoom
+        }
+    }
+    e.pan.session = .Some(PanSession { last: at, ..s })
+    let _ = e.translate(.Some(v))
 }
 
 /// Ends the pan, if there is one. `up` is the release, missing when it was lost.
@@ -63,7 +88,7 @@ priv fn pan_end(mut e: Editor, up: Option<view Pointer>) {
     if !e.pan.is_space_held { e.reset_cursor() }
     e.state.cursor_button = .Up
     e.release_overscroll()
-    if s.pastes && up is .Some(event) { if event.button is .Middle && event.target is .Canvas { ask_to_paste_primary(mut e) } }
-    if s.is_engaged { return }
-    if up is .Some(event) { open_context_menu(mut e, geo.pt(event.x, event.y), event.button, event.device) }
+    let .Some(event) = up else { return }
+    if s.mode is .PasteOnRelease && event.button is .Middle && event.target is .Canvas { ask_to_paste_primary(mut e) }
+    if s.mode is .MenuOnRelease { open_context_menu(mut e, geo.pt(event.x, event.y), event.button, event.device) }
 }

@@ -49,7 +49,7 @@ Everything below `platform` is pure: no FFI, no clock, no randomness, no files. 
 - **In.** `Editor.handle(event, now)` takes one `Event` (`event.blood`), spelled like `platform.Event`. `Editor.run(action, source, now)` runs an action for a button, a menu, the CLI or an agent. `Editor.tick(now)` fires timers and steps animations; call it at `next_deadline()`, and on every frame while `is_animating()`.
 - **Out.** All three return `Vec<Request>` (`request.blood`): the cursor, the clipboard, file choosers, links, exports. Answers come back as `Event.Reply`. Everything else is read from `Editor` after the call.
 - **Commit.** After each event `settle` commits the store, as `componentDidUpdate` does, then runs what was put off with `Editor.defer` (`setTimeout(…, 0)`, `queueMicrotask`) and commits again. Code that changes the scene says how the change is stored with `e.store.schedule(…)`. An action says it by returning `.Done(capture)`.
-- **Press.** `Press` is upstream's `pointerDownState`. A handler gets `mut e` and `mut p` separately, because the press is taken out of the editor while it runs. It holds ids, not positions: positions are good within one handler, until something reorders the scene.
+- **Press.** `Press` is upstream's `pointerDownState`. A handler gets `mut e` and `mut p` separately, because the press is taken out of the editor while it runs. It holds ids, not positions: positions are good within one handler, until something reorders the scene. For scrollbar drags the window passes the last frame's `Overlay.scroll_bars` to `Editor.ui.scroll_bars`. The pan keeps the axis and takes the scale from each new frame.
 - **Actions.** `ActionName` has every upstream action; `Action` adds the typed values. `perform` is the only way to run one. `is_enabled` is `predicate`, `is_checked` is `checked`, `key_test` is `keyTest`.
 
 `dispatch.blood` sends events on. `pointer_down.blood`, `pointer_move.blood` and `pointer_up.blood` decide which tool gets them, in upstream's order, and `keyboard.blood` does the same for keys.
@@ -158,7 +158,7 @@ The proof is the real `App`, driven in upstream's own vitest setup, against `Edi
 | `focus` | `gained`: whether the window got the keyboard or lost it |
 | `wait` | nothing, only time passes |
 
-A step may have `answers`: what the person and the system say while it runs (`Answers` in `oracle/editor/browser.ts`). In a case with `inWorld`, `after` has `out`: what was copied, written, asked and opened.
+A case with `scrollbars: true` enables upstream's `renderScrollbars` and paints the canvas before each step for hit testing. A step may have `answers`: what the person and the system say while it runs (`Answers` in `oracle/editor/browser.ts`). In a case with `inWorld`, `after` has `out`: what was copied, written, asked and opened.
 
 `mods` is any of `shift`, `ctrl` and `alt`, separated by spaces.
 
