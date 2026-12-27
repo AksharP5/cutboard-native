@@ -75,7 +75,7 @@ priv struct Mark {
     size: geo.Point = geo.Point { x: 0.0, y: 0.0 }
     tool: model.ToolType = .Selection
     is_locked: bool = false
-    grid: f64 = 0.0
+    settings: Settings = Settings {}
     theme: model.Theme = .Light
     selection: u64 = 0
     style: u64 = 0
@@ -97,12 +97,12 @@ priv fn mark_of(e: editor.Editor) -> Mark {
         s.multi_element.is_some(), s.objects_snap_mode_enabled, s.is_midpoint_snapping_enabled, s.binding_preference is .Enabled
         s.export_background, s.export_embed_scene, s.export_with_dark_mode
     ] { modes = modes * 2 + (if on { 1 } else { 0 }) }
-    let style = hash_text(s.current_item_stroke_color) * 7 + hash_text(s.current_item_background_color) * 11 + hash_text(s.view_background_color) * 13
+    let style = hash_text(s.current_item_stroke_color) * 7 + hash_text(s.current_item_background_color) * 11
     style += (s.current_item_opacity * 16.0).to_u64() + (s.current_item_font_size * 1024.0).to_u64()
     style += hash_text("${s.current_item_fill_style.name()} ${s.current_item_stroke_style.name()} ${s.current_item_stroke_width_key.name()} ${s.current_item_arrow_type.name()} ${s.current_item_text_align.name()}")
     Mark {
         scene: e.scene.nonce, view: geo.pt(s.scroll_x, s.scroll_y), zoom: s.zoom, size: geo.pt(s.width, s.height)
-        tool: s.active_tool.ty, is_locked: s.active_tool.locked, grid: if s.grid_mode_enabled { s.grid_size } else { 0.0 }, theme: s.theme, selection, style, modes
+        tool: s.active_tool.ty, is_locked: s.active_tool.locked, settings: settings_of(e), theme: s.theme, selection, style, modes
         undo: e.history.undo_stack.len(), redo: e.history.redo_stack.len()
     }
 }
@@ -111,6 +111,10 @@ priv fn mark_of(e: editor.Editor) -> Mark {
 pub fn Session.observe(mut s: Session, e: editor.Editor) -> bool {
     let now = mark_of(e)
     if now == s.mark { return false }
+    // Check once per committed edit. Even a selection can add an undo step without changing the file.
+    if !s.is_single_call && s.file.path.is_some() && (now.undo != s.mark.undo || now.settings != s.mark.settings) {
+        s.file.check_dirty(e)
+    }
     s.mark = now
     s.revision += 1
     true
