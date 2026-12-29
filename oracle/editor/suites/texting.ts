@@ -168,5 +168,29 @@ export const cases: Case[] = [
     },
   },
   ...randomCases("free and bound in frames", 20, 6, scene({ labels: true, texts: true, frames: true, groups: true }), [hands.act("bindText", "unbindText", "wrapTextInContainer"), hands.act("toggleWrap"), wrapKey, undo, redo]),
+  {
+    name: "zoom while drawing a text box, then finish typing",
+    async script(r) {
+      await r.tool("text");
+      await r.down(572, 368);
+      await r.move(807, 372, { wait: 16 });
+      await r.press("=", { mods: "ctrl" });
+      await r.up(807, 372);
+      await r.type("Hello");
+      await r.press("Escape");
+    },
+  },
+  {
+    name: "change modifiers before releasing a new text box",
+    async script(r) {
+      await r.tool("text");
+      await r.down(480, 320, { mods: "ctrl" });
+      await r.move(410, 330, { mods: "ctrl", wait: 16 });
+      await r.key("Shift", { mods: "ctrl shift" });
+      await r.up(410, 330, { mods: "ctrl shift" });
+      await r.key("Shift", { mods: "ctrl", up: true });
+      await r.key("Control", { up: true });
+    },
+  },
 ];
 

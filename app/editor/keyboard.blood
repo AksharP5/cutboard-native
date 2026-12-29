@@ -9,47 +9,49 @@ priv fn without_caps_lock(key: Key) -> Key {
     k
 }
 
-priv fn key_down(mut e: Editor, given: Key) {
+/// True when the shortcut stops the event before the window's drag handler.
+priv fn key_down(mut e: Editor, given: Key) -> bool {
     // Keys pressed in a dialog do not reach the canvas behind it, other than shortcuts such as saving.
-    if given.target is .Dialog && (!given.mods.command() || is_arrow_key(given.key)) { return }
+    if given.target is .Dialog && (!given.mods.command() || is_arrow_key(given.key)) { return false }
     // An open menu has the keyboard to itself.
     if e.state.context_menu.is_some() {
         if given.key == "Escape" { e.state.context_menu = .None }
-        return
+        return false
     }
     let k = without_caps_lock(given)
     let command = k.mods.command()
-    if !(k.target is .Field) { if key_on_selection(mut e, k) { return } }
+    if !(k.target is .Field) { if key_on_selection(mut e, k) { return false } }
 
     if command && k.key == "p" && !k.mods.shift && !k.mods.alt {
         e.toast(model.Toast { message: "commandPalette.shortcutHint" })
-        return
+        return false
     }
     if command { on_clipboard_key(mut e, k) }
     // Only Escape gets out of a field.
-    if k.target is .Field && k.key != "Escape" { return }
+    if k.target is .Field && k.key != "Escape" { return false }
     if k.key == "?" {
         e.state.open_dialog = .Some(.Help)
-        return
+        return false
     }
     if std.text.lower(k.key) == "e" && k.mods.shift && command {
         e.state.open_dialog = .Some(.ImageExport { confirm_clipboard_size: false })
-        return
+        return false
     }
-    if scroll_page(mut e, k) || e.is_linking() { return }
+    if scroll_page(mut e, k) || e.is_linking() { return false }
     e.sync_modifiers(k.mods)
     if k.key == "Alt" && e.state.active_tool.ty is .BucketFill {
         bucket_fill_eye_dropper(mut e, true)
-        return
+        return false
     }
     // Both change where a point that is placed or dragged goes, without the pointer moving.
     if (k.key == "Alt" || k.key == "Shift") && !k.repeat { linear_modifiers_changed(mut e, k.mods) }
-    if perform_by_key(mut e, k) { return }
+    if perform_by_key(mut e, k) { return true }
     if e.state.view_mode_enabled && k.key == "Escape" {
         e.set_active_tool(.Selection)
-        return
+        return false
     }
-    if choose_tool_by_key(mut e, k) || e.state.view_mode_enabled { return }
+    if choose_tool_by_key(mut e, k) { return true }
+    if e.state.view_mode_enabled { return false }
 
     if command && !k.repeat {
         e.state.is_binding_enabled = !(e.state.binding_preference is .Enabled)
@@ -59,13 +61,14 @@ priv fn key_down(mut e: Editor, given: Key) {
     if is_arrow_key(k.key) {
         nudge_selection(mut e, k)
     } else if k.key == "Enter" {
-        if enter_selected(mut e, command) { return }
+        if enter_selected(mut e, command) { return false }
     }
     if k.key == " " && e.touch.pointers.is_empty() {
         e.pan.is_space_held = true
         e.set_cursor(.Grab)
     }
     open_popup_by_key(mut e, k)
+    false
 }
 
 /// Keys that act on what is selected before any shortcut does.
