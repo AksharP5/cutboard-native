@@ -142,6 +142,29 @@ test "selecting a linked shape hides its icon after an unrelated edit" {
     }
 }
 
+test "scrollbars follow a finished shape, a pan and a move at the same zoom" {
+    provide { std.tasks.PoolTasks } {
+        let fonts = typeface.Fonts.none()
+        defer fonts.close()
+        let images = ImageCache.new()
+        let scene = model.Scene.new([model.Element { id: "box", x: 650.0, y: 50.0, width: 80.0, height: 70.0 }])
+        let state = model.AppState { width: 400.0, height: 200.0, new_element: .Some("box") }
+        let canvas = Canvas.new()
+        let screen = raster.Pixels {}
+        for step in 0..4 {
+            if step == 1 { state.new_element = .None }
+            if step == 2 { state.scroll_x = -500.0 }
+            if step == 3 { scene.elements[0].x = 100.0; scene.touch(0) }
+            let changes = canvas.paint(scene, state, SceneInput {}, OverlayInput {}, mut fonts, mut images)
+            update_screen(changes, canvas, mut screen)
+            let fresh = Canvas.new()
+            let _ = fresh.paint(scene, state, SceneInput {}, OverlayInput {}, mut fonts, mut images)
+            assert canvas.overlay.scroll_bars == fresh.overlay.scroll_bars
+            assert screen.data == fresh.updates().data
+        }
+    }
+}
+
 test "a repaired picture is the picture drawn from scratch" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
