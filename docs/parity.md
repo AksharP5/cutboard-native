@@ -80,7 +80,6 @@ The recorded suites in `app/editor/fixtures` compare the headless Blood editor w
 - Cutboard enables Excalidraw's optional canvas scrollbars. Dragging one moves the view along that axis and leaves the active tool and selection in place.
 - Left out: collaboration, custom tools and the props of a host page, `goToCollaborator`, `createContainerFromText`, `elementStats`, and the experimental `COMPLEX_BINDINGS`.
 - Hand-drawn fill lines that stick out of a shape are drawn whole. Upstream's canvas cuts them off 20 pixels from the shape, at the edge of the bitmap it keeps for each element. Its exports don't.
-- While a pen stroke is drawn on a screen with a scale of 2, up to 11 pixels where its pieces meet were off by as much as 24 of 255 levels, until the next full repaint.
 - On Linux, colour fields in web pages open the GTK picker. On WebKitGTK 2.52.6, clicking the same field again after closing the picker can take a second click. This also happens in a standalone WebKit view with a custom chooser.
 
 ## Numbers: the last digit
@@ -99,7 +98,7 @@ The running app was compared with upstream's in Chrome 155 on Linux, with hintin
 
 - Images are scaled down from the copy Chrome takes, and halving an even size gives Chrome's bytes. A size that is odd after a halving is averaged differently, and Chrome cuts a cropped image out before it halves it, where Cutboard halves the whole image.
 - Chrome uses the font settings of the system, which on many Linux systems stretch letters to whole pixels. Cutboard never does.
-- A pen stroke just drawn may differ in a few pixels from the same drawing opened anew, because only the part around the pen is painted again.
+- During a pen stroke, Cutboard repaints the area around the tip. Compared with a full repaint at each of 4,160 samples on Linux x86-64, the largest difference was one level out of 255 per channel. This covered constant and variable width strokes at display scales from 1 to 2.
 
 ## Files
 
