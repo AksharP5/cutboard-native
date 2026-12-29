@@ -52,7 +52,9 @@ priv fn apply_change(
     }
     let i = at ?? scene.elements.len() - 1
     let version = scene.elements[i].version
+    let ty = scene.elements[i].ty
     change.inserted.apply(mut scene.elements[i], ~(key_bit(model.KEY_VERSION) | key_bit(model.KEY_VERSION_NONCE)))
+    if scene.elements[i].ty != ty { c.changed_types = true }
     let removed = change.deleted.bound_elements()
     let added = change.inserted.bound_elements()
     if removed.len() + added.len() > 0 {
@@ -271,7 +273,7 @@ pub fn ElementsDelta.apply(
     d.removed.for_each { id, change => if apply_change(mut scene, snapshot, mut c, id, change, versions) { reorders = true } }
     d.updated.for_each { id, change => if apply_change(mut scene, snapshot, mut c, id, change, versions) { reorders = true } }
     resolve_conflicts(mut d, mut scene, mut c)
-    scene.trigger_restructure()
+    if c.changed_types { scene.reindex() } else { scene.trigger_restructure() }
     let visible = reorders && reorder(mut scene, c)
     if !reorders && moves_index(scene, c) { model.sync_invalid_indices(mut scene.elements, mut scene.env) }
     let neighbours = if visible { Neighbours {} } else { collect_neighbours(scene, c) }
