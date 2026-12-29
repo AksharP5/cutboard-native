@@ -10,6 +10,8 @@ pub struct Scene {
     priv embed_positions: Vec<u64> = []
     /// Bumped on every change (`sceneNonce`); renderers and caches key off it.
     pub nonce: u64 = 0
+    /// When only one element keeps changing, its position and the nonce before the first change.
+    priv editing: Option<(u64, u64)> = .None
     /// Bumped when the set or order of elements changes, or which of them are deleted or in a frame.
     pub structure: u64 = 0
     /// Where new ids, nonces and timestamps come from. The editor replaces this one, which counts ids from `id0`.
@@ -32,8 +34,7 @@ pub fn Scene.reindex(mut s: Scene) {
     s.embed_positions.clear()
     for i in 0..s.elements.len() { s.index_element(i) }
     s.indices_synced = false
-    s.nonce += 1
-    s.structure += 1
+    s.trigger_restructure()
 }
 
 priv fn Scene.index_element(mut s: Scene, i: u64) {
@@ -66,8 +67,7 @@ pub fn Scene.push(mut s: Scene, move e: Element) {
     s.elements.push(move e)
     s.index_element(s.elements.len() - 1)
     s.indices_synced = false
-    s.nonce += 1
-    s.structure += 1
+    s.trigger_restructure()
 }
 
 /// `replaceAllElements`: takes the new elements in array order and repairs their indices.
@@ -121,7 +121,7 @@ pub fn Scene.mutate(mut s: Scene, i: u64, move update: ElementUpdate) -> bool {
     let regroups = update.is_deleted.is_some() || update.frame_id.is_some() || update.container_id.is_some()
     let reorders = update.index.is_some()
     if !mutate_element(mut s.elements[i], move update, mut s.env) { return false }
-    s.nonce += 1
+    s.changed(i)
     if regroups { s.structure += 1 }
     if reorders { s.indices_synced = false }
     true
@@ -131,14 +131,29 @@ pub fn Scene.mutate(mut s: Scene, i: u64, move update: ElementUpdate) -> bool {
 /// `is_deleted`, `frame_id` or `container_id` this way, also call `Scene.trigger_restructure`.
 pub fn Scene.touch(mut s: Scene, i: u64) {
     bump_version(mut s.elements[i], mut s.env)
+    s.changed(i)
+}
+
+priv fn Scene.changed(mut s: Scene, i: u64) {
+    let same = if s.editing is .Some((at, _)) { at == i } else { false }
+    if !same { s.editing = .Some((i, s.nonce)) }
     s.nonce += 1
 }
 
+/// The one element changed since `nonce`, if every edit in that time was to it alone.
+pub fn Scene.only_change_since(s: Scene, nonce: u64) -> Option<u64> {
+    if s.editing is .Some((i, since)) && since <= nonce && nonce < s.nonce { return .Some(i) }
+    .None
+}
+
 /// `triggerUpdate`: something outside the elements' versions changed what they look like.
-pub fn Scene.trigger_update(mut s: Scene) { s.nonce += 1 }
+pub fn Scene.trigger_update(mut s: Scene) {
+    s.editing = .None
+    s.nonce += 1
+}
 
 pub fn Scene.trigger_restructure(mut s: Scene) {
-    s.nonce += 1
+    s.trigger_update()
     s.structure += 1
 }
 
