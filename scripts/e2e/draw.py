@@ -398,14 +398,23 @@ def menu_of_a_text(s):
     h.key("Escape")
     h.click(615, 432, button=RIGHT)
     time.sleep(0.3)
-    h.click(660, 455)
+    h.click(660, 526)  # Cut
     time.sleep(0.3)
     s.shot("text-cut")
+    h.click(615, 432, button=RIGHT)
+    time.sleep(0.3)
+    h.click(660, 455)  # Undo
+    time.sleep(0.3)
+    s.shot("text-undo")
+    h.click(615, 432, button=RIGHT)
+    time.sleep(0.3)
+    h.click(660, 484)  # Redo
+    time.sleep(0.3)
     h.key("End")
     h.click(644, 432, button=RIGHT)
     time.sleep(0.3)
     s.shot("text-menu-without-selection")
-    h.click(690, 513)
+    h.click(690, 585)  # Paste
     time.sleep(0.3)
     h.key("Escape")
     [text] = s.save(d.home / "menu.excalidraw")
