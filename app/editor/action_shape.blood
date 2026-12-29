@@ -52,15 +52,11 @@ priv fn finalize(mut e: Editor, move input: FinalizeInput) -> ActionResult {
     let commits = true
     if i is .Some(at) { commits = finish_element(mut e, at) }
 
-    let options = model.ToolOptions {}
-    let next_tool = e.preferred_selection_tool()
-    if is_toggle_tool(tool.ty) {
-        next_tool = tool.last_active_tool ?? next_tool
-        options.last_active_tool = .Some(.None)
-    }
     let is_locked = e.is_tool_locked()
     if !(is_sketch_tool || ((is_locked || tool.ty is .Freedraw) && i.is_some())) {
-        e.state.active_tool = model.update_active_tool(tool, next_tool, options)
+        e.state.active_tool = if is_toggle_tool(tool.ty) { tool.resume(e.preferred_selection_tool()) } else {
+            model.update_active_tool(tool, e.preferred_selection_tool())
+        }
         apply_tool_cursor(mut e, e.state.active_tool.ty)
     }
 

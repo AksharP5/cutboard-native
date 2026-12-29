@@ -80,7 +80,7 @@ fn state_json(e: Editor, n: Names, words: std.json.Value, key: str) -> Option<st
     .Some(match key {
         "tool" => std.json.encode(s.active_tool.ty)
         "toolLocked" => "${s.active_tool.locked}"
-        "toolBefore" => if s.active_tool.last_active_tool is .Some(t) { std.json.encode(t) } else { "null" }
+        "toolBefore" => if s.active_tool.last_active_tool is .Some(t) { std.json.encode(t.ty) } else { "null" }
         "fromSelection" => "${s.active_tool.from_selection}"
         "scrollX" => "${s.scroll_x}"
         "scrollY" => "${s.scroll_y}"
@@ -214,7 +214,11 @@ fn constraints_in(v: std.json.Cursor) -> Option<model.ScrollConstraints> {
 
 fn tool_state(v: std.json.Cursor) -> model.ActiveTool {
     let name = tool_named(json_text(v, "type"))
-    let before: Option<model.ToolType> = if json_part(v, "lastActiveTool") is .Some(b) { if (b.kind() ?? .Null) is .Null { .None } else { .Some(tool_named(json_text(b, "type"))) } } else { .None }
+    let before: Option<model.PreviousTool> = .None
+    if json_part(v, "lastActiveTool") is .Some(b) && json_part(b, "type").is_some() {
+        let locked: Option<bool> = if json_part(b, "locked").is_some() { .Some(json_flag(b, "locked")) } else { .None }
+        before = .Some(model.PreviousTool { ty: tool_named(json_text(b, "type")), locked, from_selection: json_flag(b, "fromSelection") })
+    }
     model.ActiveTool { ty: name, locked: json_flag(v, "locked"), from_selection: json_flag(v, "fromSelection"), last_active_tool: before }
 }
 
