@@ -26,10 +26,11 @@ priv enum TextTarget {
 
 /// `getTargetAt`, in the order in which a click looks. Cmd or Ctrl is for binding to nothing.
 priv fn text_target_at(mut e: Editor, p: geo.Point, with_command: bool) -> TextTarget {
-    if bindable_arrow_end_at(mut e, p) is .Some(end) { return .Endpoint(end) }
-    if text_element_at(mut e, p) is .Some(i) { return .Text(i) }
+    let near = e.hit_candidates(p, shape.ARROW_ENDPOINT_RADIUS / e.state.zoom)
+    if bindable_arrow_end_at(mut e, p, near) is .Some(end) { return .Endpoint(end) }
+    if text_element_at(mut e, p, near) is .Some(i) { return .Text(i) }
     if with_command { return .Free }
-    let .Some(c) = get_text_bindable_container_at(mut e, p) else { return .Free }
+    let .Some(c) = get_text_bindable_container_at(mut e, p, near) else { return .Free }
     if model.get_bound_text_element_id(e.scene.elements[c]).is_some() || snapped_text_center(e, c, p).is_none() { return .Free }
     .Container(c)
 }

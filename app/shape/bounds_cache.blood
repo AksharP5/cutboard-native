@@ -40,7 +40,19 @@ pub fn BoundsCache.reach(mut c: BoundsCache, scene: model.Scene, i: u64) -> geo.
     let e = scene.elements[i]
     let own = c.bounds(scene, i)
     let stroke = if e.ty is .Freedraw { sketch.freedraw_max_stroke_radius(freedraw_options(e)) * 1.5 } else { 0.0 }
-    pad(grow(own, if is_path(e) { c.entries[i].box } else { hit_box(e, scene) }), stroke)
+    let b = grow(own, if is_path(e) { c.entries[i].box } else { hit_box(e, scene) })
+    // The text tool looks for the exact tips, which can fall outside the hand-drawn outline.
+    if e.ty is .Arrow && e.points.len() >= 2 {
+        let origin = geo.pt(e.x, e.y)
+        let start = origin.add(e.points[0])
+        let end = origin.add(e.points[e.points.len() - 1])
+        if e.angle == 0.0 { return b.include(start).include(end) }
+        let spin = rotation(linear_element_center(e), e.angle)
+        return b.include(spin.apply(start)).include(spin.apply(end))
+    }
+    // A rotated fill can hide a text target anywhere in its original box.
+    if e.angle != 0.0 { b = grow(b, get_element_absolute_coords(e, scene).bounds()) }
+    pad(b, stroke)
 }
 
 priv fn is_path(e: model.Element) -> bool { e.is_linear() || e.ty is .Freedraw }
