@@ -53,20 +53,27 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git diff --exit-code app/geo/fixtures app/shape/fixtures
   linux:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { check: linux, runner: ubuntu-latest, arch: x86_64 }
+          - { check: linux-arm64, runner: ubuntu-24.04-arm, arch: aarch64 }
+    name: ${{ matrix.check }}
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
         with:
           path: build/cache
-          key: downloads-linux-${{ hashFiles('packaging/release.env') }}
+          key: downloads-linux-${{ matrix.arch }}-${{ hashFiles('packaging/release.env') }}
       - run: scripts/build/blood.sh
-      - run: scripts/build/linux.sh x86_64
+      - run: scripts/build/linux.sh ${{ matrix.arch }}
       - name: Install, draw, export and uninstall the Linux archive
         run: scripts/build/check-linux.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: cutboard-linux-x86_64
+          name: cutboard-linux-${{ matrix.arch }}
           path: dist/*
           retention-days: 7
   windows-compile:

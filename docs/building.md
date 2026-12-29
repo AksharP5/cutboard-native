@@ -95,7 +95,7 @@ exec /Applications/Cutboard.app/Contents/MacOS/cutboard "$@"
 
 ## Checking a release
 
-After building a Linux archive for the current machine, run the same check as CI.
+After building a Linux archive for the current machine, run the same check as CI. CI builds and tests the packages on both x86-64 and ARM64 runners.
 
 ```sh
 scripts/build/check-linux.sh
