@@ -74,6 +74,9 @@ pub struct StaticScene {
     /// The bounds of every element in scene order, for finding the visible ones without touching the elements.
     priv boxes: Vec<geo.Bounds> = []
     priv boxes_key: Option<(u64, u64, u64, u32)> = .None
+    /// The bounds for scrollbars exclude the element being drawn and the text being typed.
+    priv content: Option<geo.Bounds> = .None
+    priv excluded: Option<(u64, u64)> = .None
     /// In scene order, like `boxes`.
     priv known: Vec<Known> = []
     priv is_lost: bool = false
@@ -91,6 +94,7 @@ pub struct StaticScene {
     /// The same without the elements.
     priv settings_key: Option<u64> = .None
     priv in_view: Vec<u64> = []
+    priv viewport: geo.Bounds = NOWHERE
     priv live: LiveStroke = LiveStroke {}
     /// `new_element` of the app state.
     priv new_element: Option<str> = .None
@@ -142,10 +146,16 @@ pub fn StaticScene.update(
     s.scroll = grid.scroll(state.scroll_x, state.scroll_y)
     s.refresh_look(state, input, images, is_dark)
 
-    s.find_visible(scene, state)
+    s.update_boxes(scene)
     let settings = s.settled_key(scene, state, input)
     let key: Option<u64> = if settings is .Some(hash) { .Some(s.with_elements(hash)) } else { .None }
-    if key.is_some() && key == s.items_key && s.visible == s.in_view {
+    let unchanged = key.is_some() && key == s.items_key
+    let viewport = shape.Viewport.of(state).visible_scene_bounds()
+    if !unchanged || viewport != s.viewport {
+        s.find_visible(viewport)
+        unchanged = unchanged && s.visible == s.in_view
+    }
+    if unchanged {
         if s.is_new { damage.add_all() }
         return
     }
@@ -212,17 +222,20 @@ priv fn StaticScene.settled_key(s: StaticScene, scene: model.Scene, state: model
 }
 
 /// The bounds of all elements on the canvas as of the last update, but for the ones being drawn or typed.
-pub fn StaticScene.content_bounds(s: StaticScene, scene: model.Scene, state: model.AppState) -> Option<geo.Bounds> {
+pub fn StaticScene.content_bounds(mut s: StaticScene, scene: model.Scene, state: model.AppState) -> Option<geo.Bounds> {
     let none = scene.elements.len()
     let drawn = if state.new_element is .Some(id) { scene.position(id) ?? none } else { none }
     let typed = if state.editing_text_element is .Some(id) { scene.position(id) ?? none } else { none }
+    if s.excluded == .Some((drawn, typed)) { return s.content }
     let all = NOWHERE
     for i in 0..s.boxes.len() {
         if i == drawn || i == typed { continue }
         let b = s.boxes[i]
         all = geo.Bounds { x1: std.num.min(all.x1, b.x1), y1: std.num.min(all.y1, b.y1), x2: std.num.max(all.x2, b.x2), y2: std.num.max(all.y2, b.y2) }
     }
-    if all.x1 <= all.x2 { .Some(all) } else { .None }
+    s.excluded = .Some((drawn, typed))
+    s.content = if all.x1 <= all.x2 { .Some(all) } else { .None }
+    s.content
 }
 
 /// The canvas size in device pixels for a size in CSS pixels.
@@ -255,27 +268,29 @@ priv fn StaticScene.refresh_look(mut s: StaticScene, state: model.AppState, inpu
 
 fn is_element(id: Option<str>, e: model.Element) -> bool { if id is .Some(x) { x == e.id } else { false } }
 
-/// `getVisibleCanvasElements`, with room for what is drawn outside of an element's bounds.
-priv fn StaticScene.find_visible(mut s: StaticScene, scene: model.Scene, state: model.AppState) {
+priv fn StaticScene.update_boxes(mut s: StaticScene, scene: model.Scene) {
     let n = scene.elements.len()
     let key = (scene.nonce, scene.structure, n, if n > 0 { scene.elements[n - 1].version_nonce } else { 0u32 })
-    if s.boxes_key != .Some(key) {
-        let is_same_order = if s.boxes_key is .Some((_, structure, count, _)) { structure == scene.structure && count == n } else { false }
-        s.boxes_key = .Some(key)
-        if is_same_order { s.look_for_changes(scene) } else {
-            s.has_links = false
-            s.boxes.clear()
-            s.known.clear()
-            for i in 0..n {
-                s.boxes.push(NOWHERE)
-                s.known.push(Known { ties: ties_of(scene.elements[i]) })
-                s.look_again(scene, i)
-            }
-        }
-    }
-    let v = shape.Viewport.of(state).visible_scene_bounds()
-    s.visible.clear()
+    if s.boxes_key == .Some(key) { return }
+    s.excluded = .None
+    let is_same_order = if s.boxes_key is .Some((_, structure, count, _)) { structure == scene.structure && count == n } else { false }
+    s.boxes_key = .Some(key)
+    if is_same_order { s.look_for_changes(scene); return }
+    s.has_links = false
+    s.boxes.clear()
+    s.known.clear()
     for i in 0..n {
+        s.boxes.push(NOWHERE)
+        s.known.push(Known { ties: ties_of(scene.elements[i]) })
+        s.look_again(scene, i)
+    }
+}
+
+/// `getVisibleCanvasElements`, with room for what is drawn outside of an element's bounds.
+priv fn StaticScene.find_visible(mut s: StaticScene, v: geo.Bounds) {
+    s.viewport = v
+    s.visible.clear()
+    for i in 0..s.boxes.len() {
         let b = s.boxes[i]
         if b.x2 >= v.x1 - CULL_MARGIN && b.x1 <= v.x2 + CULL_MARGIN && b.y2 >= v.y1 - CULL_MARGIN && b.y1 <= v.y2 + CULL_MARGIN {
             s.visible.push(i)
