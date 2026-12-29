@@ -272,10 +272,19 @@ priv fn StaticScene.update_boxes(mut s: StaticScene, scene: model.Scene) {
     let n = scene.elements.len()
     let key = (scene.nonce, scene.structure, n, if n > 0 { scene.elements[n - 1].version_nonce } else { 0u32 })
     if s.boxes_key == .Some(key) { return }
-    s.excluded = .None
-    let is_same_order = if s.boxes_key is .Some((_, structure, count, _)) { structure == scene.structure && count == n } else { false }
+    let previous = s.boxes_key
     s.boxes_key = .Some(key)
-    if is_same_order { s.look_for_changes(scene); return }
+    if previous is .Some((nonce, structure, count, _)) && structure == scene.structure && count == n {
+        if scene.only_change_since(nonce) is .Some(i) && s.known[i].ties == 0 && !scene.elements[i].is_frame_like() && ties_of(scene.elements[i]) == 0 {
+            s.look_again(scene, i)
+            if s.excluded is .Some((drawn, typed)) && i != drawn && i != typed { s.excluded = .None }
+            return
+        }
+        s.excluded = .None
+        s.look_for_changes(scene)
+        return
+    }
+    s.excluded = .None
     s.has_links = false
     s.boxes.clear()
     s.known.clear()
@@ -357,22 +366,28 @@ priv const NOWHERE: geo.Bounds = geo.Bounds {
     x1: std.f64.INFINITY, y1: std.f64.INFINITY, x2: -std.f64.INFINITY, y2: -std.f64.INFINITY
 }
 
+/// While still in scene order, take out an element that is drawn on its own layer.
+priv fn StaticScene.lift(mut s: StaticScene, i: u64) {
+    let at = s.visible.binary_search(i) ?? return
+    let _ = try s.visible.remove_copy(at)
+}
+
 /// `getRenderableElements` and the three layers of `prepareStaticScene`.
 priv fn StaticScene.collect(
     mut s: StaticScene, scene: model.Scene, state: model.AppState, input: SceneInput, mut fonts: typeface.Fonts, mut images: ImageCache,
     keeps_same: bool
 ) needs { std.tasks.Tasks } {
     // The element being drawn comes last, unless it is in a frame.
+    let editing: Option<u64> = if state.editing_text_element is .Some(id) { scene.position(id) } else { .None }
+    if editing is .Some(i) { s.lift(i) }
     let new_at: Option<u64> = .None
-    if state.editing_text_element.is_some() || state.new_element.is_some() {
-        s.visible.retain({ i =>
-            let e = scene.elements[i]
-            !(is_element(state.editing_text_element, e) || is_element(state.new_element, e) && (e.frame_id ?? "") == "")
-        })
-    }
     if state.new_element is .Some(id) {
-        if scene.get(id) is .Some(e) {
-            if (e.frame_id ?? "") == "" && !model.is_invisibly_small_element(e) { new_at = scene.position(id) }
+        if scene.position(id) is .Some(i) {
+            let e = scene.elements[i]
+            if !e.is_deleted && (e.frame_id ?? "") == "" {
+                s.lift(i)
+                if !model.is_invisibly_small_element(e) { new_at = .Some(i) }
+            }
         }
     }
     s.lift_into_highlighted_frame(scene, state)
@@ -422,7 +437,7 @@ priv fn StaticScene.collect(
         }
     }
     for node in input.pending_flowchart_nodes { s.push_body(node, scene, state, input, mut fonts, mut images, .None) }
-    let typed: Option<u64> = if input.shows_edited_text { scene.position(state.editing_text_element ?? "") } else { .None }
+    let typed: Option<u64> = if input.shows_edited_text { editing } else { .None }
     if new_at is .Some(i) && new_at != typed {
         let e = scene.elements[i]
         let clip = s.clip_of(e, scene, state, mut checked)

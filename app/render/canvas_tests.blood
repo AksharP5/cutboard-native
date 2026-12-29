@@ -165,6 +165,37 @@ test "scrollbars follow a finished shape, a pan and a move at the same zoom" {
     }
 }
 
+test "a second edit between drag frames also reaches the screen" {
+    provide { std.tasks.PoolTasks } {
+        let fonts = typeface.Fonts.none()
+        defer fonts.close()
+        let images = ImageCache.new()
+        let scene = model.Scene.new([
+            model.Element { id: "drag", x: 20.0, y: 30.0, width: 80.0, height: 60.0 }
+            model.Element { id: "other", x: 230.0, y: 40.0, width: 80.0, height: 60.0 }
+        ])
+        let state = model.AppState { width: 400.0, height: 200.0 }
+        let canvas = Canvas.new()
+        let screen = raster.Pixels {}
+        for step in 0..4 {
+            if step == 2 { let _ = scene.mutate(1, model.ElementUpdate { x: .Some(290.0) }) }
+            if step == 3 {
+                let _ = model.mutate_element(mut scene.elements[1], model.ElementUpdate { y: .Some(90.0) }, mut scene.env)
+                scene.trigger_update()
+            }
+            for _ in 0..3 {
+                scene.elements[0].x += 5.0
+                scene.touch(0)
+            }
+            let changes = canvas.paint_scene(scene, state, SceneInput {}, mut fonts, mut images)
+            update_screen(changes, canvas, mut screen)
+            let fresh = Canvas.new()
+            let _ = fresh.paint_scene(scene, state, SceneInput {}, mut fonts, mut images)
+            assert screen.data == fresh.updates().data
+        }
+    }
+}
+
 test "a repaired picture is the picture drawn from scratch" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
