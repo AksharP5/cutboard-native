@@ -16,6 +16,7 @@ priv fn recover_lost_release(mut e: Editor, event: Option<view Pointer>) {
 }
 
 priv fn pointer_down(mut e: Editor, event: Pointer) {
+    let was_binding_enabled = e.state.is_binding_enabled
     if !event.mods.ctrl { e.state.is_binding_enabled = e.state.binding_preference is .Enabled }
     let selected = [e.scene.elements[i].id.clone() for i in e.selection()]
     // Before a lost release is made up for, which may select what it finishes.
@@ -56,7 +57,11 @@ priv fn pointer_down(mut e: Editor, event: Pointer) {
     let selection = [i for id in selected if e.find(.Some(id.clone())) is .Some(i)]
     let p = start_press(mut e, event, at, selection)
     e.state.selected_elements_are_being_dragged = false
-    if text_auto_resize_handle_pointer_down(mut e, selection, at) { return }
+    if text_auto_resize_handle_pointer_down(mut e, selection, at) {
+        // The resize action returns the state from before the press. Pointer up restores the preference.
+        e.state.is_binding_enabled = was_binding_enabled
+        return
+    }
     if e.scrollbar_at(event) is .Some(mode) {
         reset_long_press(mut e)
         e.pan.session = .Some(PanSession { last: geo.pt(event.x, event.y), mode })
