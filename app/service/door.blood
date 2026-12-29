@@ -45,7 +45,7 @@ priv const WAKE: u64 = 0x1_0000_0001
 priv const SIGNAL: u64 = 0x1_0000_0002
 
 /// Opens a door that only this person can use. `socket` is the path it gets; without one it has a name of its own in the
-/// runtime folder. Windows, and `loopback`, use a port of this computer with a secret instead, and then the file at
+/// runtime folder. Windows, long automatic paths and `loopback` use a local port with a secret. Then the file at
 /// `socket` says which. What `signals` hears arrives as `Stop`. Fails `ALREADY_RUNNING` when somebody answers at
 /// `socket`.
 pub fn open_door(places: Places, socket: Option<str> = .None, loopback: bool = false, move signals: Option<std.sys.SignalWatcher> = .None) -> Door
@@ -94,7 +94,8 @@ priv fn prepare_door(places: Places, socket: Option<str>, loopback: bool) -> Por
     let path = socket.clone() ?? join(folder, "$name.sock")
     // Two starting at once must not take away each other's socket.
     let claim: Option<Claim> = if socket.is_some() { take_lock(folder, base_name(path), true)? } else { .None }
-    let made = try listen_at(path, loopback || std.os.target() is .Windows, socket.is_some())
+    let too_long = socket.is_none() && path.len() > std.os.UNIX_PATH_MAX
+    let made = try listen_at(path, loopback || std.os.target() is .Windows || too_long, socket.is_some())
     if move claim is .Some(held) { held.release() }
     let listening = match move made { .Ok(there) => there, .Err(why) => fail why }
     let Listening { listener, address, secret } = move listening
