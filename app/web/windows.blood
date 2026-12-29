@@ -419,7 +419,12 @@ priv fn win_put(leaf: Leaf, put: Put) needs { Native, Library, std.Unsafe } {
     if !(std.os.target() is .Windows) { return }
     // SWP_NOACTIVATE, over the other children (HWND_TOP)
     let _ = win(c"user32.dll", c"SetWindowPos", leaf.holder, 0, int_word(put.x), int_word(put.y), put.w.to_u64(), put.h.to_u64(), 0x10)
-    let _ = win(c"user32.dll", c"EnableWindow", leaf.holder, if put.is_active { 1 } else { 0 })
+    let was_disabled = win(c"user32.dll", c"EnableWindow", leaf.holder, if put.is_active { 1 } else { 0 })
+    // Give WebView2 focus on activation. Otherwise its first mouse-down can blur the input it just focused.
+    if put.is_active && was_disabled != 0 {
+        let window = win(c"user32.dll", c"GetParent", leaf.holder)
+        if win(c"user32.dll", c"GetFocus") == window { win_focus(window, leaf, true) }
+    }
     let is_same_size = if leaf.put is .Some(last) { last.w == put.w && last.h == put.h } else { false }
     if leaf.controller != 0 { if is_same_size { let _ = com(leaf.controller, 23) } else { set_bounds(leaf.controller, put) } }
     if leaf.put is .Some(last) { if is_same_size && last.parts == put.parts && !is_turned(put) { return } }
