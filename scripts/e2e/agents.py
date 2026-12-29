@@ -355,6 +355,29 @@ def generating(s, agent):
     rpc.wait(10)
 
 
+def switch_drawings(desktop, start):
+    """Equal IDs and version numbers in two files must not carry a live page across drawings."""
+    def write(path, name):
+        element = iframe("page", f"<!doctype html><title>{name}</title><h1>{name}</h1>", index="a0")
+        path.write_text(json.dumps({"type": "excalidraw", "version": 2, "elements": [element], "appState": {}, "files": {}}))
+
+    first, second = desktop.home / "first.excalidraw", desktop.home / "second.excalidraw"
+    write(first, "First")
+    write(second, "Second")
+    s = start(first)
+    s.path = first
+    assert Agent(s).see()["title"] == "First"
+    desktop.choose(second)
+    s.hands.key("ctrl+o")
+    desktop.wait_for(lambda: desktop.title() == "second.excalidraw - Cutboard", "the second drawing")
+    s.path = second
+    agent = Agent(s)
+    assert agent.see()["title"] == "Second"
+    write(second, "Reloaded")
+    agent.ask("discard_changes")
+    assert agent.see()["title"] == "Reloaded"
+
+
 def without_a_window(desktop, start):
     file = desktop.home / "alone.excalidraw"
     file.write_text(json.dumps({"type": "excalidraw", "version": 2, "source": "test", "elements": [iframe("page", PAGE)], "appState": {}, "files": {}}))
@@ -365,6 +388,7 @@ def without_a_window(desktop, start):
 
 if __name__ == "__main__":
     steps = Steps(__doc__)
+    steps.run("switch drawings", switch_drawings)
     steps.run("using a page", with_page(using))
     steps.run("beside a person", with_page(beside_a_person))
     steps.run("anywhere", with_page(anywhere))
