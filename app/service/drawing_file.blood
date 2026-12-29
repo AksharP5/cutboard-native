@@ -127,15 +127,16 @@ pub fn read_drawing(places: Places, path: str, recovers: bool = true) -> ReadDra
     }
     // A complete recovery copy also works when the file was only partly written.
     if recovers && !is_picture && read_journal(places, full) is .Some(journal) && journal.document != "" {
-        let parsed = try parse_drawing(full, journal.document)
-        if parsed is .Ok((kept, extras)) {
-            file.is_recovered = true
-            file.is_dirty = true
-            file.has_conflict = journal.disk != file.disk
-            file.disk = journal.disk.clone()
-            file.extras = move extras
-            return ReadDrawing { document: move kept, file: move file }
+        // Opening the older disk copy would let the next edit overwrite this recovery copy.
+        let (kept, extras) = parse_drawing(full, journal.document) catch {
+            why => fail failure(why.code, "Could not recover unsaved work from ${places.journal(full)}. ${why.message}")
         }
+        file.is_recovered = true
+        file.is_dirty = true
+        file.has_conflict = journal.disk != file.disk
+        file.disk = journal.disk.clone()
+        file.extras = move extras
+        return ReadDrawing { document: move kept, file: move file }
     }
     let .Ok(bytes) = move found else { return ReadDrawing { document: model.Document {}, file: move file } }
     // A zero-byte file can start a drawing, but it has no scene to import.
@@ -162,7 +163,10 @@ priv fn parse_drawing(path: str, bytes: [u8]) -> (model.Document, Vec<model.Extr
         render.BadSceneImage.NoScene => fail failure("NO_SCENE", "There is no drawing inside ${base_name(path)}. It is a picture like any other.")
         render.BadSceneImage.Broken => fail broken
     }
-    let loaded = model.read_file_contents(text, .Unpublished) catch { _ => fail broken }
+    let loaded = model.read_editable_file(text) catch {
+        model.UnsupportedElement {} => fail failure("INVALID_FILE", "${base_name(path)} contains an unsupported or damaged element. Opening it would lose part of the drawing.")
+        model.InvalidFile {} => fail broken
+    }
     match move loaded {
         .Scene(document) => {
             let extras = std.mem.take(mut document.extra)

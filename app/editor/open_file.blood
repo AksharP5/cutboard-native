@@ -24,7 +24,9 @@ pub fn read_drawing_file(file: File) -> model.Loaded fails { BadFile } {
         render.BadSceneImage.Broken => fail BadFile.Broken
     }
     if is_picture && mime != data.MIME_PNG && mime != data.MIME_SVG { fail BadFile.NoScene }
-    model.read_file_contents(text, .Unpublished) catch { _ => fail BadFile.Invalid }
+    // A blob without a file handle can be salvaged as upstream does. A named file can be overwritten.
+    if file.path.is_none() { return model.read_file_contents(text, .Unpublished) catch { _ => fail BadFile.Invalid } }
+    model.read_editable_file(text) catch { _ => fail BadFile.Invalid }
 }
 
 /// `LoadScene`: the file replaces the drawing, so asks first unless there is none.

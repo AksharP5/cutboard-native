@@ -133,6 +133,22 @@ describe.skipIf(!binary)("the program", () => {
     await expect(at.ask("inspect_file", { path })).rejects.toThrow("INVALID_FILE");
   });
 
+  test("editing or importing a drawing with an unsupported element leaves both files intact", async () => {
+    const at = await home();
+    const original = JSON.stringify({ type: "excalidraw", elements: [box("mine")] });
+    const other = join(at.directory, "other.excalidraw");
+    await writeFile(other, original);
+    for (const element of [{ ...box("next"), type: "futureWidget" }, { id: "incomplete" }, null, { ...box("bad"), link: {} }]) {
+      const input = JSON.stringify({ type: "excalidraw", elements: [box("first"), element] });
+      await writeFile(at.file, input);
+      await expect(at.ask("create_elements", { elements: [box("new")] })).rejects.toThrow("INVALID_FILE");
+      expect(await readFile(at.file, "utf8")).toBe(input);
+      const result = await at.run(["--file", other, "import_file", JSON.stringify({ path: at.file })]);
+      expect(result.stderr).toContain("INVALID_FILE");
+      expect(await readFile(other, "utf8")).toBe(original);
+    }
+  });
+
   test("discarding a recovered edit from the CLI leaves the original file untouched", async () => {
     const at = await home();
     const original = JSON.stringify({ type: "excalidraw", version: 2, elements: [box("saved")], appState: {}, files: {} });
