@@ -31,8 +31,12 @@ foreach ($type in @(@('.excalidraw', 'Cutboard.Drawing', 'Excalidraw drawing', '
     Set-Key "$classes\$id" $title
     Set-Key "$classes\$id\DefaultIcon" "$To\icon.ico"
     Set-Key "$classes\$id\shell\open\command" "`"$exe`" `"%1`""
-    Set-Key "$classes\$extension" $id
-    Set-Key "$classes\$extension" $mime 'Content Type'
+    # Windows merges machine and user registrations in HKEY_CLASSES_ROOT.
+    $current = Get-ItemProperty -LiteralPath "Registry::HKEY_CLASSES_ROOT\$extension" -ErrorAction SilentlyContinue
+    if (-not $current.'(default)') {
+        Set-Key "$classes\$extension" $id
+        if (-not $current.'Content Type') { Set-Key "$classes\$extension" $mime 'Content Type' }
+    }
     Set-Key "$classes\$extension\OpenWithProgids" '' $id
 }
 # Links to elements, and those of the libraries website.
@@ -46,15 +50,21 @@ $shortcut.WorkingDirectory = $To
 $shortcut.Description = 'Draw on a local Excalidraw whiteboard'
 $shortcut.Save()
 
+$entry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Cutboard'
+$previous = (Get-ItemProperty -LiteralPath $entry -ErrorAction SilentlyContinue).InstallLocation
 # Read and written unexpanded, so entries such as %USERPROFILE%\bin stay as they are.
 $environment = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
-$path = $environment.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
-if (($path -split ';') -notcontains $To) {
-    $environment.SetValue('Path', (($path.TrimEnd(';'), $To | Where-Object { $_ }) -join ';'), 'ExpandString')
+$original = $environment.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+$path = $original
+if ($previous -and $previous -ne $To) {
+    $path = ($path -split ';' | Where-Object { $_ -ne $previous }) -join ';'
 }
+if (($path -split ';') -notcontains $To) {
+    $path = ($path.TrimEnd(';'), $To | Where-Object { $_ }) -join ';'
+}
+if ($path -ne $original) { $environment.SetValue('Path', $path, 'ExpandString') }
 $environment.Close()
 
-$entry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Cutboard'
 Set-Key $entry 'Cutboard' 'DisplayName'
 Set-Key $entry (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion 'DisplayVersion'
 Set-Key $entry $exe 'DisplayIcon'
