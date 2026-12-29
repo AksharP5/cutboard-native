@@ -20,6 +20,14 @@ priv extern service MacHook {
     fn files() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64) -> ()>;
     @c_symbol("web_mac_capture")
     fn capture() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64, u64) -> ()>;
+    @c_symbol("web_mac_enters")
+    fn enters() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
+    @c_symbol("web_mac_leaves")
+    fn leaves() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
+    @c_symbol("web_mac_adjusted")
+    fn adjusted() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
+    @c_symbol("web_mac_left")
+    fn left() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
 }
 
 /// `RTLD_DEFAULT`
@@ -112,9 +120,16 @@ fn Overlay.mac_start(mut o: Overlay, data: str) -> Option<str> needs { Native, L
         (c"webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:", c"@@:@@@@", MacHook.new_window().raw())
         (c"webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:", c"v@:@@@@?", MacHook.files().raw())
         (c"webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:", c"v@:@@@q@?", MacHook.capture().raw())
+        (c"pageEnters:", c"v@:@", MacHook.enters().raw())
+        (c"pageLeaves:", c"v@:@", MacHook.leaves().raw())
+        (c"screenAdjusted:", c"v@:@", MacHook.adjusted().raw())
+        (c"pageLeft:", c"v@:@", MacHook.left().raw())
     ])
     o.delegate = send(delegate, c"new")
     write_word(post_place(o.delegate), o.post)
+    observe(o.delegate, c"pageEnters:", "NSWindowWillEnterFullScreenNotification")
+    observe(o.delegate, c"pageLeaves:", "NSWindowWillExitFullScreenNotification")
+    observe(o.delegate, c"pageLeft:", "NSWindowDidExitFullScreenNotification")
     o.world = send(send(class_called(c"WKContentWorld"), c"worldWithName:", ns_string("canvas")), c"retain")
 
     let content = send(config, c"userContentController")
@@ -129,6 +144,12 @@ fn Overlay.mac_start(mut o: Overlay, data: str) -> Option<str> needs { Native, L
     o.maker = config
     let _ = mac(c"objc_autoreleasePoolPop", pool)
     .None
+}
+
+priv fn notifications() -> u64 needs { Native, Library, std.Unsafe } { send(class_called(c"NSNotificationCenter"), c"defaultCenter") }
+
+priv fn observe(delegate: u64, selector: std.ffi.CStr, name: str) needs { Native, Library, std.Unsafe } {
+    let _ = send(notifications(), c"addObserver:selector:name:object:", delegate, mac(c"sel_registerName", selector.as_ptr()), ns_string(name), 0)
 }
 
 fn Overlay.mac_open(mut o: Overlay, page: u32) needs { Native, Library, MacHook, std.Unsafe } {
@@ -330,4 +351,65 @@ priv fn on_mac_files(_this: u64, _selector: u64, _view: u64, _parameters: u64, _
 priv fn on_mac_capture(_this: u64, _selector: u64, _view: u64, _origin: u64, _frame: u64, _kind: u64, block: u64) {
     if !(std.os.target() is .MacOs) { return }
     provide { std.Unsafe } { provide { Native, Library } { answer(block, 2) } }
+}
+
+/// The window behind a page that has a screen of its own, or 0 when `notice` is about the window itself.
+priv fn window_behind(post: u64, notice: u64) -> u64 needs { Native, Library, std.Unsafe } {
+    let window = std.hot.try_with_box_mut<Post, u64>(post) { p => p.window } ?? 0
+    if send(notice, c"object") == window { 0 } else { window }
+}
+
+/// Exchanges the saved frame and gives back the one before.
+priv fn save_place(post: u64, place: u64) -> u64 { std.hot.try_with_box_mut<Post, u64>(post) { p => std.mem.replace(mut p.place, place) } ?? 0 }
+
+/// When a page takes or leaves the screen, AppKit moves the window behind it to where it remembers it from,
+/// which can be where it opened. So the window's place is saved first.
+@c_fn("web_mac_enters")
+priv fn on_mac_enters(this: u64, _selector: u64, notice: u64) {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.Unsafe } {
+        provide { Native, Library } {
+            let window = window_behind(post_of(this), notice)
+            if window == 0 { return }
+            let _ = send(save_place(post_of(this), send(send(window, c"stringWithSavedFrame"), c"retain")), c"release")
+        }
+    }
+}
+
+@c_fn("web_mac_leaves")
+priv fn on_mac_leaves(this: u64, _selector: u64, notice: u64) {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.Unsafe } {
+        provide { Native, Library } {
+            if window_behind(post_of(this), notice) != 0 { observe(this, c"screenAdjusted:", SCREEN_CHANGED) }
+        }
+    }
+}
+
+priv const SCREEN_CHANGED: str = "NSApplicationDidChangeScreenParametersNotification"
+
+/// AppKit has just moved the window, and the page still covers most of it.
+@c_fn("web_mac_adjusted")
+priv fn on_mac_adjusted(this: u64, _selector: u64, _notice: u64) {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.Unsafe } { provide { Native, Library } { put_back(post_of(this)) } }
+}
+
+@c_fn("web_mac_left")
+priv fn on_mac_left(this: u64, _selector: u64, notice: u64) {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.Unsafe } {
+        provide { Native, Library } {
+            if window_behind(post_of(this), notice) == 0 { return }
+            let _ = send(notifications(), c"removeObserver:name:object:", this, ns_string(SCREEN_CHANGED), 0)
+            put_back(post_of(this))
+            let _ = send(save_place(post_of(this), 0), c"release")
+        }
+    }
+}
+
+/// Moving the window calls back at once, so the box must not be in use then.
+priv fn put_back(post: u64) needs { Native, Library, std.Unsafe } {
+    let (window, place) = std.hot.try_with_box_mut<Post, (u64, u64)>(post) { p => (p.window, p.place) } ?? (0, 0)
+    if place != 0 { let _ = send(window, c"setFrameFromString:", place) }
 }
