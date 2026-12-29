@@ -161,7 +161,8 @@ def press_rectangle(window):
     """Ask System Events to press the accessible tool, without sending mouse or key input."""
     script(f'''tell application "System Events" to tell (first process whose unix id is {window.pid})
         repeat 50 times
-            repeat with el in (entire contents of window 1)
+            set controls to get entire contents of window 1
+            repeat with el in controls
                 if name of el is "Rectangle" or description of el is "Rectangle" then
                     perform action "AXPress" of el
                     return
