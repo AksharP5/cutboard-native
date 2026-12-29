@@ -1,0 +1,103 @@
+/// AccessKit addresses a selection by text run and grapheme. The editor uses UTF-8 byte offsets.
+namespace access
+
+priv const SET_TEXT_SELECTION: u8 = 18
+priv const TEXT_RUN: u8 = 1
+priv const MULTILINE: u8 = 31
+
+priv struct Run {
+    id: u64
+    from: u64
+    continuation: bool
+    lengths: Vec<u8>
+}
+
+priv fn Run.character(r: Run, byte: u64) -> u64 {
+    let at = r.from
+    for i in 0..r.lengths.len() {
+        if at >= byte { return i }
+        at += r.lengths[i].to_u64()
+    }
+    r.lengths.len()
+}
+
+priv fn Run.byte(r: Run, character: u64) -> Option<u64> {
+    if character > r.lengths.len() { return .None }
+    let byte = r.from
+    for n in r.lengths[..character] { byte += n.to_u64() }
+    .Some(byte)
+}
+
+priv fn position(runs: [Run], byte: u64, ends_line: bool) -> (u64, u64) {
+    let i = runs.len() - 1
+    while i > 0 && (runs[i].from > byte || ends_line && runs[i].from == byte) { i -= 1 }
+    (runs[i].id, runs[i].character(byte))
+}
+
+priv fn split(item: widget.Access, text: widget.TextAccess) -> Vec<Run> {
+    let value = item.value
+    let first = std.hash.wyhash("TextRun", item.id)
+    let runs: Vec<Run> = []
+    let at: u64 = 0
+    for line in 0..std.num.max(1u64, text.lines.len()) {
+        let end = if line + 1 < text.lines.len() { text.lines[line + 1] } else { value.len() }
+        let beginning = at
+        loop {
+            let from = at
+            let lengths: Vec<u8> = []
+            // Both a character's byte length and a word's start within a run have to fit in a byte.
+            while at < end && lengths.len() < 256 {
+                let next = std.text.next_grapheme(value, at)
+                if next - at > 255 {
+                    next = at + 255
+                    while value.byte(next) & 0xc0 == 0x80 { next -= 1 }
+                }
+                lengths.push((next - at).to_u8())
+                at = next
+            }
+            runs.push(Run { id: first.wrapping_add(runs.len()), from, continuation: from > beginning, lengths: move lengths })
+            if at >= end { break }
+        }
+    }
+    runs
+}
+
+priv fn add_text(api: Api, tree: u64, node: u64, item: widget.Access, text: widget.TextAccess) needs { Kit } {
+    let runs = split(item, text)
+    let word: u64 = 0
+    for i in 0..runs.len() {
+        let r = runs[i]
+        let end = if i + 1 < runs.len() { runs[i + 1].from } else { item.value.len() }
+        let run = Kit.new_node(api.new_node, TEXT_RUN)
+        Kit.related(api.push_child, node, r.id)
+        Kit.text(api.value, run, item.value[r.from..end])
+        if !r.lengths.is_empty() { Kit.lengths(api.lengths, run, r.lengths.len(), r.lengths) }
+        let words: Vec<u8> = []
+        let byte = r.from
+        for at in 0..r.lengths.len() {
+            if word < text.words.len() && text.words[word] == byte { words.push(at.to_u8()) }
+            byte += r.lengths[at].to_u64()
+            while word < text.words.len() && text.words[word] < byte { word += 1 }
+        }
+        if !words.is_empty() { Kit.lengths(api.words, run, words.len(), words) }
+        if r.continuation { Kit.related(api.previous, run, runs[i - 1].id) }
+        if i + 1 < runs.len() && runs[i + 1].continuation { Kit.related(api.next, run, runs[i + 1].id) }
+        Kit.push_node(api.push_node, tree, r.id, run)
+    }
+    if text.readonly { Kit.mark(api.readonly, node) }
+    if !item.is_disabled { Kit.add_action(api.action, node, SET_TEXT_SELECTION) }
+    let (anchor, start) = position(runs, text.anchor, text.ends_line && text.anchor == text.head)
+    let (focus, end) = position(runs, text.head, text.ends_line)
+    Kit.selection(api.selection, node, Selection { anchor, start, focus, end })
+}
+
+priv fn selection(nodes: [widget.Access], request: [u64]) -> Option<widget.TextSelection> {
+    // accesskit_opt_action_data at byte 32. Tag 7 carries two accesskit_text_positions.
+    if request[4] & 255 == 0 || request[5] & 0xffff_ffff != 7 { return .None }
+    let item = nodes[nodes.find_index({ n => n.id == request[3] && !n.is_disabled })?]
+    let .Some(text) = item.text else { return .None }
+    let runs = split(item, text)
+    let anchor = runs[runs.find_index({ r => r.id == request[6] })?].byte(request[7])?
+    let head = runs[runs.find_index({ r => r.id == request[8] })?].byte(request[9])?
+    .Some(widget.TextSelection { id: item.id, value: item.value.clone(), anchor, head })
+}

@@ -275,3 +275,26 @@ priv fn follow_caret_from_under_panels(mut e: Editor) {
         return
     }
 }
+
+/// The text area is a temporary part of the window while its element is being edited.
+pub fn Editor.accessible_text(e: Editor, name: str) -> Option<widget.Access> {
+    if !e.text_editor.is_open { return .None }
+    let b = e.text_editor.box
+    let bounds = geo.Bounds.of_points([e.on_canvas(geo.point_rotate_rads(p, b.center(), b.angle)) for p in [
+        geo.pt(b.x, b.y), geo.pt(b.x + b.width, b.y), geo.pt(b.x, b.y + b.height), geo.pt(b.x + b.width, b.y + b.height)
+    ]])
+    let item = widget.Access {
+        id: std.hash.wyhash(e.text_editor.id, e.text_editor.session)
+        role: .TextField, name: name.clone(), value: ""
+        bounds: bounds.translate(e.state.offset_left, e.state.offset_top)
+        parent: .None, is_focused: true, is_disabled: false, can_focus: false, can_press: false
+        checked: .None, is_mixed: false, expanded: .None
+    }
+    e.text_editor.field.describe_text(mut item)
+    .Some(move item)
+}
+
+pub fn Editor.select_edited_text(mut e: Editor, s: widget.TextSelection) {
+    if !e.text_editor.is_open || s.id != std.hash.wyhash(e.text_editor.id, e.text_editor.session) { return }
+    if e.text_editor.field.apply_selection(s) { caret_moved(mut e) }
+}
