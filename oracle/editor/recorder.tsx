@@ -5,6 +5,7 @@
 import { boxOf, HEIGHT, WIDTH } from "./screen";
 
 import React from "react";
+import { flushSync } from "react-dom";
 import { vi } from "vitest";
 import { MIME_TYPES, reseed, setDateTimeForTests } from "@excalidraw/common";
 import { getLineWidth, hitElementItself, isElementLink, newElement, newElementWith, originalContainerCache, resetOriginalContainerCache, syncInvalidIndices } from "@excalidraw/element";
@@ -340,7 +341,17 @@ export class Recorder {
       if (device === "touch") events.push(() => { fireEvent.touchMove(canvas, { touches: this.touches(touch), changedTouches: [touch] }); });
     }
     if (phase === "up") {
-      events.push(() => { fireEvent.pointerUp(canvas, event); });
+      events.push(() => {
+        if (button !== 2 || !h.state.viewModeEnabled) {
+          fireEvent.pointerUp(canvas, event);
+          return;
+        }
+        // In Chromium the canvas clears the selection before the window opens the right-click menu.
+        const commit = () => flushSync(() => {});
+        document.addEventListener("pointerup", commit);
+        try { fireEvent.pointerUp(canvas, event); }
+        finally { document.removeEventListener("pointerup", commit); }
+      });
       if (device === "touch") {
         events.push(() => {
           this.fingers.delete(id);

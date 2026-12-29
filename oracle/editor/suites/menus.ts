@@ -79,6 +79,15 @@ const menus: Case[] = [
     await rightClick(r, 1100, 700);
     await r.setState({ contextMenu: null });
     await rightClick(r, 640, 240);
+    await r.press("Escape");
+    await r.press("r", { mods: "alt" });
+    await r.press("Delete");
+  } },
+  { name: "view mode opens the canvas menu between selected group members", setup: () => ({ elements: grouped() }), script: async r => {
+    await r.action("viewMode");
+    await rightClick(r, 240, 240);
+    await r.setState({ contextMenu: null });
+    await rightClick(r, 350, 240);
   } },
   { name: "menu of an empty canvas", script: async r => { await rightClick(r, 600, 400); } },
   { name: "canvas menu after deleting the last element and undoing", setup: () => ({
