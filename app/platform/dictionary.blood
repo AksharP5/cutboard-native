@@ -1,0 +1,90 @@
+/// Chromium uses ICU's word break iterator (ubrk.h) for writing systems that need a dictionary.
+namespace platform
+
+/// ICU entry points. The library is optional and resolves only from system directories on Windows.
+pub shareable extern service Icu {
+    fn load_object(name: std.ffi.CStr) -> u64 = "SDL_LoadObject";
+    fn load_function(library: u64, name: std.ffi.CStr) -> u64 = "SDL_LoadFunction";
+    fn unload_object(library: u64) = "SDL_UnloadObject";
+    @target(os: "windows")
+    fn win_library(name: std.ffi.CStr, file: u64, flags: u32) -> u64 = "LoadLibraryExA";
+    @target(os: "windows")
+    fn win_find(library: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress";
+    @target(os: "windows")
+    fn win_unload(library: u64) -> i32 = "FreeLibrary";
+    @indirect fn open_breaks(at: u64, kind: i32, locale: std.ffi.CStr, @ptr text: [u16], length: i32, @ptr mut status: [i32]) -> u64;
+    @indirect fn next_break(at: u64, iterator: u64) -> i32;
+    @indirect fn close_breaks(at: u64, iterator: u64);
+}
+
+/// Opened on the first word gesture in a script that needs it. Linux libraries version both their file and their symbols.
+pub struct Dictionary {
+    priv tried: bool = false
+    priv library: u64 = 0
+    priv open: u64 = 0
+    priv next: u64 = 0
+    priv close_iterator: u64 = 0
+}
+
+/// A window starts without a dictionary.
+pub fn Dictionary.new() -> Dictionary { Dictionary {} }
+
+priv fn symbol(library: u64, name: str) -> u64 needs { Icu } {
+    provide { std.mem.Arena } {
+        let sym = std.ffi.CStr.from_str(name) ?? c""
+        if std.os.target() is .Windows { Icu.win_find(library, sym) } else { Icu.load_function(library, sym) }
+    }
+}
+
+priv fn Dictionary.load(mut d: Dictionary) needs { Icu } {
+    d.tried = true
+    let suffix = ""
+    match std.os.target() {
+        // LOAD_LIBRARY_SEARCH_SYSTEM32.
+        .Windows => { d.library = Icu.win_library(c"icu.dll", 0, 0x800) }
+        .MacOs => { d.library = Icu.load_object(c"/usr/lib/libicucore.A.dylib") }
+        .Linux => {
+            for back in 0..21 {
+                let major = 84 - back
+                d.library = provide { std.mem.Arena } { Icu.load_object(std.ffi.CStr.from_str("libicuuc.so.$major") ?? c"") }
+                if d.library != 0 { suffix = "_$major"; break }
+            }
+        }
+        _ => {}
+    }
+    if d.library == 0 { return }
+    d.open = symbol(d.library, "ubrk_open$suffix")
+    d.next = symbol(d.library, "ubrk_next$suffix")
+    d.close_iterator = symbol(d.library, "ubrk_close$suffix")
+}
+
+/// Release the system library when the window closes.
+pub fn Dictionary.close(move d: Dictionary) needs { Icu } {
+    if d.library == 0 { return }
+    if std.os.target() is .Windows { let _ = Icu.win_unload(d.library) } else { Icu.unload_object(d.library) }
+}
+
+/// Word ends in bytes, or none when the system has no dictionary.
+pub fn Dictionary.ends(mut d: Dictionary, text: str) -> Vec<u64> needs { Icu } {
+    if !d.tried { d.load() }
+    if d.open == 0 || d.next == 0 || d.close_iterator == 0 || text.len() > 0x7fff_ffff { return [] }
+    let units = std.utf16.utf8_to_utf16(text)
+    let status: Vec<i32> = [0]
+    let iter = Icu.open_breaks(d.open, 1, c"root", units, units.len().to_i32(), mut status)
+    if iter == 0 { return [] }
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    let offset: u64 = 0
+    let next = Icu.next_break(d.next, iter)
+    while next > 0 && next.to_u64() <= units.len() && next.to_u64() > offset {
+        while offset < next.to_u64() {
+            let c = text.decode_char(at)
+            at += c.len
+            offset += if c.c > 0xffff { 2 } else { 1 }
+        }
+        out.push(at)
+        next = Icu.next_break(d.next, iter)
+    }
+    Icu.close_breaks(d.close_iterator, iter)
+    out
+}

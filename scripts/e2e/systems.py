@@ -272,6 +272,24 @@ def clipboard(start, folder):
     assert copied.startswith(b"\x89PNG"), copied[:20]
 
 
+def word_selection(start, folder):
+    """Select and copy the final word of a Chinese phrase with no spaces."""
+    words = json.loads((Path(__file__).resolve().parents[2] / "app/cutboard/fixtures/dictionary.json").read_text("utf-8"))[0]
+    phrase = "".join(words)
+    a = start()
+    h = a.hands
+    a.click(500, 540)
+    h.key("t")
+    a.click(400, 300)
+    system.copy("text", phrase)
+    h.key("cmd+v")
+    wait_for(lambda: any(e.get("text") == phrase for e in a.elements()), "Chinese text")
+    h.key("shift+alt+Left" if sys.platform == "darwin" else "shift+ctrl+Left")
+    h.key("cmd+c")
+    wait_for(lambda: system.copied("text") == words[-1], "last word on the clipboard")
+    a.shot("word-selection")
+
+
 def keeps_work(start, folder):
     """Closing asks about unsaved work, and the work of a program that was killed comes back."""
     path = write(folder / "work.excalidraw", box("a"))
@@ -464,7 +482,7 @@ def main():
     parser.add_argument("--only", help="part of the name of the steps to run")
     options, failed = parser.parse_args(), []
     options.shots.mkdir(parents=True, exist_ok=True)
-    for do in (draws, accessibility, clipboard, keeps_work, agents, web_page, looks, file_manager):
+    for do in (draws, accessibility, clipboard, word_selection, keeps_work, agents, web_page, looks, file_manager):
         if options.only and options.only not in do.__name__:
             continue
         # The usual folder of a Mac has a name so long that no socket fits in it.

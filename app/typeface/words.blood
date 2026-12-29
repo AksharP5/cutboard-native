@@ -8,31 +8,77 @@ pub fn next_grapheme(text: str, offset: u64) -> u64 { if offset >= text.len() { 
 /// The start of the user-perceived character before `offset`, or 0.
 pub fn previous_grapheme(text: str, offset: u64) -> u64 { if offset == 0 { 0 } else { std.text.prev_grapheme(text, offset) } }
 
+/// The system dictionary supplies boundaries for runs that the Unicode properties cannot divide.
+pub struct WordBreaks {
+    priv text: str = ""
+    priv ends: Vec<u64> = []
+}
+
+/// Unicode word breaks until the first lookup.
+pub fn WordBreaks.new() -> WordBreaks { WordBreaks {} }
+
+/// Look up a field only on a word gesture and reuse the answer while its contents stay the same.
+pub fn WordBreaks.prepare(mut b: WordBreaks, text: str, split: str -> Vec<u64>) {
+    if b.text == text { return }
+    b.ends.clear()
+    b.text = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let c = char_from(text, at)
+        if is_unspaced(c) && props(c).script() != SCRIPT_HANG {
+            b.ends = split(text)
+            b.text = text.clone()
+            return
+        }
+        at += char_len(c)
+    }
+}
+
+priv fn WordBreaks.for_text(b: WordBreaks, text: str) -> [u64] from { b } {
+    if b.text == text { b.ends } else { b.ends[0..0] }
+}
+
+/// Use a dictionary break when the word starts in a dictionary script or continues into one, as in "27ภาษา".
+priv fn chromium_break(text: str, start: u64, ends: [u64]) -> u64 requires start < text.len() {
+    if ends.is_empty() { return word_break(text, start, true) }
+    let simple = if is_unspaced(char_from(text, start)) { start } else { word_break(text, start, true) }
+    if simple >= text.len() || !is_unspaced(char_from(text, simple)) { return simple }
+    let lo: u64 = 0
+    let hi = ends.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if ends[mid] <= start { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < ends.len() && ends[lo] > simple { return ends[lo] }
+    if simple > start { simple } else { word_break(text, start, true) }
+}
+
 /// Where ctrl+right goes from `offset`: the end of the word there or after it, and with `to_start`, as on Windows, on
 /// to the start of the next. A run of punctuation or symbols counts as one word.
-pub fn next_word(text: str, offset: u64, to_start: bool) -> u64 {
+pub fn next_word(text: str, offset: u64, to_start: bool, words: WordBreaks = WordBreaks {}) -> u64 {
     let at = std.num.min(offset, text.len())
-    if next_word_in_line(text, at, to_start) is .Some(found) { return found }
+    if next_word_in_line(text, at, to_start, words) is .Some(found) { return found }
     // From the end of a line to the next, or into it when it starts with a space.
     while line_end(text, at) < text.len() {
         at = line_end(text, at) + 1
         let end = line_end(text, at)
         if at == end { return at }
         if stops_words(char_from(text, at)) { return if to_start { skip_spaces(text, at, end) } else { at } }
-        if next_word_in_line(text, at, to_start) is .Some(found) { return found }
+        if next_word_in_line(text, at, to_start, words) is .Some(found) { return found }
     }
     text.len()
 }
 
-priv fn next_word_in_line(text: str, offset: u64, to_start: bool) -> Option<u64> {
+priv fn next_word_in_line(text: str, offset: u64, to_start: bool, words: WordBreaks) -> Option<u64> {
     let end = line_end(text, offset)
     if offset == end { return .None }
     let runner = line_start(text, offset)
     // With `to_start`, where punctuation after a space begins.
     let mark: Option<u64> = .None
     let last = char_from(text, offset)
+    let ends = words.for_text(text)
     while runner < end {
-        runner = word_break(text, runner, true)
+        runner = chromium_break(text, runner, ends)
         if runner <= offset { continue }
         last = char_from(text, previous_char(text, runner))
         if runner == end { break }
@@ -65,14 +111,15 @@ priv fn skip_spaces(text: str, offset: u64, end: u64) -> u64 {
 
 /// Where ctrl+left goes from `offset`: the start of the word there or before it, or from the start of a line to the end
 /// of the one above.
-pub fn previous_word(text: str, offset: u64) -> u64 {
+pub fn previous_word(text: str, offset: u64, words: WordBreaks = WordBreaks {}) -> u64 {
     let at = std.num.min(offset, text.len())
     let start = line_start(text, at)
     if start == at { return if at == 0 { 0 } else { at - 1 } }
     let breaks: Vec<u64> = []
+    let ends = words.for_text(text)
     while start < at {
         breaks.push(start)
-        start = word_break(text, start, true)
+        start = chromium_break(text, start, ends)
     }
     let mark: Option<u64> = .None
     for i in 0..breaks.len() {
@@ -91,12 +138,13 @@ pub fn previous_word(text: str, offset: u64) -> u64 {
 
 /// What a double click at `offset` selects: the word there, the run of spaces, or one mark. At the end of a line it is
 /// the last word of the line.
-pub fn word_at(text: str, offset: u64) -> (u64, u64) {
+pub fn word_at(text: str, offset: u64, words: WordBreaks = WordBreaks {}) -> (u64, u64) {
     let start = line_start(text, std.num.min(offset, text.len()))
     let end = start
+    let ends = words.for_text(text)
     while end < text.len() && text.byte(end) != '\n' {
         start = end
-        end = word_break(text, start, true)
+        end = chromium_break(text, start, ends)
         if end > offset { break }
     }
     (start, end)
@@ -141,7 +189,7 @@ priv fn is_mark_or_symbol(c: u32) -> bool {
     c >= 0x10000 || kind == GC_PUNCTUATION || kind == GC_SYMBOL
 }
 
-/// Scripts written without spaces, whose words only a dictionary could tell apart. A run of one counts as a word.
+/// Scripts written without spaces, whose words only a dictionary could tell apart. Without a dictionary a run of one counts as a word.
 priv fn is_unspaced(c: u32) -> bool {
     if c < 0xE00 { return false }
     match props(c).script() {
@@ -155,6 +203,8 @@ priv fn tailored(c: u32, kind: u32) -> u32 {
     match c {
         '.' | 0xFF0E => WB_MIDNUM
         ':' | 0xFE55 | 0xFF1A => WB_OTHER
+        // The Japanese iteration mark starts a new word after a number or an underscore.
+        0x3005 => WB_OTHER
         _ => if c >= 0xAC00 && c <= 0xD7A3 { WB_OTHER } else { kind }
     }
 }
