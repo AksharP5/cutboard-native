@@ -104,7 +104,7 @@ cutboard --file plan.excalidraw embed_browser '{"id":"ID","operation":"screensho
 - `scroll` turns the wheel, `restart` loads the page again, and `fullscreen` shows it to you on the whole window.
 - When a page opens a list, a file field, a colour field or a download, the answer says so in `asks`, and `choose` answers it: `{"index":2}`, `{"paths":["notes.txt"]}`, `{"color":"#ff8800"}` or `{"path":"report.csv"}`.
 - A link that wants a new window opens nothing. It comes back in `links`.
-- `set_active_embed` hands a page to you, as your own click on its middle does. `browser_audio` makes all pages silent or not.
+- `set_active_embed` hands a page to you, as your own click on its middle does. `browser_audio` mutes or unmutes all pages. On Linux, `playing` lists the IDs of pages playing audio, even while muted.
 
 On macOS and Windows an agent can only `inspect`, `restart` and show a page `fullscreen`.
 
