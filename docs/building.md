@@ -133,4 +133,4 @@ python scripts/e2e/systems.py PROGRAM --shots shots [--only NAME]
 | `looks` | A long stroke of the pen, dark mode, the sidebar, and a picture saved from the export dialog |
 | `file_manager` | Drawings and a library opened as the Explorer and the Finder do, with the program closed and open. On macOS also the menu bar and Cmd+Q. The program has to be installed |
 
-It takes over the mouse, the keyboard and the clipboard, so run it only on a computer that nobody is using. CI runs it on its Windows and macOS runners after each build and keeps the screenshots for a week.
+It takes over the mouse, the keyboard and the clipboard, so run it only on a computer that nobody is using. CI runs it on its Windows and macOS runners after each build and keeps the screenshots for a week. For a step that failed, it also keeps the events that reached the program and the drawings.
