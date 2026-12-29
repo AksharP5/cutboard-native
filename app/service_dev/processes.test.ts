@@ -467,6 +467,16 @@ sleep 60 & wait
     expect((await long.ask("ping")).result.enginePid).toBe(host.enginePid);
   }, 60_000);
 
+  test("a long data folder still lets commands reach the open drawing", async () => {
+    const at = await home();
+    at.env.CUTBOARD_HOME = join(at.directory, "project-".repeat(16));
+    await mkdir(at.env.CUTBOARD_HOME);
+    const host = await serve(at);
+    await at.ask("create_elements", { elements: [box("a")] }, "--no-start");
+    expect((await at.ask("ping", {}, "--no-start")).enginePid).toBe(host.enginePid);
+    expect(await at.live()).toEqual(["a"]);
+  }, 20_000);
+
   test("ending the process saves the drawing and leaves no socket; a killed one is replaced", async () => {
     const at = await home();
     const host = await serve(at);
