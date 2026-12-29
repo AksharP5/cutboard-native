@@ -45,12 +45,14 @@ $('pick').onchange = async e => say('upload', await Promise.all(
   [...e.target.files].map(async f => [f.name, await f.text()])
 ))
 $('w').onmouseenter = e => say('hover', 1)
+$('a').onmouseenter = e => say('over-link', 1)
 $('s').onscroll = e => say('scroll', $('s').scrollTop)
 $('f').onclick = e => document.documentElement.requestFullscreen()
 document.onfullscreenchange = e => { say('fullscreen', !!document.fullscreenElement); document.body.style.background = document.fullscreenElement ? '#ffd43b' : '' }
 onkeydown = e => say('key', [e.ctrlKey, e.shiftKey, e.key, e.code])
 onmousedown = e => say('down', [e.button, Math.round(e.clientX), Math.round(e.clientY), e.detail])
 onmouseup = e => say('up', [e.button, Math.round(e.clientX), Math.round(e.clientY)])
+oncontextmenu = e => say('context', e.isTrusted)
 onblur = e => say('blur', 1)
 onfocus = e => say('focus', 1)
 oncopy = e => say('copy', String(getSelection()))
@@ -152,6 +154,16 @@ def try_page(desk, site, shots):
     hands.type("next")
     site.wait("second", "next")
 
+    # Type immediately after each press. A late acknowledgement of the previous press
+    # must not send the first letter to the field we just left.
+    for name, y, text in (("input", 35, "one"), ("second", 275, "two"), ("input", 35, "three"), ("second", 275, "four")):
+        hands.move(*at(100, y))
+        hands.button(True)
+        hands.button(False)
+        hands.key("ctrl+a", pause=0)
+        hands.type(text)
+        site.wait(name, text)
+
     # Compare the swatch on the system palette with both the page's value and its pixels.
     hands.click(*at(310, 220))
     picker = lambda: next((w["rect"] for w in desk.windows() if w["name"] == "Cutboard" and w["focused"]), None)
@@ -204,9 +216,11 @@ def try_page(desk, site, shots):
     site.wait("select", "Three")
 
     hands.click(*at(100, 200), button=RIGHT)
-    time.sleep(0.4)
+    site.wait("context", True)
     desk.shot(shots / "menu.png")
 
+    hands.move(*at(310, 35))
+    site.wait("over-link")
     hands.click(*at(310, 35))
     logged(f"Request.OpenUrl {{ 0: {site.address}/other }}")
     assert "/other" not in site.asked, "a link left the page"
