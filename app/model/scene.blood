@@ -7,6 +7,7 @@ pub struct Scene {
     pub elements: Vec<Element> = []
     priv by_id: Map<str, u64> = Map.new()
     priv frame_positions: Vec<u64> = []
+    priv embed_positions: Vec<u64> = []
     /// Bumped on every change (`sceneNonce`); renderers and caches key off it.
     pub nonce: u64 = 0
     /// Bumped when the set or order of elements changes, or which of them are deleted or in a frame.
@@ -24,17 +25,21 @@ pub fn Scene.new(move elements: Vec<Element>) -> Scene {
     scene
 }
 
-/// Call after inserting, removing or reordering `elements` directly.
+/// Call after inserting, removing, reordering or changing the type of `elements` directly.
 pub fn Scene.reindex(mut s: Scene) {
     s.by_id.clear()
     s.frame_positions.clear()
-    for i in 0..s.elements.len() {
-        s.by_id.insert(s.elements[i].id.clone(), i)
-        if s.elements[i].is_frame_like() { s.frame_positions.push(i) }
-    }
+    s.embed_positions.clear()
+    for i in 0..s.elements.len() { s.index_element(i) }
     s.indices_synced = false
     s.nonce += 1
     s.structure += 1
+}
+
+priv fn Scene.index_element(mut s: Scene, i: u64) {
+    s.by_id.insert(s.elements[i].id.clone(), i)
+    if s.elements[i].is_frame_like() { s.frame_positions.push(i) }
+    if s.elements[i].is_iframe_like() { s.embed_positions.push(i) }
 }
 
 /// `getElementIndex`.
@@ -58,9 +63,8 @@ pub fn Scene.get(s: Scene, id: str) -> Option<view Element> {
 
 /// Appends an element exactly as it is. `Scene.insert_element` also gives it an index.
 pub fn Scene.push(mut s: Scene, move e: Element) {
-    s.by_id.insert(e.id.clone(), s.elements.len())
-    if e.is_frame_like() { s.frame_positions.push(s.elements.len()) }
     s.elements.push(move e)
+    s.index_element(s.elements.len() - 1)
     s.indices_synced = false
     s.nonce += 1
     s.structure += 1
@@ -140,6 +144,9 @@ pub fn Scene.trigger_restructure(mut s: Scene) {
 
 /// `getFramesIncludingDeleted`, as positions.
 pub fn Scene.frames(s: Scene) -> [u64] { s.frame_positions.view_of() }
+
+/// Embeddables and iframes in drawing order, including deleted ones.
+pub fn Scene.embeds(s: Scene) -> [u64] { s.embed_positions.view_of() }
 
 /// `getNonDeletedFramesLikes`, as positions.
 pub fn Scene.get_non_deleted_frames_likes(s: Scene) -> Vec<u64> {
