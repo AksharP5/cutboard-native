@@ -86,12 +86,19 @@ def exercise():
     canvas = wait_for(focused_text, "canvas text")
     input_event("type", "one")
     input_event("key", "Return")
-    input_event("type", "two")
-    wait_for(lambda: canvas.getText(0, -1) == "one\ntwo", "multiline text")
+    input_event("type", "second word")
+    wait_for(lambda: canvas.getText(0, -1) == "one\nsecond word", "multiline text")
+    x, y, width, height = canvas.getCharacterExtents(11, spi.DESKTOP_COORDS)
+    assert width > 0 and y >= canvas.getCharacterExtents(1, spi.DESKTOP_COORDS)[1] + height
+    left = x + width // 4
+    middle = y + height // 2
+    assert canvas.getOffsetAtPoint(left, middle, spi.DESKTOP_COORDS) == 11
+    input_event("mousemove", str(left), str(middle), "click", "1")
+    wait_for(lambda: canvas.caretOffset == 11, "click the letter w in its reported position")
     assert canvas.setCaretOffset(4)
     wait_for(lambda: canvas.caretOffset == 4, "AT-SPI caret at the start of the second line")
-    input_event("type", "line ")
-    wait_for(lambda: canvas.getText(0, -1) == "one\nline two", "insert at the AT-SPI caret")
+    input_event("type", "the ")
+    wait_for(lambda: canvas.getText(0, -1) == "one\nthe second word", "insert at the AT-SPI caret")
     print("AT-SPI read and selected text in Search and moved the caret in a drawing")
 
 

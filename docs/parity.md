@@ -21,7 +21,7 @@ Cutboard is a port of Excalidraw at the commit pinned in `upstream/excalidraw` (
 ## Not checked yet
 
 - Windows and macOS have had much less use than Linux: see [Windows and macOS](#windows-and-macos).
-- The desktop tests use AT-SPI, Windows UI Automation and macOS Accessibility directly. They cover controls and selected text. Linux also checks moving the caret and replacing a selection through AT-SPI. Spoken output and navigation with a screen reader still need hands-on checks. The canvas exposes the label being edited. Other shapes and individual character bounds are missing.
+- The desktop tests use AT-SPI, Windows UI Automation and macOS Accessibility directly. They cover controls and selected text. Linux also checks moving the caret, replacing a selection and clicking a character at its reported position through AT-SPI. Spoken output and navigation with a screen reader still need hands-on checks. The canvas exposes the label being edited. Other shapes are missing.
 - Real pens, tablets and touchscreens. Their input is tested with recorded events only.
 
 ## Windows and macOS
