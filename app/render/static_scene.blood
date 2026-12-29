@@ -268,9 +268,21 @@ priv fn StaticScene.refresh_look(mut s: StaticScene, state: model.AppState, inpu
 
 fn is_element(id: Option<str>, e: model.Element) -> bool { if id is .Some(x) { x == e.id } else { false } }
 
+priv fn boxes_key(scene: model.Scene) -> (u64, u64, u64, u32) {
+    let n = scene.elements.len()
+    (scene.nonce, scene.structure, n, if n > 0 { scene.elements[n - 1].version_nonce } else { 0u32 })
+}
+
+/// Test the camera-independent inputs to the last sharp picture before stretching it.
+fn StaticScene.can_preview(mut s: StaticScene, scene: model.Scene, state: model.AppState, input: SceneInput, images: ImageCache) -> bool {
+    if s.settings_key.is_none() || s.boxes_key != .Some(boxes_key(scene)) { return false }
+    s.refresh_look(state, input, images, state.theme is .Dark)
+    s.settled_key(scene, state, input) == s.settings_key
+}
+
 priv fn StaticScene.update_boxes(mut s: StaticScene, scene: model.Scene) {
     let n = scene.elements.len()
-    let key = (scene.nonce, scene.structure, n, if n > 0 { scene.elements[n - 1].version_nonce } else { 0u32 })
+    let key = boxes_key(scene)
     if s.boxes_key == .Some(key) { return }
     let previous = s.boxes_key
     s.boxes_key = .Some(key)

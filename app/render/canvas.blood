@@ -17,12 +17,9 @@ pub struct Canvas {
     priv last_scroll: geo.Point = geo.Point.ZERO
     priv nothing: raster.List = raster.List.new()
     priv had_grid: Option<(f64, f64)> = .None
-    /// The last sharp picture and the view it shows, while `picture` is a scaled copy of it.
+    /// During a zoom gesture `scene` still describes this picture. `picture` is a scaled copy of it.
     priv sharp: raster.Pixels = raster.Pixels {}
-    priv sharp_k: f64 = 0.0
-    priv sharp_scroll: geo.Point = geo.Point.ZERO
-    /// `picture` is only a preview: paint again, without `should_cache_ignore_zoom`, to get the real one.
-    pub is_preview: bool = false
+    priv preview_at: Option<geo.Affine> = .None
 }
 
 pub fn Canvas.new() -> Canvas { Canvas {} }
@@ -37,12 +34,11 @@ priv const MOST_UNCOVERED: f64 = 0.35
 /// only for scenes too large to redraw at every step of one, and until too much comes into view that isn't in it.
 priv fn Canvas.preview_place(c: Canvas, state: model.AppState, input: SceneInput, width: u32, height: u32) -> Option<geo.Affine> {
     if !state.should_cache_ignore_zoom || c.scene.drawn() <= HEAVY_SCENE { return .None }
-    let (kept_width, kept_height) = if c.is_preview { (c.sharp.width, c.sharp.height) } else { (c.picture.width, c.picture.height) }
-    if kept_width != width || kept_height != height { return .None }
+    if width < 2 || height < 2 || c.picture.width != width || c.picture.height != height { return .None }
     let grid = PixelGrid { zoom: state.zoom, dpr: input.dpr }
-    let k = if c.is_preview { c.sharp_k } else { c.scene.grid.k() }
-    if !c.is_preview && k == grid.k() { return .None }
-    let from = if c.is_preview { c.sharp_scroll } else { c.scene.scroll }
+    let k = c.scene.grid.k()
+    if c.preview_at.is_none() && k == grid.k() { return .None }
+    let from = c.scene.scroll
     let scroll = grid.scroll(state.scroll_x, state.scroll_y)
     let ratio = grid.k() / k
     let place = geo.Affine { a: ratio, d: ratio, e: scroll.x - from.x * ratio, f: scroll.y - from.y * ratio }
@@ -56,13 +52,11 @@ priv fn Canvas.preview_place(c: Canvas, state: model.AppState, input: SceneInput
 }
 
 priv fn Canvas.preview(mut c: Canvas, place: geo.Affine) needs { std.tasks.Tasks } {
-    if !c.is_preview {
+    if c.preview_at.is_none() {
         std.mem.swap(mut c.sharp, mut c.picture)
         c.picture.resize(c.sharp.width, c.sharp.height)
-        c.sharp_k = c.scene.grid.k()
-        c.sharp_scroll = c.scene.scroll
-        c.is_preview = true
     }
+    c.preview_at = .Some(place)
     stretch(mut c.picture, c.sharp, place, c.scene.background ?? raster.Color.TRANSPARENT)
 }
 
@@ -70,7 +64,7 @@ priv fn Canvas.preview(mut c: Canvas, place: geo.Affine) needs { std.tasks.Tasks
 pub fn Canvas.reset(mut c: Canvas) {
     c.scene.reset()
     c.overlay.reset()
-    c.is_preview = false
+    c.preview_at = .None
 }
 
 /// Call after `Fonts.add`, for the text that lacked the fonts.
@@ -142,17 +136,19 @@ pub fn Canvas.paint_scene(
 ) -> Painted needs { std.tasks.Tasks } {
     let width = device_size(state.width, input.dpr)
     let height = device_size(state.height, input.dpr)
-    if c.preview_place(state, input, width, height) is .Some(place) {
+    let grid: Option<(f64, f64)> = if state.grid_mode_enabled { .Some((state.grid_size, state.grid_step)) } else { .None }
+    if grid == c.had_grid && c.preview_place(state, input, width, height) is .Some(place) && c.scene.can_preview(scene, state, input, images) {
+        if c.preview_at == .Some(place) { return Painted { dx: 0, dy: 0, rects: [] } }
         c.preview(place)
         return Painted { dx: 0, dy: 0, rects: [c.picture.rect()] }
     }
-    let was_preview = c.is_preview
-    c.is_preview = false
-    if was_preview { c.scene.forget_picture() }
+    if c.preview_at.is_some() {
+        c.preview_at = .None
+        c.scene.forget_picture()
+    }
     if c.picture.width != width || c.picture.height != height { c.picture.resize(width, height) }
     c.damage.reset(width, height)
     c.scene.update(scene, state, input, mut fonts, mut images, mut c.damage)
-    let grid: Option<(f64, f64)> = if state.grid_mode_enabled { .Some((state.grid_size, state.grid_step)) } else { .None }
     if grid != c.had_grid { c.damage.add_all() }
     c.had_grid = grid
 
