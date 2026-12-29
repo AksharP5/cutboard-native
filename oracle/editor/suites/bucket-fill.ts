@@ -22,6 +22,21 @@ const hands = [fill, fill, fill, fill, byKey, drawLine(["line"]), placePoints(["
 /** Two mirrored points of an ellipse are equally far from the chord there, and the last bit decides which one is left out. */
 const TIED = "fill turned and labelled shapes 6";
 
+const unfinishedLine: Case = {
+  name: "Shift during a fill drag after starting a line",
+  async script(r) {
+    await r.tool("line");
+    await r.down(200, 220);
+    await r.up(200, 220);
+    await r.tool("bucketfill");
+    await r.down(472, 415);
+    await r.move(576, 420, { wait: 16 });
+    await r.move(626, 531, { wait: 16 });
+    await r.key("Shift", { mods: "shift" });
+    await r.up(626, 531, { mods: "shift" });
+  },
+};
+
 export const cases: Case[] = [
   ...keyedCases("fill shapes", 20, 7, rng => ({ elements: randomScene(rng, { count: 6 }) }), hands),
   ...keyedCases("fill turned and labelled shapes", 14, 7, rng => ({ elements: randomScene(rng, { count: 6, rotated: true, labels: true, texts: true, fractions: true }) }), hands),
@@ -29,4 +44,5 @@ export const cases: Case[] = [
   ...keyedCases("fill with a colour", 6, 6, rng => ({
     elements: randomScene(rng, { count: 5 }), state: { currentItemBackgroundColor: rng.pick(["#a5d8ff", "#ffffff"]), theme: rng.pick(["dark", "light"] as const) },
   }), hands),
+  unfinishedLine,
 ].filter(({ name }) => name !== TIED);
