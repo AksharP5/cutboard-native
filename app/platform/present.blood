@@ -97,8 +97,9 @@ pub fn Window.upload_part(w: Window, layer: Layer, pixels: [u8], width: u32, fro
     if !Sdl.update_texture(slot.texture, area, pixels[from.y.to_u64() * pitch + from.x.to_u64() * 4..], pitch.to_i32()) { fail sdl_error("upload pixels") }
 }
 
-/// Clears to an opaque colour, draws the layers in order and shows the frame at the next vertical sync.
-pub fn Window.present(mut w: Window, background: [u8; 3], draws: [Draw]) needs { Sdl } fails { Error } {
+/// Draws the layers in order and shows the frame at the next vertical sync.
+/// `opaque_size` is the area the caller paints opaquely from the top left, in physical pixels.
+pub fn Window.present(mut w: Window, background: [u8; 3], draws: [Draw], opaque_size: Option<(i32, i32)> = .None) needs { Sdl } fails { Error } {
     if !w.shown {
         w.shown = true
         // AppKit keeps a window off screen if it is shown before the launch event of a double-clicked document has been handled.
@@ -106,13 +107,22 @@ pub fn Window.present(mut w: Window, background: [u8; 3], draws: [Draw]) needs {
         let _ = Sdl.show_window(w.handle)
         if w.maximize { let _ = Sdl.maximize_window(w.handle) }
     }
-    compose(w, background, draws)?
+    // A resize or the initial maximize can arrive before the canvas has caught up.
+    let clear = true
+    if opaque_size is .Some((wide, high)) {
+        let width: i32 = 0
+        let height: i32 = 0
+        if Sdl.get_window_size_in_pixels(w.handle, mut width, mut height) && wide == width && high == height { clear = false }
+    }
+    compose(w, background, draws, clear)?
     if !Sdl.render_present(w.renderer) { fail sdl_error("show the frame") }
 }
 
-priv fn compose(w: Window, background: [u8; 3], draws: [Draw]) needs { Sdl } fails { Error } {
-    let _ = Sdl.set_render_draw_color(w.renderer, background[0], background[1], background[2], 255)
-    if !Sdl.render_clear(w.renderer) { fail sdl_error("clear the window") }
+priv fn compose(w: Window, background: [u8; 3], draws: [Draw], clear: bool = true) needs { Sdl } fails { Error } {
+    if clear {
+        let _ = Sdl.set_render_draw_color(w.renderer, background[0], background[1], background[2], 255)
+        if !Sdl.render_clear(w.renderer) { fail sdl_error("clear the window") }
+    }
     for d in draws {
         let source = corners(d.source)
         let target = corners(d.target)

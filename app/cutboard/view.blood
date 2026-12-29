@@ -79,8 +79,14 @@ pub fn View.show(mut v: View, mut window: platform.Window, mut e: editor.Editor,
     if v.face.paint(window, mut e, mut c, mut images)? { v.is_stale = true }
     if !v.is_stale { return }
     v.is_stale = false
+    if v.has_full_page {
+        window.present([0, 0, 0], v.pages)?
+        return
+    }
     let paper = v.canvas.scene.background ?? raster.Color.rgb(255, 255, 255)
-    if v.has_full_page { window.present([0, 0, 0], v.pages)? } else { window.present([paper.r, paper.g, paper.b], v.draws())? }
+    let is_opaque = v.canvas.scene.background.is_some() && paper.a == 255
+    let covered: Option<(i32, i32)> = if is_opaque { .Some((v.ring.width, v.ring.height)) } else { .None }
+    window.present([paper.r, paper.g, paper.b], v.draws(is_opaque), covered)?
 }
 
 /// Shows the pages as they are now.
@@ -118,8 +124,7 @@ priv fn View.upload(mut v: View, window: platform.Window, painted: render.Painte
 
 priv fn View.whole(v: View) -> platform.Rect { platform.Rect { x: 0, y: 0, w: v.ring.width, h: v.ring.height } }
 
-priv fn View.draws(v: View) -> Vec<platform.Draw> {
-    let is_opaque = if v.canvas.scene.background is .Some(color) { color.a == 255 } else { false }
+priv fn View.draws(v: View, is_opaque: bool) -> Vec<platform.Draw> {
     let out = [platform.Draw {
         layer: v.layer, source: area(p.x, p.y, p.from.w, p.from.h), target: area(p.from.x, p.from.y, p.from.w, p.from.h), is_opaque
     } for p in v.ring.pieces(v.whole())]
