@@ -3,6 +3,7 @@ import { embeddableURLValidator, resolveElementRenderState, Scene } from "@excal
 import App from "@excalidraw/excalidraw/components/App";
 import { pointFrom, pointRotateRads } from "@excalidraw/math";
 import { getDefaultAppState } from "@excalidraw/excalidraw/appState";
+import { parseHTML } from "linkedom";
 import { isValidElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
@@ -10,10 +11,12 @@ import { silence } from "./arrows-scene";
 import { rng, writeFixture } from "./fixture";
 import { cut, elementMaker, type AnyElement } from "./shape-scene";
 
-// `App.renderEmbeddables` itself, called with the few fields of the app that it reads.
+// Construct App so renderEmbeddables uses its real document cache and URL encoder.
 silence();
 const r = rng(77003);
 Object.defineProperty(globalThis, "location", { value: { origin: "https://excalidraw.com" }, configurable: true });
+const { document } = parseHTML("<html></html>");
+const app = new App({ ownerDocument: document } as ConstructorParameters<typeof App>[0]);
 
 const LINKS = [
   "https://www.youtube.com/watch?v=gkGMXY0wekg&t=30", "https://vimeo.com/123456789", "https://drive.google.com/file/d/1AbC-_9/view", "https://www.figma.com/file/LKQ/Sample",
@@ -23,6 +26,7 @@ const LINKS = [
 const GENERATIONS = [
   { status: "done", html: "<p>Done & \"quoted\"</p><script>let a = '</div>';</script>" }, { status: "pending" }, { status: "error", code: "ERR_GENERATION_INTERRUPTED" },
   { status: "error", message: "Too many <b>words</b>", code: "ERR_OAI" }, { status: "error" }, { status: "done", html: "" }, null, undefined,
+  { status: "error", message: { text: "not a string" } }, { status: "done", html: 42 }, { status: "done", html: "\n<!DOCTYPE html><p>Été 日本</p>" },
 ];
 
 type Props = Record<string, any>;
@@ -65,12 +69,13 @@ for (let n = 0; n < 160; n++) {
   const erased = new Set<string>(live.filter(() => r.next() < 0.15).map((e) => e.id));
   const seen = new Set<string>(live.filter(() => r.next() < 0.4).map((e) => e.id));
   const host = {
-    state, scene, props: {}, initializedEmbeds: new Set(seen), magicGenerations: new Map(), cacheEmbeddableRef() {},
+    state, scene, initializedEmbeds: new Set(seen),
     embedsValidationStatus: new Map(live.filter((e) => e.type === "embeddable").map((e) => [e.id, embeddableURLValidator(e.link, undefined)])),
     remoteTransforms: { overlayRef: () => undefined },
     getElementRenderState: (e: AnyElement) => resolveElementRenderState(e, scene.getNonDeletedElementsMap(), { elementsPendingErasure: erased, pendingFlowchartNodes: null }),
   };
-  const tree = (App.prototype as any).renderEmbeddables.call(host) as { props: { children: unknown } };
+  Object.assign(app, host);
+  const tree = app["renderEmbeddables"]();
   const pages = (tree.props.children as any[]).map((container) => {
     if (!container) return null;
     const all = nodes(container);
@@ -79,7 +84,7 @@ for (let n = 0; n < 160; n++) {
     const inner = by("excalidraw__embeddable-container__inner")!.props.style;
     const outer = by("excalidraw__embeddable__outer")!.props.style;
     const content = by("excalidraw__embeddable__content")!.props.style;
-    const { srcDoc, src, sandbox, scrolling, referrerPolicy, title, allow, allowFullScreen } = iframe;
+    const { srcDoc, src, sandbox, scrolling, referrerPolicy, title, allow, allowFullScreen, csp } = iframe;
     const { style, className } = container.props;
     const hint = by("excalidraw__embeddable-hint"), generating = by("excalidraw__embeddable__generating");
     return {
@@ -88,7 +93,8 @@ for (let n = 0; n < 160; n++) {
       inner: [inner.width, inner.height, inner.transform].flatMap(numbers), active: inner.pointerEvents === "all",
       outer: numbers(outer.padding), content: [content.width, content.height, content.transform].flatMap(numbers),
       hovered: className.includes("is-hovered"), hint: hint ? hint.props.children : null, generating: generating ? renderToStaticMarkup(generating.props.children) : null,
-      src: src ?? null, srcDoc: srcDoc ?? null, sandbox, attributes: { scrolling, referrerPolicy, title, allow, allowFullScreen },
+      src: src ?? null, srcDoc: srcDoc ?? null, sandbox, attributes: { scrolling, referrerPolicy, title, allow, allowFullScreen, csp },
+      error: by("excalidraw__embeddable__error__message")?.props.children,
     };
   });
   const { scrollX, scrollY, zoom, width, height, offsetLeft, offsetTop, theme, openDialog } = state;
@@ -109,5 +115,14 @@ for (let n = 0; n < 200; n++) {
   points.push([e.x, e.y, e.width, e.height, e.angle, state.scrollX, state.scrollY, state.zoom.value, at.clientX, at.clientY, x - e.x, y - e.y]);
 }
 
-writeFixture("web", "embeds", { cases, points });
+const documents = [
+  "<!doctype html><head><title>example</title></head>", "\t\n\f\r <!DocType html>é", "text", "<!doctypex>", "<!doctype html",
+  "\u00a0<!doctype html>", "\ufeff<!doctype html>", "<!-- intro --><!doctype html>", "",
+].map(html => ({ html, src: app["getIframeElementSrc"]("same-id", html) }));
+// Keep the fixture small on both sides of Chrome's data URL limit.
+const sizes = [["a", 1572729], ["a", 1572730], ["雪", 524243], ["雪", 524244]] as const;
+const limits = sizes.map(([unit, count]) => ({
+  unit, count, length: app["getIframeElementSrc"]("same-id", unit.repeat(count))?.length ?? null,
+}));
+writeFixture("web", "embeds", { cases, points, documents, limits });
 process.exit(0);

@@ -345,6 +345,7 @@ def web_page(start, folder):
     # macOS offers to correct what was typed. Cutboard has to go on meanwhile.
     assert a.call("ping", file=path).returncode == 0
     seen = agent("inspect")
+    assert seen["address"] == "data:text/html", seen
     assert 590 <= seen["width"] <= 600 and seen["height"] == 400 and any("abc" in c.get("value", "") for c in seen["controls"]), seen
     assert "NOT_SUPPORTED" in agent("pointer", x=100, y=37)
     shown = agent("fullscreen", enabled=True)

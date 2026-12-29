@@ -193,6 +193,8 @@ To record, set `EXCALIDRAW_APP` to a copy of upstream with its dependencies inst
 
 Each view loads the outer document of `page.blood`, with upstream's iframe in it. Its sandbox keeps a page from opening dialogs, so there are no commands for these.
 
+Generated HTML stays in the drawing as written. When the view loads it, `source.blood` inserts upstream's content security policy after any leading doctype and encodes the result as a data URL. Moving or resizing the element leaves the document running. The outer document displays errors as plain text, including an error if the encoded URL would exceed 2 MiB. The `web` oracle compares the URLs, size limit and iframe attributes with Excalidraw.
+
 `agent.blood` has what an agent asks of a page:
 
 - `Pages.ask` returns a number at once, and `Pages.take_replies` has the answer with that number later. Each page answers one ask at a time, in order, and has 25 seconds.

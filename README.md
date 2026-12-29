@@ -114,6 +114,8 @@ An agent can turn what is inside an AI frame into a page. It writes the HTML its
 2. `generation_partial` sends the HTML so far. The window shows it while it grows.
 3. `generation_finish` with `{"status":"done","html":"…"}` puts the page into the drawing, where you can use it. `generation_cancel` stops.
 
+Generated pages can run scripts. They cannot open popups, start downloads, submit forms or load nested frames. If the encoded preview exceeds 2 MiB, you can still copy the original HTML from the drawing.
+
 You can ask for one yourself: select an AI frame and press the wand beside it. The job waits in `get_generations` until an agent takes it over with `generation_claim`. The cross beside the page stops it.
 
 ## Contributing

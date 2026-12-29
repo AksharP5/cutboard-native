@@ -23,6 +23,8 @@ fn Options.origin(o: Options) -> str { if o.site.starts_with("http://") { "http:
 pub enum Request {
     /// A link that wants a window of its own: for the system's browser.
     OpenUrl(str)
+    /// The web view accepted the person's request for fullscreen.
+    Activate(str)
     /// A page left fullscreen, which also ends its activation (`onFullscreenChange`).
     Deactivate
     /// Pages can't be shown, and why. Said once.
@@ -42,6 +44,14 @@ priv const LINGER_MS: f64 = 10_000.0
 priv const RESTART_MS: f64 = 10_000.0
 priv const NOT_FOUND: str = "Web pages stopped working. Restart Cutboard to try again."
 
+@derive(Copy, Eq)
+struct Look {
+    active: bool = false
+    hovered: bool = false
+    generating: bool = false
+    dark: bool = false
+}
+
 /// One element's page.
 struct Page {
     id: str
@@ -51,12 +61,13 @@ struct Page {
     place: Place
     stamp: (u32, bool, bool)
     content: Content
-    look: (bool, bool, bool)
+    look: Look = Look {}
     is_open: bool = false
     is_shown: bool = false
     /// Its web view crashed. A click brings it back.
     is_dead: bool = false
     is_fullscreen: bool = false
+    wants_fullscreen: bool = false
     /// The same on macOS, which leaves the window as it is.
     is_on_own_screen: bool = false
     is_seen: bool = false
@@ -208,10 +219,11 @@ pub fn Pages.play(mut p: Pages, id: str) needs { Native, platform.Sdl } {
     p.run(i, play_script(id))
 }
 
-/// The element's "Enter fullscreen" button.
+/// The element's fullscreen button. Give it the keyboard only once the web view accepts.
 pub fn Pages.enter_fullscreen(mut p: Pages, id: str) needs { Native, platform.Sdl } {
     let .Some(i) = p.pages.find_index({ page => page.id == id }) else { return }
-    p.focus_page(.Some(p.pages[i].number))
+    if !p.pages[i].is_open || p.pages[i].wants_fullscreen { return }
+    p.pages[i].wants_fullscreen = true
     p.run(i, "cutboard.fullscreen()")
 }
 
@@ -281,7 +293,7 @@ fn Pages.follow(mut p: Pages, app: platform.App, mut window: platform.Window, e:
         // Upstream makes a page once its element is first in view, and keeps it from then on.
         if !place.is_visible && !p.is_asked(e.id) { return }
         p.count += 1
-        p.pages.push(Page { id: e.id.clone(), number: p.count, slot: p.free_slot(), place, stamp, content: content_of(e, theme, is_draft), look: (false, false, false), sent_place: place, moved_at: now })
+        p.pages.push(Page { id: e.id.clone(), number: p.count, slot: p.free_slot(), place, stamp, content: content_of(e, theme, is_draft), sent_place: place, moved_at: now })
     } else if p.pages[i].stamp != stamp {
         p.pages[i].stamp = stamp
         let content = content_of(e, theme, is_draft)
@@ -320,7 +332,7 @@ fn Pages.open_page(mut p: Pages, app: platform.App, window: platform.Window, i: 
     p.views.tell(.Open { page: number, slot: p.pages[i].slot })
     p.pages[i].is_open = true
     p.load(i)
-    p.pages[i].look = (false, false, false)
+    p.pages[i].look = Look {}
     p.pages[i].sent = .None
     p.pages[i].moved_at = now
 }
@@ -333,11 +345,16 @@ priv fn Pages.load(mut p: Pages, i: u64) needs { Native, platform.Sdl } {
 
 /// Tells the page's document who has the pointer and what to say over the page.
 fn Pages.look(mut p: Pages, i: u64) needs { Native, platform.Sdl } {
-    let look = (p.pages[i].place.is_active || p.pages[i].is_used, p.pages[i].place.is_hovered && !p.pages[i].is_used, p.pages[i].content.is_generating)
+    let look = Look {
+        active: p.pages[i].place.is_active || p.pages[i].is_used
+        hovered: p.pages[i].place.is_hovered && !p.pages[i].is_used
+        generating: p.pages[i].content.is_generating
+        dark: p.pages[i].stamp.1
+    }
     if look == p.pages[i].look { return }
     p.pages[i].look = look
-    let hint = if look.1 { p.options.hint.clone() } else { "" }
-    p.run(i, look_script(look.0, hint, look.2))
+    let hint = if look.hovered { p.options.hint.clone() } else { "" }
+    p.run(i, look_script(look, hint))
     if p.pages[i].place.is_active { return }
     let number = p.pages[i].number
     if p.focus == .Some(number) { p.focus_page(.None) }
@@ -471,6 +488,7 @@ fn Pages.forget_view(mut p: Pages, i: u64) {
     p.pages[i].is_loaded = false
     p.pages[i].is_playing = false
     p.pages[i].is_fullscreen = false
+    p.pages[i].wants_fullscreen = false
     p.pages[i].is_on_own_screen = false
     p.pages[i].is_used = false
     p.pages[i].held = 0
@@ -558,7 +576,17 @@ fn Pages.learn(mut p: Pages, mut app: platform.App, mut window: platform.Window,
         }
         .Fullscreen { page, is_on } => {
             let .Some(i) = p.find(page) else { return }
-            if !is_on { p.requests.push(.Deactivate) }
+            if p.pages[i].wants_fullscreen {
+                p.pages[i].wants_fullscreen = false
+                if is_on {
+                    p.focus_page(.Some(page))
+                    p.requests.push(.Activate(p.pages[i].id.clone()))
+                } else {
+                    p.requests.push(.Notice("Couldn't enter fullscreen"))
+                }
+            } else if !is_on && (p.pages[i].is_fullscreen || p.pages[i].is_on_own_screen) {
+                p.requests.push(.Deactivate)
+            }
             // macOS gives the page a screen of its own.
             if std.os.target() is .MacOs {
                 p.pages[i].is_on_own_screen = is_on

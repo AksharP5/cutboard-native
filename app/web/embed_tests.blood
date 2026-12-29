@@ -47,7 +47,7 @@ fn state_at(c: std.json.Value) -> model.AppState {
     state
 }
 
-fn compare(mut r: Differences, label: str, e: model.Element, place: Place, content: Content, want: std.json.Value) {
+fn compare(mut r: Differences, label: str, place: Place, content: Content, want: std.json.Value) {
     r.same("$label visible", place.is_visible, is_true(want, "visible"))
     r.same("$label active", place.is_active, is_true(want, "active"))
     r.same("$label hovered", place.is_hovered, is_true(want, "hovered"))
@@ -59,14 +59,14 @@ fn compare(mut r: Differences, label: str, e: model.Element, place: Place, conte
     r.near("$label outer", [place.padding], numbers_at(want, "outer"))
     let scale = viewport_scale(content.is_video, place.zoom)
     r.near("$label content", [scale * 100.0, scale * 100.0, 1.0 / scale], numbers_at(want, "content"))
-    let (address, document) = match content.source {
-        .Address(a) => (a.clone(), "")
-        .Document(d) => ("", d.clone())
+    let script = load_script(content)
+    let got = std.json.Value.parse(script["cutboard.load(".len()..script.len() - 1]) ?? .Null
+    for name in ["src", "sandbox", "error"] { r.same("$label $name", text_in(got, name), text_in(want, name)) }
+    r.same("$label srcdoc", text_in(got, "srcdoc"), text_in(want, "srcDoc"))
+    if want.get_view("attributes") is .Some(a) {
+        for name in ["allow", "csp", "referrerPolicy"] { r.same("$label $name", text_in(got, name), text_in(a, name)) }
+        r.same("$label fullscreen", is_true(got, "allowFullScreen"), is_true(a, "allowFullScreen"))
     }
-    r.same("$label src ${e.id}", address, text_in(want, "src"))
-    r.same("$label srcdoc ${e.id}", document, text_in(want, "srcDoc"))
-    r.same("$label sandbox", sandbox_of(content.allow_same_origin), text_in(want, "sandbox"))
-    if want.get_view("attributes") is .Some(a) { r.same("$label allow", ALLOW, text_in(a, "allow")) }
 }
 
 test "pages are where upstream puts them and show the same" {
@@ -93,7 +93,7 @@ test "pages are where upstream puts them and show the same" {
                 at += 1
                 n += 1
                 r.same("case $k ${e.id} rendered", place.is_visible || seen.contains(e.id), !want.is_null())
-                if !want.is_null() { compare(mut r, "case $k ${e.id}", e, place, content_of(e, state.theme), want) }
+                if !want.is_null() { compare(mut r, "case $k ${e.id}", place, content_of(e, state.theme), want) }
             }
             r.same("case $k pages", at, pages.len())
         }
@@ -112,6 +112,25 @@ test "pages are where upstream puts them and show the same" {
             r.near("point $k back", [back.x, back.y], [p[8], p[9]])
         }
         std.test.assert_msg(r.count == 0, "${r.count} differences${r.text}")
+    }
+}
+
+test "generated documents preserve doctypes and use the upstream byte limit for previews" {
+    provide { std.sys.SystemFs } {
+        let all = std.json.Value.parse(std.sys.Fs.read_text("app/web/fixtures/embeds.json")?)?
+        let .Some(documents) = all.get_view("documents") else { return assert false }
+        for i in 0..documents.len() {
+            let .Some(c) = documents.at_view(i) else { return assert false }
+            assert iframe_src(text_in(c, "html")) == .Some(text_in(c, "src"))
+        }
+        let .Some(limits) = all.get_view("limits") else { return assert false }
+        for i in 0..limits.len() {
+            let .Some(c) = limits.at_view(i) else { return assert false }
+            let .Some(count) = c.get_view("count") else { return assert false }
+            let .Some(length) = c.get_view("length") else { return assert false }
+            let url = iframe_src(std.text.repeat(text_in(c, "unit"), count.as_u64() ?? 0))
+            if url is .Some(src) { assert length.as_u64() == .Some(src.len()) } else { assert length.is_null() }
+        }
     }
 }
 

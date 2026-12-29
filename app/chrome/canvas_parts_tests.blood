@@ -177,7 +177,7 @@ test "the link of a shape is written, followed, changed and removed over it" { p
     assert s.e.scene.elements[0].link.is_none() && s.e.state.show_hyperlink_popup is .Hidden
 } }
 
-test "the buttons beside a generated page copy it and give it the window" { provide { std.sys.SystemFs } {
+test "the buttons beside a generated page copy it and wait for fullscreen before activation" { provide { std.sys.SystemFs } {
     let s = Stage.open()?
     defer s.close()
     s.draw("r")
@@ -188,15 +188,15 @@ test "the buttons beside a generated page copy it and give it the window" { prov
     s.click(.Button, "Copy source to clipboard")?
     assert s.asked.any({ x => x is .WriteClipboard { content, .. } && content.text == "<p>Hi" })
     assert s.e.state.active_embeddable.is_none()
-    s.click(.Button, "Enter fullscreen")?
+    s.click(.Button, "Full screen")?
     let id = s.e.scene.elements[0].id.clone()
     assert s.asked.any({ x => x is .ShowPageFullScreen { element_id } && element_id == id })
-    assert s.e.state.active_embeddable == .Some(model.ActiveEmbeddable { element_id: id.clone(), state: .Active })
+    assert s.e.state.active_embeddable.is_none()
     // Nothing to show of one that is still being made.
     s.e.scene.elements[0].custom_data = .Some(std.json.Value.parse("{\"generationData\":{\"status\":\"pending\"}}") ?? .Null)
     s.c.invalidate()
     s.settle()
-    assert !s.has(.Button, "Enter fullscreen")
+    assert !s.has(.Button, "Full screen")
 } }
 
 test "a person has a page made from an AI frame, and stops it" { provide { std.sys.SystemFs } {

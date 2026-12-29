@@ -124,12 +124,10 @@ def using(s, agent):
         (home / name).write_text(f"words in {name}")
     assert agent.click("Files")["asks"] == {"kind": "files", "many": True, "types": []}
     agent.use("choose", paths=[str(home / "a 5%.txt"), str(home / "b.txt")])
-    assert agent.click("Away")["links"] == ["https://example.com/away"]
-    assert agent.click("Save")["asks"]["name"] == "notes 1%.txt"
-    assert agent.refused("embed_browser", id="page", operation="choose", input={"path": str(home / "b.txt")}) == "FILE_EXISTS"
-    agent.use("choose", path=str(home / "saved 1%.txt"))
-    assert (home / "saved 1%.txt").read_text() == "saved words"
-    assert "asks" not in agent.see()
+    # Generated documents cannot open a new window or start a download.
+    assert "links" not in agent.click("Away")
+    assert "asks" not in agent.click("Save")
+    assert not {"links", "asks"} & agent.see().keys()
     agent.click("Alert")
     for phase, x in (("down", 50), ("move", 110), ("up", 140)):
         agent.use("pointer", phase=phase, x=x, y=170)
@@ -262,9 +260,6 @@ def handed_over(s, agent):
     d.choose(d.home / "mine.txt")
     h.click(left + 150, top + 112)
     d.wait_for(lambda: "file mine.txt my words" in "\n".join(agent.log()), "file of the person in the page")
-    d.choose(d.home / "kept.txt")
-    h.click(left + 438, top + 110)
-    d.wait_for(lambda: (d.home / "kept.txt").exists() and (d.home / "kept.txt").read_text() == "saved words", "download of the person")
     agent.ask("set_active_embed", id=None)
     assert agent.ask("get_embeds")["activeEmbedId"] is None
 
@@ -325,8 +320,11 @@ def generating(s, agent):
     assert made["customData"]["generationData"] == {"status": "done", "html": whole}
     job = ask("generation_begin", frameId=job["frame"]["id"])
     agent.page = job["iframe"]["id"]
-    ask("generation_finish", jobId=job["jobId"], result={"status": "error", "message": "Out of ideas"})
-    s.desktop.wait_for(lambda: "Out of ideas" in agent.see()["text"], "failed page")
+    message = "Missing <b>project</b> & settings"
+    ask("generation_finish", jobId=job["jobId"], result={"status": "error", "message": message})
+    s.desktop.wait_for(lambda: message in agent.see()["text"], "plain text over a failed page")
+    assert agent.refused("embed_browser", id=agent.page, operation="fullscreen", input={"enabled": True}) == "FULLSCREEN_REFUSED"
+    s.shot("generation-error")
     # The person asks for one with the button beside the frame, and an agent takes the job.
     agent.ask("delete_elements", ids=[made["id"], agent.page])
     s.hands.click(370, 636)

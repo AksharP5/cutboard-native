@@ -6,6 +6,8 @@ pub enum Source {
     Address(str)
     /// The text of a page, as an iframe's `srcdoc`.
     Document(str)
+    /// Compare the raw HTML on edits. Only encode a data URL when the page loads.
+    Generated { html: str, error: str }
 }
 
 @derive(Eq, Show)
@@ -23,9 +25,6 @@ pub struct Draft {
     pub html: str
 }
 
-/// `COLOR_PALETTE.red[3]`
-priv const ERROR_COLOR: str = "#fa5252"
-
 /// What the page of `e` shows. `e` must be one that `has_page`; `is_draft` when an AI is writing it now.
 pub fn content_of(e: model.Element, theme: model.Theme, is_draft: bool = false) -> Content {
     if e.ty is .Iframe { return generation_of(e, is_draft) }
@@ -40,26 +39,27 @@ pub fn content_of(e: model.Element, theme: model.Theme, is_draft: bool = false) 
 
 /// The page an AI made, or how far it got.
 priv fn generation_of(e: model.Element, is_draft: bool) -> Content {
-    if e.custom_data is .Some(custom) {
-        if custom.get_view("generationData") is .Some(data) {
-            if data.is_object() {
-                return match text_in(data, "status") {
-                    "done" => Content { source: .Document(text_in(data, "html")) }
-                    "pending" => pending_page()
-                    _ => {
-                        let message = text_in(data, "message")
-                        if text_in(data, "code") == "ERR_GENERATION_INTERRUPTED" { message = "Generation was interrupted..." }
-                        Content { source: .Document(document(failure_page(if message == "" { "Generation failed" } else { message }))) }
-                    }
-                }
-            }
-        }
+    let generation: Option<view std.json.Value> = if e.custom_data is .Some(custom) { custom.get_view("generationData") } else { .None }
+    let .Some(data) = generation else { return if is_draft { pending_page() } else { generation_error("No generation data") } }
+    if is_draft && data.is_null() { return pending_page() }
+    if model.is_falsy(data) { return generation_error("No generation data") }
+    let status = text_in(data, "status")
+    if status == "pending" { return pending_page() }
+    if status == "done" {
+        let .Some(value) = data.get_view("html") else { return generation_error("Invalid content") }
+        let .Some(html) = value.as_str() else { return generation_error("Invalid content") }
+        return Content { source: .Generated { html, error: "" } }
     }
-    if is_draft { return pending_page() }
-    Content { source: .Document(document(failure_page("No generation data"))) }
+    if text_in(data, "code") == "ERR_GENERATION_INTERRUPTED" { return generation_error("Generation was interrupted...") }
+    let message = text_in(data, "message")
+    generation_error(if message == "" { "Generation failed" } else { message })
 }
 
-priv fn pending_page() -> Content { Content { source: .Document(document(PENDING)), is_generating: true } }
+priv fn generation_error(move message: str) -> Content {
+    Content { source: .Generated { html: document(""), error: move message } }
+}
+
+priv fn pending_page() -> Content { Content { source: .Generated { html: document(PENDING), error: "" }, is_generating: true } }
 
 priv fn text_in(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(x) { x.as_str() ?? "" } else { "" } }
 
@@ -85,6 +85,12 @@ priv const PENDING: str = r#"
                       let opened = false;
 
                       const onPartialMessage = (event) => {
+                        // only accept snapshots from the editor — other frames
+                        // (e.g. sibling iframe elements via parent.frames[i])
+                        // can post to this window too
+                        if (event.source !== window.parent) {
+                          return;
+                        }
                         const data = event.data;
                         if (
                           !data ||
@@ -109,11 +115,40 @@ priv const PENDING: str = r#"
                     </script>
                   "#
 
-priv fn failure_page(message: str) -> str {
-    "\n                    <style>\n                    html, body {\n                      height: 100%;\n                    }\n                      body {\n                        display: flex;\n                        flex-direction: column;\n                        align-items: center;\n                        justify-content: center;\n                        color: ${ERROR_COLOR};\n                      }\n                      h1, h3 {\n                        margin-top: 0;\n                        margin-bottom: 0.5rem;\n                      }\n                    </style>\n                    <h1>Error!</h1>\n                    <h3>$message</h3>\n                  "
+/// `packages/element/src/embeddable.ts`. These restrictions apply only to generated documents.
+priv const IFRAME_CSP: str = "frame-src 'none'; child-src 'none'; form-action 'none'"
+priv const IFRAME_PERMISSIONS: str = "accelerometer 'none'; autoplay 'none'; camera 'none'; clipboard-read 'none'; clipboard-write 'none'; display-capture 'none'; encrypted-media 'none'; fullscreen 'none'; geolocation 'none'; gyroscope 'none'; magnetometer 'none'; microphone 'none'; midi 'none'; payment 'none'; picture-in-picture 'none'; publickey-credentials-get 'none'; screen-wake-lock 'none'; usb 'none'; web-share 'none'; xr-spatial-tracking 'none'"
+
+/// `RE_LEADING_DOCTYPE`. Only HTML whitespace can precede a doctype in the head.
+priv fn after_doctype(html: str) -> u64 {
+    let i: u64 = 0
+    while i < html.len() {
+        let c = html.byte(i)
+        if c != ' ' && c != 9 && c != 10 && c != 12 && c != 13 { break }
+        i += 1
+    }
+    let prefix = "<!doctype"
+    if i + prefix.len() >= html.len() { return 0 }
+    for k in 0..prefix.len() { if std.text.ascii_lower(html.byte(i + k)) != prefix.byte(k) { return 0 } }
+    i += prefix.len()
+    if std.text.is_ascii_alnum(html.byte(i)) || html.byte(i) == '_' { return 0 }
+    let end = html.find_from(">", i) ?? return 0
+    end + 1
 }
 
-/// The iframe attributes upstream sets on every page.
+/// `App.getIframeElementSrc`. Count UTF-8 bytes before encoding so even a very large drawing can show the error.
+priv fn iframe_src(html: str) -> Option<str> {
+    let src = "data:text/html;charset=utf-8;base64,"
+    let meta = "<meta http-equiv=\"Content-Security-Policy\" content=\"$IFRAME_CSP\">"
+    let size = meta.len() + html.len()
+    if src.len() + (size + 2) / 3 * 4 > 2 * 1024 * 1024 { return .None }
+    let at = after_doctype(html)
+    let page = "${html[..at]}$meta${html[at..]}"
+    std.enc.push_base64(mut src, page, page.len(), .Standard)
+    .Some(src)
+}
+
+/// Standard embedded websites retain their own permissions.
 pub const ALLOW: str = "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
 
 pub fn sandbox_of(allow_same_origin: bool) -> str {
