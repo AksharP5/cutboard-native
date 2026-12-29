@@ -5,6 +5,12 @@ namespace access
 @repr(C) @derive(Copy)
 pub struct Rect { x: f64, y: f64, right: f64, bottom: f64 }
 
+@repr(C) @derive(Copy)
+pub struct Transform { a: f64, b: f64, c: f64, d: f64, e: f64, f: f64 }
+
+@repr(C) @derive(Copy)
+pub struct Selection { anchor: u64, start: u64, focus: u64, end: u64 }
+
 pub shareable extern service Kit {
     fn load(file: std.ffi.CStr) -> u64 = "SDL_LoadObject";
     fn find(library: u64, name: std.ffi.CStr) -> u64 = "SDL_LoadFunction";
@@ -21,12 +27,16 @@ pub shareable extern service Kit {
 
     @indirect fn new_node(at: u64, role: u8) -> u64;
     @indirect fn text(at: u64, node: u64, value: [u8]);
+    @indirect fn lengths(at: u64, node: u64, len: u64, @ptr values: [u8]);
+    @indirect fn coordinates(at: u64, node: u64, len: u64, @ptr values: [f32]);
+    @indirect fn transform(at: u64, node: u64, move matrix: Transform);
+    @indirect fn selection(at: u64, node: u64, move value: Selection);
     @indirect fn bounds(at: u64, node: u64, move rect: Rect);
-    @indirect fn disabled(at: u64, node: u64);
+    @indirect fn mark(at: u64, node: u64);
     @indirect fn flag(at: u64, node: u64, value: bool);
-    @indirect fn toggled(at: u64, node: u64, state: u8);
+    @indirect fn enum_value(at: u64, node: u64, state: u8);
     @indirect fn add_action(at: u64, node: u64, action: u8);
-    @indirect fn push_child(at: u64, node: u64, child: u64);
+    @indirect fn related(at: u64, node: u64, id: u64);
     @indirect fn new_tree(at: u64, capacity: u64, focus: u64) -> u64;
     @indirect fn tree_info(at: u64, root: u64) -> u64;
     @indirect fn set_info(at: u64, tree: u64, info: u64);
@@ -56,6 +66,16 @@ priv struct Api {
     new_node: u64
     label: u64
     value: u64
+    lengths: u64
+    positions: u64
+    widths: u64
+    direction: u64
+    transform: u64
+    words: u64
+    selection: u64
+    readonly: u64
+    previous: u64
+    next: u64
     window_bounds: u64
     bounds: u64
     disabled: u64
@@ -115,6 +135,16 @@ priv fn bindings() -> Option<Api> needs { platform.Sdl, Kit } {
         new_node: symbol(lib, c"accesskit_node_new")?
         label: symbol(lib, c"accesskit_node_set_label_with_length")?
         value: symbol(lib, c"accesskit_node_set_value_with_length")?
+        lengths: symbol(lib, c"accesskit_node_set_character_lengths")?
+        positions: symbol(lib, c"accesskit_node_set_character_positions")?
+        widths: symbol(lib, c"accesskit_node_set_character_widths")?
+        direction: symbol(lib, c"accesskit_node_set_text_direction")?
+        transform: symbol(lib, c"accesskit_node_set_transform")?
+        words: symbol(lib, c"accesskit_node_set_word_starts")?
+        selection: symbol(lib, c"accesskit_node_set_text_selection")?
+        readonly: symbol(lib, c"accesskit_node_set_read_only")?
+        previous: symbol(lib, c"accesskit_node_set_previous_on_line")?
+        next: symbol(lib, c"accesskit_node_set_next_on_line")?
         window_bounds: if os is .Linux { symbol(lib, c"accesskit_unix_adapter_set_root_window_bounds")? } else { 0 }
         bounds: symbol(lib, c"accesskit_node_set_bounds")?
         disabled: symbol(lib, c"accesskit_node_set_disabled")?

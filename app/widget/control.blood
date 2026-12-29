@@ -91,6 +91,7 @@ pub struct Access {
     pub checked: Option<bool>
     pub is_mixed: bool
     pub expanded: Option<bool>
+    pub text: Option<TextAccess> = .None
 }
 
 /// Every control, text and group on screen, parents before children. A screen reader follows
@@ -113,13 +114,19 @@ pub fn Ui.access(ui: Ui, active_only: bool = false) -> Vec<Access> {
     out
 }
 
-/// Acts on a control named by assistive technology. It may have closed or become disabled
-/// since the system read the tree. Use the same focus and click as Tab and Enter.
-pub fn Ui.assist(mut ui: Ui, id: u64, press: bool) {
-    let i = ui.index(id) ?? return
-    if ui.trap() is .Some(root) { if !ui.is_within(i, root) { return } }
+/// A control may have closed, become disabled or moved behind a dialog since the system read it.
+fn Ui.access_target(ui: Ui, id: u64) -> Option<u64> {
+    let i = ui.index(id)?
+    if ui.trap() is .Some(root) && !ui.is_within(i, root) { return .None }
     let node = ui.nodes[i]
-    if node.id != id || node.has(DISABLED | HIDDEN) { return }
+    if node.id != id || node.has(DISABLED | HIDDEN) { return .None }
+    .Some(i)
+}
+
+/// Use the same focus and click as Tab and Enter.
+pub fn Ui.assist(mut ui: Ui, id: u64, press: bool) {
+    let i = ui.access_target(id) ?? return
+    let node = ui.nodes[i]
     if press && (!node.has(PRESSABLE) || node.role is .TextField) { return }
     if node.has(FOCUSABLE) { ui.set_focus(id, true) }
     if press { ui.signals.push(Signal { id, act: .Click { count: 1, mods: Mods {} } }) }
@@ -145,11 +152,11 @@ fn Ui.is_named_by(ui: Ui, i: u64) -> bool {
 
 fn Ui.access_of(ui: Ui, i: u64, parent: Option<u64>) -> Access {
     let node = ui.nodes[i]
-    Access {
+    let item = Access {
         id: node.id
         role: node.role
         name: ui.said(node.name).to_owned()
-        value: ui.said(node.value).to_owned()
+        value: if node.what is .Field { .. } { "" } else { ui.said(node.value).to_owned() }
         bounds: ui.places[i].rect()
         parent
         is_focused: ui.focus == node.id
@@ -160,6 +167,13 @@ fn Ui.access_of(ui: Ui, i: u64, parent: Option<u64>) -> Access {
         is_mixed: node.has(MIXED)
         expanded: if node.has(HAS_POPUP) { .Some(node.has(EXPANDED)) } else { .None }
     }
+    if node.what is .Field { .. } && ui.field_of(node.id) is .Some(k) {
+        let (area, start) = ui.field_area(i, k)
+        ui.fields[k].describe_text(mut item, geo.Affine.translation(start.x, start.y)) { n =>
+            ui.line_lead(ui.fields[k], n, area.width())
+        }
+    }
+    item
 }
 
 /// The first control on screen with this role and name.

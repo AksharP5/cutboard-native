@@ -1,0 +1,59 @@
+/// The visible text, its layout and the selection all use byte offsets into the same string.
+namespace widget
+
+@derive(Eq, Show)
+pub struct TextLine {
+    pub from: u64
+    pub lead: f64
+    pub characters: Vec<typeface.Grapheme>
+}
+
+@derive(Eq, Show)
+pub struct TextAccess {
+    pub anchor: u64
+    pub head: u64
+    pub ends_line: bool
+    pub multiline: bool
+    pub readonly: bool
+    pub transform: geo.Affine
+    pub line_height: f64
+    pub lines: Vec<TextLine>
+    pub words: Vec<u64>
+}
+
+fn Field.describe_text(f: Field, mut item: Access, transform: geo.Affine, lead: u64 -> f64) {
+    let (value, from, _) = f.shown()
+    let (anchor, head) = if f.preedit is .Some(p) {
+        (from + char_offset(p.text, p.cursor + p.selected), f.caret())
+    } else { (f.anchor, f.head) }
+    item.text = .Some(TextAccess {
+        anchor, head, ends_line: f.ends_line
+        multiline: f.is_area, readonly: f.is_readonly
+        transform, line_height: f.setting.line
+        lines: [TextLine { from: f.lines[i].from, lead: lead(i), characters: f.lines[i].layout.graphemes.clone() } for i in 0..f.lines.len()]
+        words: typeface.word_starts(value, f.words)
+    })
+    item.value = move value
+}
+
+/// A request from a screen reader may refer to text which has since been replaced.
+pub struct TextSelection {
+    pub id: u64
+    pub value: str
+    pub anchor: u64
+    pub head: u64
+}
+
+fn Field.apply_selection(mut f: Field, s: TextSelection) -> bool {
+    if f.preedit.is_some() || f.text != s.value { return false }
+    f.go(s.anchor, false)
+    f.go(s.head, true)
+    true
+}
+
+pub fn Ui.apply_selection(mut ui: Ui, s: TextSelection) {
+    let k = ui.field_of(s.id) ?? return
+    if ui.access_target(s.id).is_none() || ui.fields[k].text != s.value { return }
+    ui.set_focus(s.id, true)
+    if ui.fields[k].apply_selection(s) { ui.edited(k) }
+}

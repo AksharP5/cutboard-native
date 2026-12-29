@@ -61,6 +61,46 @@ def exercise():
     wait_for(lambda: find("Rectangle", spi.ROLE_TOGGLE_BUTTON), "toolbar after closing Help")
     print("AT-SPI selected Rectangle and opened and closed Help")
 
+    def input_event(*args):
+        subprocess.run(["xdotool", *args], check=True, timeout=5)
+
+    def focused_text():
+        for node in controls(desktop):
+            if node.getState().contains(spi.STATE_FOCUSED) and "Text" in node.get_interfaces():
+                return node.queryText()
+
+    input_event("search", "--onlyvisible", "--name", "Cutboard", "windowfocus")
+    input_event("key", "ctrl+f")
+    search = wait_for(focused_text, "search field")
+    input_event("type", "green red blue")
+    input_event("key", "ctrl+shift+Left")
+    wait_for(lambda: search.getNSelections() == 1 and search.getSelection(0) == (10, 14), "selected word")
+    assert search.getText(0, -1) == "green red blue" and search.caretOffset == 10
+    assert search.setSelection(0, 6, 9)
+    wait_for(lambda: search.getSelection(0) == (6, 9), "AT-SPI selection")
+    input_event("type", "pink")
+    wait_for(lambda: search.getText(0, -1) == "green pink blue", "replace the selected word")
+
+    input_event("key", "--delay", "80", "Escape", "Escape", "t")
+    input_event("mousemove", str(window.x + 540), str(window.y + 420), "click", "1")
+    canvas = wait_for(focused_text, "canvas text")
+    input_event("type", "one")
+    input_event("key", "Return")
+    input_event("type", "second word")
+    wait_for(lambda: canvas.getText(0, -1) == "one\nsecond word", "multiline text")
+    x, y, width, height = canvas.getCharacterExtents(11, spi.DESKTOP_COORDS)
+    assert width > 0 and y >= canvas.getCharacterExtents(1, spi.DESKTOP_COORDS)[1] + height
+    left = x + width // 4
+    middle = y + height // 2
+    assert canvas.getOffsetAtPoint(left, middle, spi.DESKTOP_COORDS) == 11
+    input_event("mousemove", str(left), str(middle), "click", "1")
+    wait_for(lambda: canvas.caretOffset == 11, "click the letter w in its reported position")
+    assert canvas.setCaretOffset(4)
+    wait_for(lambda: canvas.caretOffset == 4, "AT-SPI caret at the start of the second line")
+    input_event("type", "the ")
+    wait_for(lambda: canvas.getText(0, -1) == "one\nthe second word", "insert at the AT-SPI caret")
+    print("AT-SPI read and selected text in Search and moved the caret in a drawing")
+
 
 def main():
     if len(sys.argv) == 2:

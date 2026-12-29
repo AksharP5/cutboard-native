@@ -174,6 +174,21 @@ def press_rectangle(window):
     end tell''')
 
 
+def selected_text(window):
+    return script(f'''tell application "System Events" to tell (first process whose unix id is {window.pid})
+        repeat 50 times
+            set controls to get entire contents of window 1
+            repeat with el in controls
+                if role of el is "AXTextArea" and focused of el then
+                    return value of attribute "AXSelectedText" of el
+                end if
+            end repeat
+            delay 0.1
+        end repeat
+        error "Text editor missing from the accessibility tree"
+    end tell''')
+
+
 def ask_to_close(window):
     of_process(window.pid, "click button 1 of window 1")
 

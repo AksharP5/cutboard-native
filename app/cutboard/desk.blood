@@ -152,7 +152,15 @@ pub fn Desk.turn(mut d: Desk, mut app: platform.App, door: service.Door, move fi
     d.answer_eye_dropper(mut app)
     d.serve(mut app, door)
     if d.is_closing { return .Quit }
-    if d.show(mut app)? { .Frame } else { .Wait }
+    let again = d.show(mut app)?
+    if d.accessibility.active {
+        prepare_words(mut d.dictionary, mut d.chrome.ui, mut d.editor.text_editor)
+        let canvas: Option<widget.Access> = if d.editor.text_editor.is_open && !d.chrome.ui.has_focus() && d.chrome.ui.trap().is_none() {
+            d.editor.accessible_text(d.chrome.parts.t("toolBar.text"))
+        } else { .None }
+        d.accessibility.show(d.chrome.ui, d.title, move canvas)
+    }
+    if again { .Frame } else { .Wait }
 }
 
 priv fn Desk.answer_eye_dropper(mut d: Desk, mut app: platform.App) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } {
@@ -190,7 +198,11 @@ pub fn Desk.fit_window(mut d: Desk, mut app: platform.App) needs { std.sys.Fs, s
 }
 
 pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Event) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native, access.Kit, platform.Icu } fails { platform.Error } {
-    if d.accessibility.handle(d.window, event, mut d.chrome.ui) { return }
+    match d.accessibility.handle(d.window, event, mut d.chrome.ui) {
+        .Handled => return
+        .CanvasSelection(s) => { d.editor.select_edited_text(s); return }
+        .Pass => {}
+    }
     if d.pages.handle(mut app, mut d.window, event, d.time.now())? {
         // The pointer is no longer over the interface.
         if event is .Pointer(_) { d.send(mut app, .PointerLeave) }
@@ -329,7 +341,6 @@ pub fn Desk.show(mut d: Desk, mut app: platform.App) -> bool needs { std.sys.Fs,
     for request in move asked { d.fulfil(mut app, move request) }
     d.follow_pages(mut app)
     d.view.show(mut d.window, mut d.editor, mut d.chrome, mut d.images, d.time.now())?
-    d.accessibility.show(d.chrome.ui, d.title)
     let is_taking_color = d.chrome.wants_pixel().is_some()
     let cursor = if !is_taking_color && d.chrome.cursor() is .Some(c) { interface_cursor(c) } else if !is_taking_color && d.pages.cursor() is .Some(c) { c } else {
         d.cursors.get(mut app, if is_taking_color { .EyeDropper } else { d.cursor.clone() }, d.window.metrics().scale, mut d.editor.fonts)

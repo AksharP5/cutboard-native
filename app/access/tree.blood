@@ -47,8 +47,9 @@ priv fn build_tree(api: Api, nodes: [widget.Access], title: str, scale: f64) -> 
     for item in nodes {
         if item.is_focused || focus == WINDOW && item.role is .Dialog { focus = item.id }
         let parent = if item.parent is .Some(i) { handles[i] } else { root }
-        Kit.push_child(api.push_child, parent, item.id)
-        let node = Kit.new_node(api.new_node, role(item.role))
+        Kit.related(api.push_child, parent, item.id)
+        let multiline = if item.text is .Some(field) { field.multiline } else { false }
+        let node = Kit.new_node(api.new_node, if multiline { MULTILINE } else { role(item.role) })
         handles.push(node)
         if !item.name.is_empty() {
             // AccessKit reads static text from the label node's value.
@@ -58,25 +59,28 @@ priv fn build_tree(api: Api, nodes: [widget.Access], title: str, scale: f64) -> 
         let b = item.bounds
         Kit.bounds(api.bounds, node, Rect { x: b.x1 * scale, y: b.y1 * scale, right: b.x2 * scale, bottom: b.y2 * scale })
         if item.is_disabled {
-            Kit.disabled(api.disabled, node)
+            Kit.mark(api.disabled, node)
         } else {
             if item.can_press { Kit.add_action(api.action, node, 0) }
             if item.can_focus { Kit.add_action(api.action, node, 1) }
         }
         if item.expanded is .Some(open) { Kit.flag(api.expanded, node, open) }
         if item.is_mixed {
-            Kit.toggled(api.toggled, node, 2)
+            Kit.enum_value(api.toggled, node, 2)
         } else if item.checked is .Some(checked) {
             if item.role is .Tab | .ListItem {
                 Kit.flag(api.selected, node, checked)
             } else {
-                Kit.toggled(api.toggled, node, if checked { 1 } else { 0 })
+                Kit.enum_value(api.toggled, node, if checked { 1 } else { 0 })
             }
         }
     }
     let tree = Kit.new_tree(api.new_tree, nodes.len() + 1, focus)
     Kit.set_info(api.set_info, tree, Kit.tree_info(api.tree_info, WINDOW))
     Kit.push_node(api.push_node, tree, WINDOW, root)
-    for i in 0..nodes.len() { Kit.push_node(api.push_node, tree, nodes[i].id, handles[i]) }
+    for i in 0..nodes.len() {
+        if nodes[i].text is .Some(field) { add_text(api, tree, handles[i], nodes[i], field, scale) }
+        Kit.push_node(api.push_node, tree, nodes[i].id, handles[i])
+    }
     tree
 }
