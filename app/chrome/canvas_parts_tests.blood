@@ -298,12 +298,21 @@ test "the text being edited has a menu of its own" { provide { std.sys.SystemFs 
     let cut = s.c.ui.find(.MenuItem, "Cut")
     assert cut.is_some()
     if cut is .Some(item) { assert item.is_disabled }
+    assert s.c.ui.find(.MenuItem, "Redo") is .Some(redo) && redo.is_disabled
     s.click(.MenuItem, "Select all")?
     assert s.e.state.context_menu.is_none()
     s.type_text("three")
     assert s.e.state.editing_text_element.is_some()
     assert s.e.scene.elements[0].original_text == "three"
+    s.click_at(710.0, 400.0, RIGHT)
+    s.click(.MenuItem, "Undo")?
+    assert s.e.scene.elements[0].original_text == "one two"
+    s.click_at(710.0, 400.0, RIGHT)
+    s.click(.MenuItem, "Redo")?
+    assert s.e.state.editing_text_element.is_some() && s.e.scene.elements[0].original_text == "three"
     s.key("Escape")
+    s.key("z", CTRL)
+    assert !s.e.scene.elements.any({ x => !x.is_deleted })
     s.click_at(1000.0, 700.0, RIGHT)
     assert !s.has(.MenuItem, "Cut")
 } }

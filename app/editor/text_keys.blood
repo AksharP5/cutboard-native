@@ -128,23 +128,31 @@ priv fn keep_composition(mut e: Editor) {
     text_changed(mut e)
 }
 
-// The clipboard
+// The text menu and clipboard
 
-/// Whether the menu of the edited text can do that now: there is nothing to cut or copy without a selection.
+/// Editing has its own history until the text is committed to the drawing.
 pub fn Editor.can_edit_text_by(e: Editor, name: ActionName) -> bool {
-    let (from, to) = e.text_editor.field.range()
-    from < to || !(name is .Cut | .Copy)
+    let field = e.text_editor.field
+    match name {
+        .Undo => !field.undo.is_empty()
+        .Redo => !field.redo.is_empty()
+        .Cut | .Copy => field.anchor != field.head
+        .Paste | .SelectAll => true
+        _ => false
+    }
 }
 
 /// Carries out what was chosen in the menu of the edited text, as its keys do.
 pub fn Editor.edit_text_by(mut e: Editor, name: ActionName) {
     let key = match name {
+        .Undo | .Redo => "z"
         .Cut => "x"
         .Copy => "c"
         .Paste => "v"
-        _ => "a"
+        .SelectAll => "a"
+        _ => return
     }
-    let _ = text_editor_key(mut e, Key { key, mods: Mods { ctrl: !IS_DARWIN, meta: IS_DARWIN } })
+    let _ = text_editor_key(mut e, Key { key, mods: Mods { ctrl: !IS_DARWIN, meta: IS_DARWIN, shift: name is .Redo } })
 }
 
 priv fn ask_clipboard(mut e: Editor, move r: widget.Request) {
