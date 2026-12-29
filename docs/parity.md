@@ -33,8 +33,6 @@ CI installs each build on Windows Server 2025 and macOS 15 and uses it there wit
 
 Known to differ on macOS: after Cmd+Shift+G, "Go to folder", in a panel for files, Enter doesn't press Save or Open. Click it. TextEdit's panel does take Enter then, so this is about how SDL shows the panel.
 
-Known to differ on Windows: the first press ever in a web page of a drawing may not give it the keyboard. Press again. It comes from WebView2 setting up its new profile and doesn't happen after that.
-
 On macOS and Windows an agent can `inspect` an embedded page, `restart` it, show it `fullscreen` and make pages silent. `pointer`, `key`, `scroll`, `ime`, `screenshot` and `choose` answer `NOT_SUPPORTED`: the system's web views take input only through the window, where it would move the person's focus. CI does this on both.
 
 On macOS, web pages in a drawing don't correct spelling while you type. The system's bubble for it stops the whole window until it is answered.

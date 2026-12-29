@@ -329,11 +329,6 @@ def web_page(start, folder):
         time.sleep(0.6)
         a.click(x + 100, y + 37)
         a.hands.type("abc")
-        time.sleep(1)
-        if sys.platform == "win32" and not shows((255, 212, 59)):
-            # The first press ever in a page of a new profile may leave WebView2 thinking it has no keyboard.
-            a.click(x + 100, y + 37)
-            a.hands.type("abc")
         wait_for(lambda: shows((255, 212, 59)), "what typing in the page does")
     finally:
         a.shot("page-typed")
@@ -346,7 +341,7 @@ def web_page(start, folder):
     assert a.call("ping", file=path).returncode == 0
     seen = agent("inspect")
     assert seen["address"] == "data:text/html", seen
-    assert 590 <= seen["width"] <= 600 and seen["height"] == 400 and any("abc" in c.get("value", "") for c in seen["controls"]), seen
+    assert 590 <= seen["width"] <= 600 and seen["height"] == 400 and any(c.get("value") == "abc" for c in seen["controls"]), seen
     assert "NOT_SUPPORTED" in agent("pointer", x=100, y=37)
     shown = agent("fullscreen", enabled=True)
     time.sleep(2)
