@@ -1,11 +1,11 @@
 /// Text fields, against what Chromium's own do, and by hand where it can't be asked.
 namespace widget
 
-struct Page { text: str, is_area: bool = false, is_submitted: bool = false }
+struct Page { text: str, is_area: bool = false, is_submitted: bool = false, code: Option<CodeStyle> = .None }
 
 fn paper(mut p: Page, mut ui: Ui) {
     ui.row(pad: Pad.all(10.0), align: .Start) { ui =>
-        let reply = ui.field("paper", mut p.text, area: p.is_area, size: 14.0, line: 18.0, w: .Px(if p.is_area { 220.0 } else { 260.0 }), key: "paper")
+        let reply = ui.field("paper", mut p.text, area: p.is_area, size: 14.0, line: 18.0, w: .Px(if p.is_area { 220.0 } else { 260.0 }), key: "paper", code: p.code.clone())
         if reply.submitted { p.is_submitted = true }
     }
 }
@@ -26,7 +26,7 @@ fn Page.press(mut p: Page, mut ui: Ui, mut fonts: typeface.Fonts, combination: s
         from += if rest.starts_with("alt+") { 4 } else if rest.starts_with("shift+") { 6 } else { 5 }
     }
     let key = combination[from..].clone()
-    let types = is_single(key) && !mods.ctrl && !mods.meta
+    let types = is_single(key) && !mods.ctrl && !mods.meta && !mods.alt
     p.send(mut ui, mut fonts, .Key(Key { key: key.clone(), mods }))
     if types { p.send(mut ui, mut fonts, .Text(key)) }
 }
@@ -48,36 +48,46 @@ fn open_page(mut ui: Ui, mut p: Page, mut fonts: typeface.Fonts) {
     ui.frame(PAGE, 1.0, mut fonts) { ui => paper(mut p, mut ui) }
 }
 
-test "keys edit as in Chromium" { provide { std.sys.SystemFs } {
+priv fn check_keys(suite: str, platform: Keys = .Pc) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
     defer fonts.close()
-    let source = std.sys.Fs.read_text("app/widget/fixtures/editing.json")?
+    let source = std.sys.Fs.read_text("app/widget/fixtures/$suite.json")?
+    let code = suite == "code"
     let cases = std.json.Cursor.new(source)
     let index: u64 = 0
     let wrong = ""
     while cases.next_elem()? is .Some(row) {
         let ui = Ui.new()
-        ui.font = LIBERATION
-        let p = Page { text: row.field("text")?.as_str()?, is_area: row.field("area")?.as_bool()? }
+        ui.keys = platform
+        ui.font = if code { 3 } else { LIBERATION }
+        let p = Page { text: row.field("text")?.as_str()?, is_area: code || row.field("area")?.as_bool()? }
+        if code { p.code = .Some(CodeStyle {}) }
         open_page(mut ui, mut p, mut fonts)
         ui.fields[0].anchor = row.field("at")?.as_f64()?.to_u64()
-        ui.fields[0].head = ui.fields[0].anchor
+        ui.fields[0].head = if code { row.field("head")?.as_u64()? } else { ui.fields[0].anchor }
         let steps = row.field("steps")?
         let n: u64 = 0
         while steps.next_elem()? is .Some(step) {
             let keys = step.index(0)?.as_str()?
             let before = shown(ui)
-            if keys.ends_with("Up") || keys.ends_with("Down") {
+            if !code && (keys.ends_with("Up") || keys.ends_with("Down")) {
                 ui.fields[0].column = .None
                 ui.fields[0].ends_line = false
             }
-            p.press(mut ui, mut fonts, keys)
+            let chord = if platform is .Mac {
+                match keys {
+                    "alt+l" => "ctrl+l"
+                    "ctrl+y" => "meta+shift+z"
+                    _ => keys.replace("ctrl+", "meta+")
+                }
+            } else { keys }
+            p.press(mut ui, mut fonts, chord)
             let text = step.index(1)?.as_str()?
             let anchor = step.index(2)?.as_f64()?.to_u64()
             let head = step.index(3)?.as_f64()?.to_u64()
             let f = ui.fields[0]
             if f.text != text || f.anchor != anchor || f.head != head {
-                wrong.push("\n$index.$n $keys: $before -> ${shown(ui)}, not $text $anchor $head")
+                wrong.push("\n$index.$n $chord: $before -> ${shown(ui)}, not $text $anchor $head")
                 break
             }
             n += 1
@@ -85,7 +95,14 @@ test "keys edit as in Chromium" { provide { std.sys.SystemFs } {
         index += 1
     }
     if !wrong.is_empty() { std.test.fail_msg(wrong) }
-    assert index == 120
+    if code { assert index > 0 } else { assert index == 120 }
+}
+
+test "keys edit as in Chromium" { provide { std.sys.SystemFs } { check_keys("editing")? } }
+
+test "Mermaid keys edit as in CodeMirror" { provide { std.sys.SystemFs } {
+    check_keys("code")?
+    check_keys("code", .Mac)?
 } }
 
 test "macOS has its own keys" { provide { std.sys.SystemFs } {

@@ -9,6 +9,7 @@ Cutboard is MIT licensed. Parts of it are ports of other projects or contain the
 - [perfect-freehand](https://github.com/steveruizok/perfect-freehand), in `app/sketch`. Copyright (c) 2021 Stephen Ruiz Ltd.
 - [tinycolor2](https://github.com/bgrins/TinyColor), in `app/model`. Copyright (c), Brian Grinstead, http://briangrinstead.com.
 - [fuzzy](https://github.com/mattyork/fuzzy), in `app/chrome`. Copyright (c) 2012 Matt York.
+- [CodeMirror](https://codemirror.net/) commands and selection mapping, in `app/widget`. Copyright (C) 2018-2021 by Marijn Haverbeke <marijn@haverbeke.berlin> and others.
 - [Tabler Icons](https://github.com/tabler/tabler-icons), by way of Excalidraw, in `app/widget/icon_data.blood`. Copyright (c) 2020-2026 Paweł Kuna.
 - [Lobe Icons](https://github.com/lobehub/lobe-icons): the list of logos in `assets/catalog/lobe-logos.json`, which says where each is. Copyright (c) 2023 LobeHub. The logos themselves are trademarks of their owners. See `assets/catalog/LICENSE.txt`.
 - Pele, `@excalidraw/mermaid-to-excalidraw` and Mermaid, in `app/mermaid`. See `app/mermaid/LICENSES.txt`.

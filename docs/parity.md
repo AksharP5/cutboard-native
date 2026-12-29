@@ -121,7 +121,7 @@ The tests compare the dialogs, the sidebar and the overlays with captures of the
 - The menu and the command palette have "New project" and "Open project". A project is a folder of drawings.
 - A library from a link is added after a question, as upstream does, but in a dialog of the app and not of the browser. There is none if the libraries page was opened from this window. The website returns to `cutboard-native://library`, which the installed app registers; the window that was used last gets the library.
 - The sheets of paper over a file that is being dropped stand still. Upstream moves them for as long as the file is there.
-- Code for a Mermaid diagram is set in Cascadia, reads from left to right in every language, and has undo, indentation and colors, but not the other keys of CodeMirror, such as those for comments.
+- The Mermaid editor uses Cascadia and reads left to right. Alt+Up/Down moves lines. Add Shift to copy them. Ctrl+[ and Ctrl+] change indentation, Ctrl+Shift+K deletes lines and Alt+L selects them. On macOS use Command in place of Ctrl and Ctrl+L to select lines. CodeMirror's multiple cursors and syntax navigation are missing.
 - The arrow for Enter is not in the fonts, so shortcuts say "Enter".
 - The arrows in the line of hints come from another font than upstream's, which takes them from the system.
 - The translated "Full screen" button beside a generated page activates it once the web view accepts. Until the page has been laid out for the larger window, its old picture is shown enlarged.

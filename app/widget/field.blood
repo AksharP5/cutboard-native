@@ -2,11 +2,11 @@
 namespace widget
 
 /// One step of undo: the text on its other side, and the selection before and after it.
-struct Edit { text: str, before: (u64, u64), after: (u64, u64) }
+struct Edit { text: str, before: (u64, u64), after: (u64, u64), can_redo: bool = true }
 
-/// `None` is an edit of its own. `Type` is typing, breaking lines and deleting ahead, `Erase` deleting back.
+/// `None` is an edit of its own. `Lines` lets consecutive line deletions share an undo step in code.
 @derive(Copy, Eq)
-enum EditKind { None, Type, Erase }
+enum EditKind { None, Type, Erase, Lines }
 
 /// What the pointer selects by: characters, words, or lines.
 @derive(Copy, Eq)
@@ -35,6 +35,7 @@ struct Field {
     undo: Vec<Edit> = []
     redo: Vec<Edit> = []
     kind: EditKind = .None
+    line_edits: Vec<LineEdit> = []
     preedit: Option<Preedit> = .None
     /// The column that moving up and down keeps to.
     column: Option<f64> = .None
@@ -135,6 +136,7 @@ pub fn Ui.field(mut ui: Ui, name: str, mut value: str, f: FieldStyle = FieldStyl
     }
     let kind = Type { size: f.size, weight: f.weight, line: f.line, spacing: f.spacing, family: f.family }
     let setting = ui.set_font(kind)
+    if f.code.is_some() { setting.tab_size = CODE_TAB }
     if ui.fields[k].setting != setting {
         ui.fields[k].setting = setting
         ui.must_layout = true
@@ -292,7 +294,7 @@ fn Field.aim_at(f: Field, x: f64, y: f64) -> Aim {
 /// What is nearest in a line. Past the end of one that wraps, that is behind the spaces it breaks after.
 fn Field.aim_in(f: Field, k: u64, x: f64) -> Aim {
     let line = f.lines[k]
-    let at = std.num.min(line.from + line.layout.pressed_at(x, f.is_rtl(line.from)), f.text.len())
+    let at = std.num.min(line.from + line.layout.pressed_at(x, f.is_rtl(line.from), f.code.is_some()), f.text.len())
     let .Some(next) = f.wraps_at(k) else { return Aim { at, x } }
     if at == line.to && line.layout.graphemes.all({ g => x < g.left || x > g.right }) { at = next }
     Aim { at, x, ends_line: at == next }
