@@ -10,6 +10,7 @@ import argparse
 import json
 import math
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -109,7 +110,7 @@ class App:
         self.path, self.folder, self.shots, self.hands = Path(program), Path(folder), Path(shots), Hands()
         self.env = os.environ | ({"CUTBOARD_HOME": str(self.folder / "home")} if home else {})
         self.log = open(self.folder / f"program-{time.monotonic_ns()}.log", "w+")
-        self.program = subprocess.Popen([str(self.path), *map(str, arguments)], env=self.env, cwd=self.folder, stdout=self.log, stderr=self.log)
+        self.program = subprocess.Popen([str(self.path), *map(str, arguments)], env=self.env | {"SDL_EVENT_LOGGING": "1"}, cwd=self.folder, stdout=self.log, stderr=self.log)
         wait_for(self.window, "window", 10)
         if at:
             system.place(self.window(), *at)
@@ -489,7 +490,7 @@ def file_manager(start, folder):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("program", type=Path)
-    parser.add_argument("--shots", type=Path, default=Path("shots"), help="where to keep screenshots")
+    parser.add_argument("--shots", type=Path, default=Path("shots"), help="where to keep screenshots, and the events and drawings of a step that failed")
     parser.add_argument("--only", help="part of the name of the steps to run")
     options, failed = parser.parse_args(), []
     options.shots.mkdir(parents=True, exist_ok=True)
@@ -512,9 +513,15 @@ def main():
                 failed.append(do.__name__)
                 print(f"FAIL  {do.__name__}\n{traceback.format_exc()}", flush=True)
                 system.look().save(options.shots / f"failed-{do.__name__}.png")
-            for app in apps:
-                if said := app.end():
-                    print(said[-2000:], flush=True)
+            for i, app in enumerate(apps):
+                said = app.end()
+                if own := "".join(line for line in said.splitlines(True) if "SDL EVENT: " not in line):
+                    print(own[-2000:], flush=True)
+                if do.__name__ in failed:
+                    (options.shots / f"failed-{do.__name__}-{i}.log").write_text(said, "utf-8")
+            if do.__name__ in failed:
+                for i, drawing in enumerate(Path(folder).rglob("*.excalidraw")):
+                    shutil.copy(drawing, options.shots / f"failed-{do.__name__}-{i}.excalidraw")
     sys.exit(1 if failed else 0)
 
 
