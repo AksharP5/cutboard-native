@@ -27,7 +27,7 @@ rm -rf "$FRAMEWORK/Headers" "$FRAMEWORK/Versions/A/Headers" "$FRAMEWORK/Versions
 
 say "link"
 clang -arch arm64 "-mmacosx-version-min=$MINIMUM" -o "$CONTENTS/MacOS/cutboard" "$WORK"/objects/*.o \
-    -F "$CONTENTS/Frameworks" -framework SDL3 -Wl,-rpath,@executable_path/../Frameworks -Wl,-dead_strip
+    -F "$CONTENTS/Frameworks" -framework SDL3 -framework AppKit -lobjc -Wl,-rpath,@executable_path/../Frameworks -Wl,-dead_strip
 strip -x "$CONTENTS/MacOS/cutboard"
 
 say "package $NAME"

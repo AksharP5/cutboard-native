@@ -372,12 +372,21 @@ def web_page(start, folder):
     assert seen["address"] == "data:text/html", seen
     assert 590 <= seen["width"] <= 600 and seen["height"] == 400 and any(c.get("value") == "abc" for c in seen["controls"]), seen
     assert "NOT_SUPPORTED" in agent("pointer", x=100, y=37)
+    before = a.window()
     shown = agent("fullscreen", enabled=True)
     time.sleep(2)
     a.shot("page-fullscreen")
     assert shown["fullscreen"] is True and agent("inspect")["width"] > 900, shown
     assert agent("fullscreen", enabled=False)["fullscreen"] is False
     wait_for(lambda: agent("inspect")["width"] == seen["width"], "page back in the drawing")
+    if sys.platform == "darwin":
+        # WebKit moves the view to a separate Space. The drawing must keep its size and position.
+        def restored():
+            w = a.window()
+            return w and near((w.x, w.y, w.width, w.height), (before.x, before.y, before.width, before.height))
+
+        wait_for(restored, "window back at its original size and position")
+        a.shot("page-restored")
     sound = a.call("browser_audio", '{"muted":true}', file=path)
     assert sound.returncode == 0 and json.loads(sound.stdout)["muted"] is True, sound.stderr
     # Recreate the web view while the element is out of sight. Inspection still uses its full layout.

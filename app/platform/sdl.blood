@@ -1,6 +1,12 @@
 /// The SDL 3.4 entry points this package calls, with its own C callbacks and the few system calls SDL does not cover. Pointers to SDL's own objects are opaque `u64` words that only this package mints.
 namespace platform
 
+@repr(transparent)
+pub struct WindowClass { priv raw: u64 }
+
+@repr(C)
+pub struct CocoaRect { x: f64, y: f64, width: f64, height: f64 }
+
 pub shareable extern service Sdl {
     fn init(flags: u32) -> bool = "SDL_Init";
     fn quit() = "SDL_Quit";
@@ -147,6 +153,13 @@ pub shareable extern service Sdl {
     fn signal_hook() -> std.ffi.CFn<fn(i32) -> ()>;
     @c_symbol("platform_signal_quit")
     fn signal_quit_hook() -> std.ffi.CFn<fn(u64) -> ()>;
+
+    @target(os: "macos")
+    @objc_class("NSWindow")
+    fn mac_window_class() -> WindowClass;
+    @target(os: "macos")
+    @objc("contentRectForFrameRect:styleMask:")
+    fn mac_content(class: WindowClass, move rect: CocoaRect, style: u64) -> CocoaRect;
 
     @target(os: "macos")
     fn mac_signal(signal: i32, handler: std.ffi.CFn<fn(i32) -> ()>) -> u64 = "signal";

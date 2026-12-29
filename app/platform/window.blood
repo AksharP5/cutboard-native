@@ -50,11 +50,12 @@ pub fn App.open_window(mut _app: App, options: WindowOptions) -> Window needs { 
         let _ = Sdl.set_number_property(props, c"SDL.window.create.height", (options.height * to_units).to_i64())
         let _ = Sdl.set_number_property(props, c"SDL.window.create.flags", HIDDEN | RESIZABLE | HIGH_PIXEL_DENSITY)
     }
+    if std.os.target() is .MacOs { fit_mac_window(props, options) }
     let handle = Sdl.create_window(props)
     Sdl.destroy_properties(props)
     if handle == 0 { fail sdl_error("open a window") }
     errdefer Sdl.destroy_window(handle)
-    fit_to_screen(handle)
+    if std.os.target() is .Windows { fit_to_screen(handle) }
 
     let render_props = Sdl.create_properties()
     let _ = Sdl.set_pointer_property(render_props, c"SDL.renderer.create.window", handle)
@@ -69,10 +70,24 @@ pub fn App.open_window(mut _app: App, options: WindowOptions) -> Window needs { 
     window
 }
 
-/// Puts a new window, with its title bar and edges, in the middle of the free part of the screen, and makes it smaller if it is too large for it.
-/// SDL leaves out the title bar when it places a window. The window managers of Linux do this themselves.
+/// Cocoa constrains the visible frame, but SDL remembers the requested one for restoration.
+/// Its Cocoa driver doesn't implement SDL_GetWindowBordersSize. Ask AppKit before creating the window.
+priv fn fit_mac_window(props: u32, options: WindowOptions) needs { Sdl } {
+    let area: [i32; 4] = [0; 4]
+    if !Sdl.get_display_usable_bounds(Sdl.get_primary_display(), mut area) { return }
+    let frame = CocoaRect { x: 0.0, y: 0.0, width: area[2].to_f64(), height: area[3].to_f64() }
+    // SDL's titled, closable, miniaturizable and resizable window.
+    let room = Sdl.mac_content(Sdl.mac_window_class(), move frame, 15)
+    let width = options.width.min(room.width).to_i64()
+    let height = options.height.min(room.height).to_i64()
+    let _ = Sdl.set_number_property(props, c"SDL.window.create.width", width)
+    let _ = Sdl.set_number_property(props, c"SDL.window.create.height", height)
+    let _ = Sdl.set_number_property(props, c"SDL.window.create.x", area[0].to_i64() + (area[2].to_i64() - width) / 2)
+    let _ = Sdl.set_number_property(props, c"SDL.window.create.y", area[1].to_i64() + area[3].to_i64() - (room.height.to_i64() + height) / 2)
+}
+
+/// On Windows the size of the borders is available once the hidden window exists.
 priv fn fit_to_screen(handle: u64) needs { Sdl } {
-    if std.os.target() is .Linux { return }
     let area: [i32; 4] = [0; 4]
     let top: i32 = 0
     let left: i32 = 0
