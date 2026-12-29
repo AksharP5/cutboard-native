@@ -30,3 +30,37 @@ writeFixture("typeface", "word_moves", texts.map((text, i) => [text, linux[i]![0
 let same = 0;
 for (let i = 0; i < texts.length; i++) if (JSON.stringify(linux[i]) === JSON.stringify(windows[i])) same++;
 console.log(`${same} of ${texts.length} texts have the same moves on both`);
+
+// A double click in a dictionary script, and the two word moves that span the same selection.
+const paragraphs = [
+  "你好世界", "中文分词测试", "明天去学校", "私は学生です", "東京都に行きます", "ここでコーヒーを飲む",
+  "ภาษาไทยภาษาไทย", "ພາສາລາວ", "ភាសាខ្មែរខ្មែរ", "ကမ္ဘာမြေ", "Rock中文测试Hello", "𠮷野家日本語", "27ภาษาไทย", "123々",
+];
+const selections = await inBrowser<string[], string[][]>(paragraphs, `
+  const box = document.createElement("div"), area = document.createElement("textarea");
+  document.body.append(box, area);
+  return input.map(text => {
+    area.value = box.textContent = text;
+    area.focus();
+    const go = (at, way) => {
+      area.setSelectionRange(at, at);
+      getSelection().modify("move", way, "word");
+      return area.selectionStart;
+    };
+    const words = [];
+    for (let start = 0; start < text.length;) {
+      const range = document.createRange();
+      range.setStart(box.firstChild, start);
+      range.collapse(true);
+      range.expand("word");
+      const end = range.endOffset;
+      if (range.startOffset !== start || end <= start || go(start, "forward") !== end || go(end, "backward") !== start) {
+        throw new Error("Different word boundaries in " + text + " at " + start);
+      }
+      words.push(range.toString());
+      start = end;
+    }
+    return words;
+  });
+`);
+writeFixture("cutboard", "dictionary", selections);

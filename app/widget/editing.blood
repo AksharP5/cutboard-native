@@ -223,7 +223,7 @@ fn Field.take_key(mut f: Field, k: Key, is_mac: bool, mut requests: Vec<Request>
             let next = if to_edge {
                 if is_ahead { f.line_end() } else { f.line_start() }
             } else if by_word {
-                if is_ahead { typeface.next_word(f.text, f.head, !is_mac && STARTS_WORDS) } else { typeface.previous_word(f.text, f.head) }
+                if is_ahead { typeface.next_word(f.text, f.head, !is_mac && STARTS_WORDS, f.words) } else { typeface.previous_word(f.text, f.head, f.words) }
             } else if from != to && !m.shift {
                 if f.line_of(from) == f.line_of(to) { if (f.edge_of(from) > f.edge_of(to)) == is_right { from } else { to } } else if is_ahead { to } else { from }
             } else if is_ahead {
@@ -242,7 +242,7 @@ fn Field.take_key(mut f: Field, k: Key, is_mac: bool, mut requests: Vec<Request>
         "Home" => if !is_mac { f.go(if m.ctrl { 0 } else { f.line_start() }, m.shift) }
         "End" => if !is_mac { if m.ctrl { f.go(f.text.len(), m.shift) } else { f.go_to_end(m.shift) } }
         "Backspace" => {
-            let start = if to_edge { f.line_start() } else if by_word { typeface.previous_word(f.text, f.head) } else { previous_char(f.text, f.head) }
+            let start = if to_edge { f.line_start() } else if by_word { typeface.previous_word(f.text, f.head, f.words) } else { previous_char(f.text, f.head) }
             if by_word && f.code.is_none() { f.kind = .None }
             f.erase(start, .Erase)
         }
@@ -253,7 +253,7 @@ fn Field.take_key(mut f: Field, k: Key, is_mac: bool, mut requests: Vec<Request>
                 requests.push(.Copy(words))
             } else {
                 if by_word && f.code.is_none() { f.kind = .None }
-                f.erase(if by_word { typeface.next_word(f.text, f.head, false) } else { typeface.next_grapheme(f.text, f.head) }, if f.code.is_some() { .Erase } else { .Type })
+                f.erase(if by_word { typeface.next_word(f.text, f.head, false, f.words) } else { typeface.next_grapheme(f.text, f.head) }, if f.code.is_some() { .Erase } else { .Type })
             }
         }
         "Enter" => {
@@ -415,7 +415,7 @@ fn Field.span_at(f: Field, aim: Aim) -> (u64, u64) {
     let at = aim.at
     match f.grain {
         .Char => (at, at)
-        .Word => if f.is_area && at < f.text.len() && f.text.byte(at) == '\n' { (at, at + 1) } else { typeface.word_at(f.text, at) }
+        .Word => if f.is_area && at < f.text.len() && f.text.byte(at) == '\n' { (at, at + 1) } else { typeface.word_at(f.text, at, f.words) }
         .Line => {
             let (from, to) = f.paragraph_at(at)
             (from, if to < f.text.len() { to + 1 } else { to })

@@ -98,6 +98,8 @@ The text area of upstream is `Editor.text_editor`, which holds a `widget.Field`:
 
 A typed or pasted text stops growing at the panels beside it, and the view moves when the caret goes under one. Whoever draws the panels keeps `e.ui.panels` up to date.
 
+**Words without spaces.** On a word shortcut or a double click, the window supplies the focused field with word endings from the system ICU dictionary when the text needs it. The field reuses those offsets only for matching text. The editor keeps Chromium’s rules for punctuation, spaces and other scripts. Record selections and word moves in Chromium with `oracle/typeface-words.ts`.
+
 **Text waits for its fonts.** A character that no open font has is as wide as the box that stands for it, so nothing is measured before the installed fonts have been searched for it. Before each event, whoever drives the editor asks `Editor.waits_for_fonts(event)`. If the answer is yes, that event and all after it wait until `Fonts.add` has had the answer of the search, also when it found nothing. The window searches on a thread of its own and goes on drawing meanwhile (`Desk.held`). A drawing that is opened keeps the sizes in its file, so it waits for nothing.
 
 `oracle/editor/text-area.ts` runs the real `App` in a real Chrome, since the text area is the browser's own work: keys, the mouse, undo and input methods, on wrapped, right to left, turned and labelled text. `text_area_tests.blood` replays that.

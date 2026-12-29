@@ -14,6 +14,8 @@ blood test app/platform
 blood build cutboard.main -o build/cutboard
 ```
 
+For dictionary-based word selection, Cutboard uses the system ICU library on demand. The word selection test in `app/cutboard` needs it. On Linux this is `libicuuc.so` (versions 64 through 84), supplied by the distro’s ICU runtime package. The app still runs without it.
+
 For screen reader support in a development build, put the matching AccessKit C library next to the executable. The file is `libaccesskit.so` on Linux, `libaccesskit.dylib` on macOS and `accesskit.dll` on Windows. A build without the library still runs.
 
 `platform.demo.main` is a small drawing pad that uses every window, input and clipboard feature and prints each event it gets. Build it the same way. `--for MS` makes it quit by itself and `--shot FILE` first saves what the window shows as a PAM image. With an SDL driver that has no screen it runs anywhere:
@@ -124,6 +126,7 @@ python scripts/e2e/systems.py PROGRAM --shots shots [--only NAME]
 | `draws` | Every tool, text outside ASCII, saving with the system's dialog, undo and redo, closing, opening again |
 | `accessibility` | Select Rectangle through Windows UI Automation or macOS Accessibility, draw with it and check the resulting shape |
 | `clipboard` | Text and a picture from another program, and back |
+| `word_selection` | Select the last word of a Chinese phrase by keyboard and copy it to the system clipboard |
 | `keeps_work` | The question about unsaved work, and what comes back after the program is killed |
 | `agents` | An MCP client and the command line change the drawing in the open window |
 | `web_page` | A page in the drawing: a click activates it, and it gets the keyboard. An agent looks at it, shows it on the whole window, silences it and loads it again |

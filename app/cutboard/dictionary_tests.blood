@@ -1,0 +1,30 @@
+/// Selection from Chromium's text area and DOM Range in oracle/typeface-words.ts.
+namespace cutboard
+
+test "double click and word keys select the same words as Chromium" {
+    provide { std.sys.SystemFs, std.Unsafe } {
+        provide { platform.Icu } {
+            let dictionary = platform.Dictionary.new()
+            let breaks = typeface.WordBreaks.new()
+            let source = std.sys.Fs.read_text("app/cutboard/fixtures/dictionary.json")?
+            let cases = std.json.Cursor.new(source)
+            while cases.next_elem()? is .Some(row) {
+                let values = row
+                let text = ""
+                let spans: Vec<(u64, u64)> = []
+                while values.next_elem()? is .Some(value) {
+                    let start = text.len()
+                    text.push(value.as_str()?)
+                    spans.push((start, text.len()))
+                }
+                breaks.prepare(text) { s => dictionary.ends(s) }
+                for (start, end) in spans {
+                    std.test.assert_eq(text, typeface.word_at(text, start, breaks), (start, end))
+                    std.test.assert_eq(text, typeface.previous_word(text, end, breaks), start)
+                    std.test.assert_eq(text, typeface.next_word(text, start, false, breaks), end)
+                }
+            }
+            dictionary.close()
+        }
+    }
+}

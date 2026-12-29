@@ -4,6 +4,7 @@ namespace cutboard
 pub linear struct Desk {
     window: platform.Window
     accessibility: access.Bridge
+    dictionary: platform.Dictionary = platform.Dictionary.new()
     editor: editor.Editor
     chrome: chrome.Chrome
     /// What the editor wants the cursor to be where the interface doesn't say.
@@ -140,7 +141,7 @@ fn entropy() -> u64 needs { std.sys.Random, std.sys.Clock } {
 pub enum Next { Wait, Frame, Quit }
 
 /// Handles every event that is waiting, starting with `first`, and shows the result.
-pub fn Desk.turn(mut d: Desk, mut app: platform.App, door: service.Door, move first: Option<platform.Event>) -> Next needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native, access.Kit } fails { platform.Error } {
+pub fn Desk.turn(mut d: Desk, mut app: platform.App, door: service.Door, move first: Option<platform.Event>) -> Next needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native, access.Kit, platform.Icu } fails { platform.Error } {
     let next = move first
     while move next is .Some(event) {
         d.handle(mut app, event)?
@@ -161,10 +162,11 @@ priv fn Desk.answer_eye_dropper(mut d: Desk, mut app: platform.App) needs { std.
     for request in move asked { d.fulfil(mut app, move request) }
 }
 
-pub fn Desk.close(move d: Desk) needs { std.sys.Fs, platform.Sdl, web.Native, access.Kit } {
+pub fn Desk.close(move d: Desk) needs { std.sys.Fs, platform.Sdl, web.Native, access.Kit, platform.Icu } {
     d.settings.keep(d.current_settings())
     let now = d.time.now()
-    let Desk { window, editor, chrome, host, pages, accessibility, .. } = move d
+    let Desk { window, editor, chrome, host, pages, accessibility, dictionary, .. } = move d
+    dictionary.close()
     accessibility.close()
     pages.close()
     host.close(mut editor, now)
@@ -187,7 +189,7 @@ pub fn Desk.fit_window(mut d: Desk, mut app: platform.App) needs { std.sys.Fs, s
     d.arrive_again()
 }
 
-pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Event) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native, access.Kit } fails { platform.Error } {
+pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Event) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native, access.Kit, platform.Icu } fails { platform.Error } {
     if d.accessibility.handle(d.window, event, mut d.chrome.ui) { return }
     if d.pages.handle(mut app, mut d.window, event, d.time.now())? {
         // The pointer is no longer over the interface.
@@ -221,14 +223,16 @@ pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Even
         .Pointer(p) => {
             d.buttons = p.buttons
             if p.buttons != 0 { d.arrival = .None }
-            if pointer_of(p, app.samples(), d.time.of(p.time_ns)) is .Some(pointer) { d.send(mut app, .Pointer(move pointer)) }
+            if pointer_of(p, app.samples(), d.time.of(p.time_ns)) is .Some(pointer) {
+                if p.phase is .Down { d.input(mut app, .Pointer(move pointer)) } else { d.send(mut app, .Pointer(move pointer)) }
+            }
         }
         .PointerLeave { .. } => d.send(mut app, .PointerLeave)
         .Wheel(w) => d.send(mut app, .Wheel(wheel_of(w, d.buttons)))
         .Pinch(p) => d.send(mut app, .Pinch(pinch_of(p)))
         .Key(k) => {
             d.arrival = .None
-            d.send(mut app, .Key(key_of(k)))
+            d.input(mut app, .Key(key_of(k)))
         }
         .Text { text, .. } => d.send(mut app, .Text { text })
         .Compose(c) => d.send(mut app, .Compose(composition_of(c)))
@@ -244,6 +248,25 @@ pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Even
         .Dialog(answer) => d.on_dialog(mut app, move answer)
         .Timer { id } => { if id == NEXT_FRAME { d.tick(mut app) } }
         _ => {}
+    }
+}
+
+/// Deferred input comes here after its fonts arrive, when earlier events may have changed the text.
+fn Desk.input(mut d: Desk, mut app: platform.App, move event: editor.Event) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native, platform.Icu } {
+    let by_word = match event {
+        .Key(k) => k.down && (if editor.IS_DARWIN { k.mods.alt } else { k.mods.ctrl }) && k.key is "ArrowLeft" | "ArrowRight" | "Backspace" | "Delete"
+        .Pointer(p) => p.phase is .Down && p.clicks % 3 == 2
+        _ => false
+    }
+    if by_word && d.held.is_empty() { prepare_words(mut d.dictionary, mut d.chrome.ui, mut d.editor.text_editor) }
+    d.send(mut app, move event)
+}
+
+priv fn prepare_words(mut dictionary: platform.Dictionary, mut ui: widget.Ui, mut canvas: editor.TextEditor) needs { platform.Icu } {
+    if ui.is_typing() {
+        ui.prepare_words { text => dictionary.ends(text) }
+    } else {
+        canvas.prepare_words { text => dictionary.ends(text) }
     }
 }
 
