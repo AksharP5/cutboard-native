@@ -341,11 +341,10 @@ def selecting_text(s):
     h, d = s.hands, s.desktop
     h.key("t")
     h.click(600, 430)
-    time.sleep(0.2)
     h.type("one two")
-    # Sooner it would be the third press, which selects the line.
-    time.sleep(0.6)
-    h.click(620, 430, times=2)
+    # The two nearby clicks select a word even just after placing the text.
+    h.click(620, 430)
+    h.click(622, 431)
     s.shot("selected-word")
     h.type("1")
     h.key("End")
@@ -388,9 +387,7 @@ def menu_of_a_text(s):
     h, d = s.hands, s.desktop
     h.key("t")
     h.click(600, 430)
-    time.sleep(0.2)
     h.type("one two")
-    time.sleep(0.6)
     h.click(620, 430, times=2)
     h.click(615, 432, button=RIGHT)
     time.sleep(0.3)
