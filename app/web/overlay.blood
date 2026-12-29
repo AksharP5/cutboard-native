@@ -35,6 +35,9 @@ struct Post {
     gates: Vec<Gate> = []
     /// The views are gone. A late callback finds this instead of nothing.
     is_closed: bool = false
+    window: u64
+    /// macOS: the window's saved frame, an `NSString`, while a page has a screen of its own.
+    place: u64 = 0
 }
 
 /// One page's view.
@@ -83,7 +86,8 @@ priv enum Job {
 
 /// A box of `Overlay`, or why there can be none.
 fn open_overlay(waker: platform.Waker, window: platform.Window, options: Options) -> u64 needs { Native, platform.Sdl } fails { NoViews } {
-    let raw = std.hot.box_new(Overlay { post: std.hot.box_new(Post { waker }), window: window.native_handle(), origin: options.origin(), muted: options.muted })
+    let handle = window.native_handle()
+    let raw = std.hot.box_new(Overlay { post: std.hot.box_new(Post { waker, window: handle }), window: handle, origin: options.origin(), muted: options.muted })
     overlay_do(raw, .Start { data: options.data.clone() })
     let trouble = std.hot.with_box<Overlay, Option<str>>(raw) { o => o.trouble.clone() }
     if trouble is .Some(reason) {
