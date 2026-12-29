@@ -52,9 +52,6 @@ fn Desk.show_drawing(mut d: Desk, path: Option<str>) -> Shown needs { std.sys.Fs
         if why.code == "BUSY" && service.raise_other(d.host.session.places, path, .None) { return .Elsewhere }
         return .Nowhere(why.message.clone())
     }
-    d.drawing += 1
-    d.view.reset()
-    d.images = render.ImageCache.new()
     d.editor.state.show_welcome_screen = true
     if path is .Some(p) { if service.folder_of(p) is .Some(folder) { d.folder = folder.to_owned() } }
     if d.host.session.file.is_recovered { d.editor.toast(model.Toast { message: "app.recovered", closable: true, duration: .Some(8000.0) }) }
@@ -191,6 +188,7 @@ fn Desk.serve(mut d: Desk, mut app: platform.App, door: service.Door) needs { st
     d.answer_page_calls(door)
     d.host.session.open_pages = d.pages.open_ids()
     d.due = d.host.turn(mut d.editor, door, d.time.now())
+    d.follow_file()
     d.serve_assets(door)
     d.serve_project(mut app)
     d.take_page_calls(door)
@@ -200,7 +198,6 @@ fn Desk.serve(mut d: Desk, mut app: platform.App, door: service.Door) needs { st
     if d.host.is_ending { d.is_closing = true }
     if d.host.session.revision != before { d.chrome.invalidate() }
     d.follow_language()
-    d.follow_file()
 }
 
 /// Both the menu and `set_language` change the language.
@@ -212,8 +209,14 @@ priv fn Desk.follow_language(mut d: Desk) {
     d.chrome.invalidate()
 }
 
-/// Tells the editor where Ctrl+S saves to. The untitled drawing saves itself, so there it asks for a name.
+/// A new drawing may reuse the old one's element and file IDs. Retire its views before serving new calls.
 priv fn Desk.follow_file(mut d: Desk) needs { platform.Sdl, web.Native } {
+    if d.drawing != d.host.session.document_number {
+        d.drawing = d.host.session.document_number
+        d.pages.reset()
+        d.images = render.ImageCache.new()
+        d.view.reset()
+    }
     let file = d.host.session.file
     let active: Option<str> = if file.saves_itself { .None } else { file.path.clone() }
     if d.editor.file_actions.active_file != active { d.editor.file_actions.active_file = move active }
