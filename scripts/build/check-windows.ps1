@@ -13,7 +13,8 @@ try {
     Set-Content -LiteralPath "$to\plan.excalidraw" -Value 'plan'
     & "$Package\install.ps1" -To $to
     Copy-Item -LiteralPath "$Package\install.ps1" -Destination $to
-    & "$to\install.ps1" -To "$to\"
+    $alias = (New-Object -ComObject Scripting.FileSystemObject).GetFolder($to).ShortPath
+    & "$to\install.ps1" -To "$alias\"
     $version = & "$to\cutboard.com" --version
     if ($LASTEXITCODE -ne 0 -or $version -notlike 'cutboard *') { throw 'Could not run the installed program' }
     & "$to\uninstall.ps1"

@@ -2,8 +2,9 @@
 # Double-click install.cmd to run it.
 param([string]$To = "$env:LOCALAPPDATA\Programs\Cutboard")
 $ErrorActionPreference = 'Stop'
-$here = $PSScriptRoot
-$To = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($To).TrimEnd('\')
+# The same folder can appear under a long name and an 8.3 alias, especially under TEMP.
+$here = [IO.Path]::GetFullPath($PSScriptRoot)
+$To = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($To)).TrimEnd('\')
 $exe = "$To\cutboard.exe"
 
 if ((Test-Path -LiteralPath $To) -and -not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "$To exists and is not a Cutboard installation" }
