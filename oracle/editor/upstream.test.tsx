@@ -554,7 +554,7 @@ const ending = (run: any) => new Proxy(run, {
 Object.assign(globalThis, { it: ending(it), test: ending(test) });
 
 // Snapshots differ in this setting, and a test that throws records no further. `waitFor` repeats what throws.
-const strict = globalThis.expect;
+const strict = expect;
 const { asyncWrapper } = getConfig();
 let waits = 0;
 configure({
@@ -563,7 +563,7 @@ configure({
     try { return await asyncWrapper(wait); } finally { waits--; }
   },
 });
-globalThis.expect = new Proxy(strict, { apply: (_, __, [value, message]) => (waits ? strict : strict.soft)(value, message) });
+Object.assign(globalThis, { expect: new Proxy(strict, { apply: (_, __, [value, message]) => (waits ? strict : strict.soft)(value, message) }) });
 
 beforeEach(() => {
   isOver = isLost = false;

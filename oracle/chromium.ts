@@ -34,7 +34,7 @@ export async function withPage<T>(use: (page: Page) => Promise<T>, flags: string
   const executable = chromiumExecutable();
   if (!executable) throw new Error("Chromium is not installed");
   const directory = mkdtempSync(join(tmpdir(), "chromium-page-"));
-  const env = systemFonts ? { ...Bun.env, ...onlyFonts(directory, systemFonts) } : Bun.env;
+  const env = systemFonts ? { ...process.env, ...onlyFonts(directory, systemFonts) } : process.env;
   const browser = Bun.spawn([executable, "--headless=new", "--no-sandbox", "--disable-gpu", "--font-render-hinting=none", "--remote-debugging-port=0", `--user-data-dir=${join(directory, "profile")}`, ...flags, "about:blank"], { stdout: "ignore", stderr: "pipe", env });
   const stop = () => process.exit(1), clean = () => { browser.kill("SIGKILL"); rmSync(directory, { recursive: true, force: true }); };
   process.once("SIGTERM", stop).once("SIGINT", stop).once("exit", clean);

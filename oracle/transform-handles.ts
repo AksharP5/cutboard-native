@@ -39,7 +39,7 @@ for (let n = 0; n < 260; n++) {
   const cropping = r.next() < 0.2;
   const hits = [];
   for (let k = 0; k < 14; k++) {
-    const box = r.pick(Object.values(every).filter(Boolean) as number[][]) ?? [e.x, e.y, 20, 20];
+    const box = r.pick(Object.values(every).filter(Boolean)) ?? [e.x, e.y, 20, 20];
     const p = r.next() < 0.6 ? [box[0]! + box[2]! * r.range(-0.2, 1.2), box[1]! + box[3]! * r.range(-0.2, 1.2)] : [e.x + e.width * r.range(-0.1, 1.1), e.y + e.height * r.pick([0, 1, r.next()])];
     const [x, y] = p.map((v) => cut(v)) as [number, number];
     hits.push([x, y, resizeTest(e, map, { selectedElementIds: { [e.id]: true }, croppingElementId: cropping ? "x" : null } as any, x, y, { value: zoom as any }, pointer, desktop) || ""]);

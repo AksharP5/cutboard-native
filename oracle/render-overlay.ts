@@ -174,7 +174,7 @@ export function overlayCases(width: number, height: number): Case[] {
     box(m, 300, 700);
     return {};
   });
-  return cases.map((c) => ({ ...c, view: { scrollX: width / 2, scrollY: height / 2, ...scaled(c.view, width, height) } }));
+  return cases.map((c) => ({ ...c, view: scaled(c.view, width, height) }));
 }
 
 /** Keeps the origin in the middle at every zoom. */

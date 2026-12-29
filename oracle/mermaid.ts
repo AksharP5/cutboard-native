@@ -172,7 +172,8 @@ export async function run(text: string, fontSize?: number) {
     const result = await parseMermaidToExcalidraw(text, config);
     const image = result.elements[0]?.type === "image" ? result.elements[0] : undefined;
     if (image) {
-      const data = Object.values(result.files)[0] as { dataURL: string };
+      const data = result.files && Object.values(result.files)[0];
+      if (!data) throw new Error("Mermaid returned an image without a file");
       const shown = Buffer.from(data.dataURL.slice("data:image/svg+xml;base64,".length), "base64").toString("utf8");
       if (shown !== svg && errors.length === 0) throw new Error("the image is not the SVG");
       svg = shown;

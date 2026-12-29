@@ -22,7 +22,8 @@ const measured = (font: string) => {
 };
 const { getContext } = HTMLCanvasElement.prototype;
 HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, ...args: unknown[]) {
-  const context = getContext.apply(this, args as ["2d"])!;
+  const context = getContext.apply(this, args as [string]);
+  if (!context || !("measureText" in context)) return context;
   context.measureText = text => ({ width: getLineWidth(text, measured(context.font)) }) as TextMetrics;
   return context;
 } as typeof getContext;

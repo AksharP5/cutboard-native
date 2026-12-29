@@ -2,7 +2,9 @@ import { appStates, bind, fixedPoint, sceneOf, shapes, silence, stateOf, worldOf
 import { rng, writeFixture } from "./fixture";
 import { cut, elementMaker, short, type AnyElement } from "./shape-scene";
 
-const { setFeatureFlag } = await import("@excalidraw/common");
+import type { NullableGridSize } from "@excalidraw/common";
+
+const { setFeatureFlag, DEFAULT_GRID_SIZE } = await import("@excalidraw/common");
 const B = await import("@excalidraw/element/binding");
 const { moveArrowAboveBindable } = await import("@excalidraw/element/arrowStacking");
 silence();
@@ -81,14 +83,14 @@ for (let n = 0; n < 300; n++) {
       const complex = r.next() < 0.35;
       const options = {
         newArrow: r.next() < 0.35, altKey: r.next() < 0.15, angleLocked: r.next() < 0.2, initialBinding: r.next() < 0.2,
-        ...(r.next() < 0.3 ? { gridSize: 20 } : {}), ...(r.next() < 0.5 ? { finalize: true } : {}),
+        ...(r.next() < 0.3 ? { gridSize: DEFAULT_GRID_SIZE as NullableGridSize } : {}), ...(r.next() < 0.5 ? { finalize: true } : {}),
       };
       const pointer = r.next() < 0.7 ? to : nearTarget();
       setFeatureFlag("COMPLEX_BINDINGS", complex);
       const dragged = new Map(moves.map(([i, x, y]) => [i!, { point: [x, y] }])) as AnyElement;
       record("drag", [moves, pointer, state, { ...options, complex }], () => {
         const plan = B.getBindingStrategyForDraggingBindingElementEndpoints(arrow, dragged, pointer[0]!, pointer[1]!, map, scene.getNonDeletedElements(), state, options);
-        const { finalize: _, ...rest } = options as AnyElement;
+        const { finalize: _, ...rest } = options;
         const done = B.bindOrUnbindBindingElement(arrow, dragged, pointer[0]!, pointer[1]!, scene, state, rest);
         return [strategy(plan.start), strategy(plan.end), strategy(done.start), strategy(done.end)];
       });
