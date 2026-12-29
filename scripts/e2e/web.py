@@ -28,6 +28,7 @@ PAGE = """<!doctype html><title>Test page</title>
 <select id=o style="left:140px;top:70px;width:100px;height:30px"><option>One<option>Two<option>Three</select>
 <a id=a href="/other" target=_blank style="left:260px;top:20px;width:100px;height:30px;background:#fff">Outside</a>
 <a id=d href="/file.zip" style="left:260px;top:70px;width:100px;height:30px;background:#fff">Download</a>
+<input id=pick type=file multiple style="left:260px;top:120px;width:220px;height:30px">
 <button id=f style="left:380px;top:20px;width:100px;height:30px">Full</button>
 <div id=w style="left:380px;top:70px;width:100px;height:30px;background:#fff;cursor:pointer">Hover</div>
 <div id=s style="left:20px;top:120px;width:200px;height:120px;overflow:auto;background:#fff"><div style="height:2000px">Scroll</div></div>
@@ -40,6 +41,9 @@ $('j').oninput = e => say('second', $('j').value)
 $('c').onchange = e => say('color', $('c').value)
 $('b').onclick = e => say('click', e.isTrusted)
 $('o').onchange = e => say('select', $('o').value)
+$('pick').onchange = async e => say('upload', await Promise.all(
+  [...e.target.files].map(async f => [f.name, await f.text()])
+))
 $('w').onmouseenter = e => say('hover', 1)
 $('s').onscroll = e => say('scroll', $('s').scrollTop)
 $('f').onclick = e => document.documentElement.requestFullscreen()
@@ -206,9 +210,20 @@ def try_page(desk, site, shots):
     hands.click(*at(310, 35))
     logged(f"Request.OpenUrl {{ 0: {site.address}/other }}")
     assert "/other" not in site.asked, "a link left the page"
+    desk.choose(None)
     hands.click(*at(310, 85))
-    time.sleep(0.5)
+    logged("file dialog cancelled")
     assert not list(desk.home.rglob("*.zip")), "a download was kept"
+    files = [["a 5%.txt", "first file"], ["b.txt", "second file"]]
+    for name, text in files:
+        (desk.home / name).write_text(text)
+    desk.choose("\n".join(str(desk.home / name) for name, _ in files))
+    hands.click(*at(300, 132))
+    site.wait("upload", files)
+    saved = desk.home / "kept result 5%.zip"
+    desk.choose(saved)
+    hands.click(*at(310, 85))
+    desk.wait_for(lambda: saved.is_file() and saved.read_bytes() == b"other", "download at the chosen path")
 
     hands.click(*at(430, 35))
     site.wait("fullscreen", True)
@@ -235,6 +250,7 @@ def try_page(desk, site, shots):
 
 def main():
     shots = Path(sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp())
+    shots.mkdir(parents=True, exist_ok=True)
     site = Site()
     with Desktop(1200, 640) as desk:
         try:

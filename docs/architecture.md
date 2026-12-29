@@ -248,6 +248,8 @@ Do not write `sort(() => r.next() - 0.5)` in a suite: engines sort differently, 
 
 `scripts/e2e` starts the built app on a headless desktop of its own and uses it with a mouse and a keyboard. `python3 scripts/e2e/agents.py --shots build/shots` goes through what agents do with pages, next to a person who draws, and through a generated page. `projects.py` works on a folder of pages, and `assets.py` finds a logo on a stand-in for the web.
 
+On Linux, `blood build web.demo.main -o build/web-demo` and `python3 scripts/e2e/web.py build/web-shots` exercise a page served on loopback. SDL opens the file dialogs and a stand-in for Zenity chooses files from the temporary home or cancels. The test checks the uploaded names and contents and reads the download back.
+
 ## Commands
 
 `blood check`, `blood lint`, `blood test app/<package>`, `blood build cutboard.main -o build/cutboard`.
