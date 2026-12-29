@@ -9,9 +9,11 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 const node = process.env.CUTBOARD_NODE ?? "node";
-const version = Bun.spawnSync([node, "-p", "process.versions.v8"]).stdout.toString().trim();
+const probe = Bun.spawnSync([node, "-p", "process.versions.v8"]);
+if (!probe.success) throw new Error(`Could not start ${node} (${probe.signalCode ?? probe.exitCode}). ${probe.stderr.toString().trim()}`);
+const version = probe.stdout.toString().trim();
 const [major = 0, minor = 0] = version.split(".").map(Number);
-if (major * 100 + minor < 1501) throw new Error(`${node} has V8 ${version || "nowhere"}: set CUTBOARD_NODE to Node 27 or later`);
+if (!(major * 100 + minor >= 1501)) throw new Error(`${node} reported V8 ${version || "(unknown)"}. Set CUTBOARD_NODE to Node 27 or later.`);
 
 const countedIds: Bun.BunPlugin = {
   name: "counted-ids",
