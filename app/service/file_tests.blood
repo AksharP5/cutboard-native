@@ -260,6 +260,25 @@ test "the untitled drawing saves itself" {
     }
 }
 
+test "undo and redo an import whose shape has the same id and version nonce" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let path = "${r.home}/before.excalidraw"
+            let other = "${r.home}/after.excalidraw"
+            let original = drawing(r#"{"type":"rectangle","id":"a","x":0,"width":200,"height":100,"version":1,"versionNonce":1,"index":"a0"}"#)
+            std.sys.Fs.write(path, std.bytes.of_str(original))?
+            std.sys.Fs.write(other, std.bytes.of_str(original.replace("\"x\":0", "\"x\":340")))?
+            r.show(.Some(path.clone()))?
+            let _ = r.ask("import_file", "{\"path\":\"$other\"}")?
+            assert r.number("a", "x") == 340.0 && at(r.ask("get_state")?, "dirty") == "true"
+            let _ = r.ask("undo")?
+            assert r.number("a", "x") == 0.0 && at(r.ask("get_state")?, "dirty") == "false"
+            let _ = r.ask("redo")?
+            assert r.number("a", "x") == 340.0
+        })?
+    }
+}
+
 test "a file is imported as one step, and broken ones change nothing" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         on_a_rig({ mut r =>
