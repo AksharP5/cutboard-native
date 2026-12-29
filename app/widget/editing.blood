@@ -17,10 +17,10 @@ fn Field.remember(mut f: Field, kind: EditKind) {
 }
 
 /// After an edit: where redo puts the selection.
-fn Field.note_edit(mut f: Field) {
+fn Field.note_edit(mut f: Field, redo: Option<(u64, u64)> = .None) {
     f.column = .None
     let last = f.undo.len()
-    if last > 0 { f.undo[last - 1].after = (f.anchor, f.head) }
+    if last > 0 { f.undo[last - 1].after = redo ?? (f.anchor, f.head) }
     f.has_changed = true
 }
 
@@ -65,6 +65,7 @@ fn Field.erase(mut f: Field, to: u64, kind: EditKind = .None) {
 }
 
 fn Field.go(mut f: Field, to: u64, is_extending: bool) {
+    f.finish_lines()
     let anchor = if is_extending { f.anchor } else { to }
     if (anchor, to) != (f.anchor, f.head) {
         f.kind = .None
@@ -89,7 +90,7 @@ fn Field.step_back(mut f: Field, is_redo: bool) {
     f.anchor = anchor
     f.head = head
     f.column = .None
-    if is_redo { f.undo.push(move edit) } else { f.redo.push(move edit) }
+    if is_redo { f.undo.push(move edit) } else if edit.can_redo { f.redo.push(move edit) }
     f.kind = .None
     f.has_changed = true
 }
@@ -195,6 +196,7 @@ fn Ui.edited(mut ui: Ui, k: u64) {
 fn Ui.field_key(mut ui: Ui, k: Key) -> bool {
     let at = ui.focused_field() ?? return false
     if ui.fields[at].preedit is .Some(_) { return true }
+    if ui.fields[at].kind is .Lines && ui.now - ui.fields[at].still >= 500.0 { ui.fields[at].kind = .None }
     if k.key == "Enter" && !ui.fields[at].is_area { ui.signals.push(Signal { id: ui.focus, act: .Submit }) }
     let requests: Vec<Request> = []
     let is_taken = ui.fields[at].take_key(k, ui.keys is .Mac, mut requests)
@@ -206,6 +208,7 @@ fn Ui.field_key(mut ui: Ui, k: Key) -> bool {
 fn Field.take_key(mut f: Field, k: Key, is_mac: bool, mut requests: Vec<Request>) -> bool {
     let m = k.mods
     let command = if is_mac { m.meta } else { m.ctrl }
+    if f.code.is_some() && f.code_key(k, is_mac, command) { return true }
     let by_word = if is_mac { m.alt } else { m.ctrl }
     let to_edge = is_mac && m.meta
     let (from, to) = f.range()
@@ -255,7 +258,7 @@ fn Field.take_key(mut f: Field, k: Key, is_mac: bool, mut requests: Vec<Request>
         }
         "Enter" => {
             if !f.is_area || command { return false }
-            if f.code.is_some() { f.insert("\n${f.indent()}", .None) } else { f.insert("\n", .Type) }
+            if f.code.is_some() { f.break_code_line() } else { f.insert("\n", .Type) }
         }
         "Insert" => {
             if is_mac || !m.shift && !m.ctrl { return false }
@@ -382,6 +385,7 @@ fn Ui.field_down(mut ui: Ui, i: u64, p: Pointer, is_first: bool) {
 }
 
 fn Field.press(mut f: Field, aim: Aim, p: Pointer) {
+    f.finish_lines()
     f.column = .None
     let before = (f.anchor, f.head)
     if p.mods.shift && p.clicks <= 1 {
