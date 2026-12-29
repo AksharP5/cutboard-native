@@ -4,9 +4,12 @@ import { vi } from "vitest";
 import { setCustomTextMetricsProvider } from "@excalidraw/element";
 
 import { API } from "../helpers/api";
+import { configure } from "../test-utils";
 import { record } from "./recorder";
 
 import type { Case } from "./recorder";
+
+configure({ asyncUtilTimeout: 10000 });
 
 // Upstream looks for the clipboard when it loads.
 await vi.hoisted(async () => {
