@@ -218,6 +218,31 @@ test "a person has a page made from an AI frame, and stops it" { provide { std.s
     assert s.asked.any({ x => x is .StopPage { element_id } && element_id == id })
 } }
 
+test "a delayed frame cannot split a double click or combine two single clicks on a label" { provide { std.sys.SystemFs } {
+    let edits: Vec<str> = []
+    // Time between releases on the mouse, and time between handling them in the window.
+    let gaps: [(f64, f64); 4] = [(90.0, 90.0), (90.0, 500.0), (500.0, 500.0), (500.0, 0.0)]
+    for (actual, handled) in gaps {
+        let s = Stage.open()?
+        defer s.close()
+        s.write_words("Hello Cutboard", 600.0, 430.0)
+        s.wait(500.0)
+        let start = s.clock
+        if handled < actual { s.wait(actual - handled) }
+        for at in [start, start + actual] {
+            if at > start { s.wait(handled) }
+            s.send(.Pointer(editor.Pointer { phase: .Down, x: 600.0, y: 430.0, buttons: 1, clicks: 1, at: .Some(at) }))
+            s.send(.Pointer(editor.Pointer { phase: .Up, x: 600.0, y: 430.0, clicks: 1, at: .Some(at + 20.0) }))
+        }
+        s.type_text("X")
+        s.key("Escape")
+        edits.push(s.e.scene.elements[0].text.clone())
+    }
+    assert edits[0] != edits[2]
+    std.test.assert_eq("double click", edits[0], edits[1])
+    std.test.assert_eq("single clicks", edits[2], edits[3])
+} }
+
 test "a click on a page counts by when it was made, however late it is handled" { provide { std.sys.SystemFs } {
     let presses: [(f64, bool); 2] = [(20.0, true), (400.0, false)]
     for (length, is_click) in presses {
