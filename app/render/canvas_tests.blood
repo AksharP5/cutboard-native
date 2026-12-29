@@ -88,6 +88,33 @@ priv fn change(mut random: model.SeededRandom, mut scene: model.Scene, mut state
     }
 }
 
+test "selecting a linked shape hides its icon after an unrelated edit" {
+    provide { std.tasks.PoolTasks } {
+        let fonts = typeface.Fonts.none()
+        defer fonts.close()
+        let images = ImageCache.new()
+        let scene = model.Scene.new([
+            model.Element { id: "link", x: 40.0, y: 50.0, width: 100.0, height: 70.0, link: .Some("https://example.org") }
+            model.Element { id: "other", x: 260.0, y: 50.0, width: 80.0, height: 70.0 }
+        ])
+        let state = model.AppState { width: 400.0, height: 200.0 }
+        let canvas = Canvas.new()
+        let screen = raster.Pixels {}
+        for step in 0..4 {
+            if step == 1 { scene.elements[1].x += 10.0; scene.touch(1) }
+            if step == 2 { state.selected_element_ids.insert("link") }
+            if step == 3 { state.selected_element_ids.clear() }
+            let changes = canvas.paint_scene(scene, state, SceneInput {}, mut fonts, mut images)
+            update_screen(changes, canvas, mut screen)
+            if step >= 2 {
+                let fresh = Canvas.new()
+                let _ = fresh.paint_scene(scene, state, SceneInput {}, mut fonts, mut images)
+                assert unlike(screen, fresh.updates()).0 == 0
+            }
+        }
+    }
+}
+
 test "a repaired picture is the picture drawn from scratch" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
