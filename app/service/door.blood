@@ -34,7 +34,7 @@ pub struct Door {
 }
 
 /// What only the serving thread touches.
-priv linear struct Porter { priv listener: std.os.Fd, priv poller: std.sys.Poller, priv secret: Option<str>, priv socket: Option<str>, priv address: str, priv signals: Option<std.sys.SignalWatcher> = .None }
+priv linear struct Porter { priv listener: std.os.Fd, priv poller: std.sys.Poller, priv secret: Option<str>, priv socket: Option<(str, std.sys.FileId)>, priv address: str, priv signals: Option<std.sys.SignalWatcher> = .None }
 
 priv const MAX_REQUEST: u64 = 64 * 1024 * 1024
 /// A client with this many open requests isn't read from until some are answered.
@@ -98,6 +98,12 @@ priv fn prepare_door(places: Places, socket: Option<str>, loopback: bool) -> Por
     if move claim is .Some(held) { held.release() }
     let listening = match move made { .Ok(there) => there, .Err(why) => fail why }
     let Listening { listener, address, secret } = move listening
+    let bound: Option<(str, std.sys.FileId)> = .None
+    if secret.is_none() || socket.is_some() {
+        if (try std.sys.Fs.lstat(path)) is .Ok(st) {
+            if st.file_id() is .Some(id) { bound = .Some((path, id)) }
+        }
+    }
     let opened = try {
         std.sys.Net.set_nonblocking(listener, true)?
         let poller = std.sys.Poll.open()?
@@ -105,9 +111,10 @@ priv fn prepare_door(places: Places, socket: Option<str>, loopback: bool) -> Por
         poller
     }
     match move opened {
-        .Ok(poller) => Porter { listener: move listener, poller: move poller, secret, address, socket: if secret.is_none() || socket.is_some() { .Some(path) } else { .None } }
+        .Ok(poller) => Porter { listener: move listener, poller: move poller, secret, address, socket: move bound }
         .Err(why) => {
             std.sys.Net.close_quiet(move listener)
+            if bound is .Some((file, id)) { remove_socket(file, id, address) }
             fail failure("LISTEN_FAILED", "Could not listen: $why")
         }
     }
@@ -123,14 +130,23 @@ priv linear struct Listening { listener: std.os.Fd, address: str, secret: Option
 priv fn listen_at(path: str, loopback: bool, is_given: bool) -> Listening
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Random } fails { Failure }
 {
-    let found = try std.sys.Fs.lstat(path)
-    if found is .Ok(st) {
-        if (try Wire.open(address_at(path))) is .Ok(line) {
-            line.close()
-            fail failure("ALREADY_RUNNING", "Cutboard is already listening at $path")
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) {
+        let refused = failure("UNSAFE_SOCKET", "Refusing to replace something that isn't a socket: $path")
+        let id = st.file_id() ?? fail refused
+        if loopback {
+            if !(st.kind is .File) { fail refused }
+            let previous = address_at(path)
+            if loopback_address(previous).is_none() { fail refused }
+            if (try Wire.open(previous)) is .Ok(line) {
+                line.close()
+                fail failure("ALREADY_RUNNING", "Cutboard is already listening at $path")
+            }
+            remove_socket(path, id, previous)
+        } else {
+            if !is_socket(st) { fail refused }
+            if !is_stale_socket(path) { fail failure("ALREADY_RUNNING", "A process may be listening at $path") }
+            remove_socket(path, id)
         }
-        if !(st.kind is .Other) && !loopback { fail failure("UNSAFE_SOCKET", "Refusing to replace something that isn't a socket: $path") }
-        let _ = try std.sys.Fs.remove(path)
     }
     if !loopback {
         let fd = std.sys.Unix.listen_with_mode(path, 64, 0o600) catch { why => fail failure("LISTEN_FAILED", "Could not listen: $why") }
@@ -141,7 +157,7 @@ priv fn listen_at(path: str, loopback: bool, is_given: bool) -> Listening
     }
     let named: Option<str> = try {
         let address = "tcp:${std.sys.Net.local_port(fd)?}:${std.enc.hex_str(std.sys.Random.bytes(32)?)}"
-        if is_given { std.sys.Fs.write(path, std.bytes.of_str(address))? }
+        if is_given { write_new_file(path, address)? }
         address
     }
     let .Some(address) = named else {
@@ -267,10 +283,10 @@ priv fn Door.serve(door: Door) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, st
 }
 
 fn Porter.close(move p: Porter) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals } {
-    let Porter { listener, poller, socket, signals, .. } = move p
+    let Porter { listener, poller, socket, signals, address, .. } = move p
     std.sys.Net.close_quiet(move listener)
     let _ = try std.sys.Poll.close(mut poller)
-    if socket is .Some(path) { let _ = try std.sys.Fs.remove(path) }
+    if socket is .Some((path, id)) { remove_socket(path, id, address) }
     if move signals is .Some(w) { let _ = try std.sys.Signals.close(move w) }
 }
 

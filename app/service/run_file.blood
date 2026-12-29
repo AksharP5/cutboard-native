@@ -62,12 +62,11 @@ priv fn new_path(given: str) -> str needs { std.sys.Fs } fails { Failure } {
 
 /// Writes a file only if there is none, even when somebody else makes one at the same moment.
 priv fn write_new_file(path: str, text: str) needs { std.sys.Fs } fails { Failure } {
-    let made = try std.sys.Fs.open(path, .CreateNew)
-    match move made {
-        .Ok(fd) => { let _ = try std.sys.Fs.close(move fd) }
-        .Err(why) => fail folder_failure(why, path)
-    }
-    std.sys.Fs.write(path, std.bytes.of_str(text)) catch { why => fail failure("WRITE_FAILED", "Could not write $why") }
+    let fd = std.sys.Fs.open(path, .CreateNew) catch { why => fail folder_failure(why, path) }
+    let written = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+    let closed = try std.sys.Fs.close(move fd)
+    if written is .Err(why) { fail failure("WRITE_FAILED", "Could not write $why") }
+    if closed is .Err(why) { fail failure("WRITE_FAILED", "Could not close $why") }
 }
 
 /// `save`. Another path gets a copy; a drawing without a file gets that path as its own.
