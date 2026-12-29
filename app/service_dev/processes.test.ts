@@ -540,6 +540,34 @@ sleep 60 & wait
     expect(times[30]!).toBeLessThan(10);
   }, 60_000);
 
+  test("starting and closing a server leave unrelated files in the socket folder alone", async () => {
+    const at = await home();
+    const folder = join(at.env.CUTBOARD_HOME, "run");
+    await mkdir(folder, { mode: 0o700 });
+    const notes = join(folder, "1234567890abcdef.sock");
+    await writeFile(notes, "keep these notes");
+    const killed = await serve(at);
+    killed.child.kill("SIGKILL");
+    await killed.child.exited;
+    expect(existsSync(killed.socket)).toBe(true);
+    const host = await serve(at);
+    expect(existsSync(killed.socket)).toBe(false);
+    expect(await readFile(notes, "utf8")).toBe("keep these notes");
+    await rename(host.socket, join(folder, "moved.sock"));
+    await writeFile(host.socket, "keep this replacement too");
+    host.child.kill("SIGTERM");
+    expect(await host.child.exited).toBe(0);
+    expect(await readFile(host.socket, "utf8")).toBe("keep this replacement too");
+  }, 20_000);
+
+  test("a named loopback socket refuses an ordinary file", async () => {
+    const at = await home();
+    const door = join(at.directory, "drawing.excalidraw");
+    await writeFile(door, "precious");
+    await expect(openWindow(at, { CUTBOARD_STAND_IN: "loopback" }, "--socket", door)).rejects.toThrow("UNSAFE_SOCKET");
+    expect(await readFile(door, "utf8")).toBe("precious");
+  }, 20_000);
+
   test("the transport of Windows answers only those who know the secret", async () => {
     const at = await home();
     const door = join(at.directory, "door");

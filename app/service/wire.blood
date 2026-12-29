@@ -6,20 +6,26 @@ pub linear struct Wire { address: str, priv fd: std.os.Fd, priv rx: std.bytes.By
 
 priv fn not_running(where: str) -> Failure { failure("NOT_RUNNING", "No Cutboard is listening at $where.") }
 
+/// Only the address format written by a loopback listener can stand in for a socket.
+priv fn loopback_address(address: str) -> Option<(u16, str)> {
+    let parts = address.split(":")
+    if parts.len() != 3 || parts[0] != "tcp" || parts[2].len() != 64 || !all_hex(parts[2], 0) { return .None }
+    let port = (try std.num.parse_u64(parts[1])).ok()?
+    if port == 0 || port > 65535 { return .None }
+    .Some((port.to_u16(), parts[2].clone()))
+}
+
 /// Connects to an address of `find_address` or `address_at`. Fails `NOT_RUNNING` when nobody is there any more.
 pub fn Wire.open(address: str) -> Wire needs { std.sys.Net, std.sys.Unix } fails { Failure } {
     if address.starts_with("unix:") {
         let fd = std.sys.Unix.connect(address[5..]) catch { _ => fail not_running(address[5..]) }
         return Wire { address: address.clone(), fd: move fd, rx: std.bytes.Bytes.new(), asked: 0 }
     }
-    let parts = address.split(":")
-    if parts.len() != 3 || parts[0] != "tcp" { fail not_running(address) }
-    let port = std.num.parse_u64(parts[1]) catch { _ => fail not_running(address) }
-    if port == 0 || port > 65535 { fail not_running(address) }
+    let (port, secret) = loopback_address(address) ?? fail not_running("the given address")
     // The system itself answers for a program that listens, at once. Where none does, Windows keeps trying until this is over.
-    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .Some(std.os.Timespec { sec: 0, nsec: 200_000_000 })) catch { _ => fail not_running("port $port") }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 0, nsec: 200_000_000 })) catch { _ => fail not_running("port $port") }
     let wire = Wire { address: address.clone(), fd: move fd, rx: std.bytes.Bytes.new(), asked: 0 }
-    let greeted = try wire.send(parts[2])
+    let greeted = try wire.send(secret)
     if greeted is .Err(why) {
         wire.close()
         fail why
@@ -95,7 +101,12 @@ fn Wire.is_alive(mut w: Wire) -> bool needs { std.sys.Net } {
 /// The address of a socket somebody named: that of the socket itself, or what a file there says.
 pub fn address_at(path: str) -> str needs { std.sys.Fs } {
     let found = try std.sys.Fs.stat(path)
-    if found is .Ok(st) { if st.kind is .File { return (try std.sys.Fs.read_text(path)).ok() ?? "" } }
+    if found is .Ok(st) {
+        if st.kind is .File {
+            if st.len > 74 { return "" } // tcp:65535: and 64 hex digits
+            return (try std.sys.Fs.read_text(path)).ok() ?? ""
+        }
+    }
     "unix:$path"
 }
 
@@ -113,15 +124,35 @@ priv fn remove_address(places: Places, path: Option<str>, address: str) needs { 
     if find_address(places, path) == .Some(address.clone()) { let _ = try std.sys.Fs.remove(places.address_file(path)) }
 }
 
+/// POSIX S_IFMT and S_IFSOCK. A pipe or device also has kind `.Other`.
+priv fn is_socket(st: std.sys.Stat) -> bool { st.mode & 0o170000 == 0o140000 }
+
+/// Only a refused connection establishes that a listener is gone. A full queue is still live.
+priv fn is_stale_socket(path: str) -> bool needs { std.sys.Net, std.sys.Unix } {
+    let opened = try std.sys.Unix.connect(path)
+    match move opened {
+        .Ok(fd) => { std.sys.Net.close_quiet(move fd); false }
+        .Err(e) => e.kind == .Other { code: std.os.ECONNREFUSED }
+    }
+}
+
 /// Removes the sockets of processes that ended without doing so.
 priv fn sweep_sockets(places: Places) needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
     let .Ok(entries) = try std.sys.Fs.list(places.runtime) else { return }
     for x in entries {
-        if !x.name.ends_with(".sock") { continue }
+        if x.name.len() != 21 || !x.name.ends_with(".sock") || !all_hex(x.name[..16], 0) { continue }
         let path = join(places.runtime, x.name)
-        match (try std.sys.Unix.connect(path)) {
-            .Ok(fd) => std.sys.Net.close_quiet(move fd)
-            .Err(_) => { let _ = try std.sys.Fs.remove(path) }
-        }
+        let .Ok(st) = try std.sys.Fs.lstat(path) else { continue }
+        if !is_socket(st) || !is_stale_socket(path) { continue }
+        if st.file_id() is .Some(id) { remove_socket(path, id) }
     }
+}
+
+priv fn remove_socket(path: str, id: std.sys.FileId, address: str = "") needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.lstat(path) else { return }
+    if st.file_id() != .Some(id) { return }
+    if address.starts_with("tcp:") {
+        if !(st.kind is .File) || address_at(path) != address { return }
+    } else if !is_socket(st) { return }
+    let _ = try std.sys.Fs.remove(path)
 }
