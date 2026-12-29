@@ -16,6 +16,11 @@ const LONG = "Excalidraw is an opensource virtual collaborative whiteboard for s
 const zoomed = { zoom: { value: 8 } } as Partial<AppState>;
 
 const texts: Case[] = [
+  one("fit a wrapped paste to its contents before releasing the shortcut", async (o, r) => {
+    await r.move(545, 194);
+    await o.paste({ text: LONG });
+    await r.click(1033, 191);
+  }),
   one("lines are one text that can be split, and undone", async (o, r) => {
     await r.move(300, 300);
     await o.paste({ text: "sajgfakfn\n\n  aaksfnknas\nakefnkasf\n" });
