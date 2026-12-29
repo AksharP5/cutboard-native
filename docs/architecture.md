@@ -194,7 +194,7 @@ To record, set `EXCALIDRAW_APP` to a copy of upstream with its dependencies inst
 
 ## Web pages
 
-`app/web` shows the pages of embeds and of generated frames. `Pages.update` follows the drawing once a frame and gives orders to the web views, which report back; nothing waits for an answer. On Linux the views are WebKitGTK's in a process of their own (`serve*.blood`), rendered out of sight and drawn by the canvas. On macOS and Windows they are the system's and lie over the canvas (`overlay.blood`, `mac.blood`, `windows.blood`).
+`app/web` shows the pages of embeds and of generated frames. `Pages.update` follows the drawing once a frame and gives orders to the web views, which report back; nothing waits for an answer. On Linux the views are WebKitGTK's in a process of their own (`serve*.blood`), rendered out of sight and drawn by the canvas. On macOS and Windows they are the system's and lie over the canvas (`overlay.blood`, `mac.blood`, `windows.blood`). On macOS a page in fullscreen gets a screen of its own. AppKit can then move the window behind it to where it opened, so `mac.blood` saves the window's place and puts it back.
 
 Each view loads the outer document of `page.blood`, with upstream's iframe in it. Its sandbox keeps a page from opening dialogs, so there are no commands for these.
 
