@@ -2,17 +2,23 @@
 # Double-click install.cmd to run it.
 param([string]$To = "$env:LOCALAPPDATA\Programs\Cutboard")
 $ErrorActionPreference = 'Stop'
-$here = $PSScriptRoot
-
-if ((Test-Path $To) -and -not (Test-Path "$To\cutboard.exe")) { throw "$To exists and is not a Cutboard installation" }
-if (Get-Process cutboard -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$To\*" }) { throw 'Close Cutboard first, then run this again' }
-$parts = 'cutboard.exe', 'cutboard.com', 'SDL3.dll', 'icon.ico', 'assets', 'licenses', 'uninstall.ps1'
-New-Item -ItemType Directory -Force $To | Out-Null
-foreach ($part in $parts) {
-    if (Test-Path "$To\$part") { Remove-Item -Recurse -Force "$To\$part" }
-    if (Test-Path "$here\$part") { Copy-Item -Recurse "$here\$part" "$To\$part" }
-}
+# The same folder can appear under a long name and an 8.3 alias, especially under TEMP.
+$here = [IO.Path]::GetFullPath($PSScriptRoot)
+$To = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($To)).TrimEnd('\')
 $exe = "$To\cutboard.exe"
+
+if ((Test-Path -LiteralPath $To) -and -not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "$To exists and is not a Cutboard installation" }
+if (Get-Process cutboard,cutboard.com -ErrorAction SilentlyContinue | Where-Object { $_.Path -in $exe, "$To\cutboard.com" }) { throw 'Close Cutboard first, then run this again' }
+$parts = 'cutboard.exe', 'cutboard.com', 'SDL3.dll', 'icon.ico', 'assets', 'licenses', 'uninstall.ps1'
+foreach ($part in $parts) {
+    if (-not (Test-Path -LiteralPath "$here\$part")) { throw "Missing $part. Extract the complete Cutboard archive first." }
+}
+if ($here -ne $To) {
+    [void][IO.Directory]::CreateDirectory($To)
+    foreach ($part in $parts) {
+        Copy-Item -LiteralPath "$here\$part" -Destination $To -Force -Recurse
+    }
+}
 
 $classes = 'HKCU:\Software\Classes'
 function Set-Key($path, $value, $name = '(default)') {
@@ -50,17 +56,19 @@ $environment.Close()
 
 $entry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Cutboard'
 Set-Key $entry 'Cutboard' 'DisplayName'
-Set-Key $entry (Get-Item $exe).VersionInfo.ProductVersion 'DisplayVersion'
+Set-Key $entry (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion 'DisplayVersion'
 Set-Key $entry $exe 'DisplayIcon'
 Set-Key $entry $To 'InstallLocation'
 Set-Key $entry "powershell -NoProfile -ExecutionPolicy Bypass -File `"$To\uninstall.ps1`"" 'UninstallString'
 foreach ($name in 'NoModify', 'NoRepair') { New-ItemProperty -Path $entry -Name $name -Value 1 -PropertyType DWord -Force | Out-Null }
 
 # Tells Explorer and new terminals about the file types and the path.
-Add-Type -Namespace Cutboard -Name Shell -MemberDefinition @'
+if (-not ('Cutboard.Shell' -as [type])) {
+    Add-Type -Namespace Cutboard -Name Shell -MemberDefinition @'
 [DllImport("shell32.dll")] public static extern void SHChangeNotify(int e, uint f, IntPtr a, IntPtr b);
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageTimeout(IntPtr w, uint m, IntPtr p, string l, uint f, uint t, out IntPtr r);
 '@
+}
 [Cutboard.Shell]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
 $ignored = [IntPtr]::Zero
 [void][Cutboard.Shell]::SendMessageTimeout([IntPtr]0xffff, 0x1a, [IntPtr]::Zero, 'Environment', 2, 1000, [ref]$ignored)
