@@ -69,12 +69,19 @@ pub enum Dialog {
     Charts { raw_text: str }
 }
 
-/// `lastActiveTool` keeps only the tool's type.
+/// The tool to restore after the hand or eraser. Upstream also accepts a tool with only a type.
+@derive(Copy, Eq, Show)
+pub struct PreviousTool {
+    pub ty: ToolType
+    pub locked: Option<bool> = .None
+    pub from_selection: bool = false
+}
+
 @derive(Copy, Eq, Show)
 pub struct ActiveTool {
     pub ty: ToolType = .Selection
     /// The tool to go back to from the eraser or the hand.
-    pub last_active_tool: Option<ToolType> = .None
+    pub last_active_tool: Option<PreviousTool> = .None
     pub locked: bool = false
     /// Switched on for a moment from the selection tool.
     pub from_selection: bool = false
@@ -340,7 +347,19 @@ pub fn is_selection_like_tool(ty: ToolType) -> bool { ty is .Selection | .Lasso 
 pub struct ToolOptions {
     pub locked: Option<bool> = .None
     pub from_selection: bool = false
-    pub last_active_tool: Option<Option<ToolType>> = .None
+    pub last_active_tool: Option<Option<PreviousTool>> = .None
+}
+
+/// A toggle restores one level. Upstream clears `lastActiveTool` when it returns.
+pub fn ActiveTool.remember(t: ActiveTool) -> PreviousTool {
+    PreviousTool { ty: t.ty, locked: .Some(t.locked), from_selection: t.from_selection }
+}
+
+pub fn ActiveTool.resume(t: ActiveTool, fallback: ToolType) -> ActiveTool {
+    let previous = t.last_active_tool ?? PreviousTool { ty: fallback }
+    update_active_tool(t, previous.ty, ToolOptions {
+        locked: previous.locked, from_selection: previous.from_selection, last_active_tool: .Some(.None)
+    })
 }
 
 /// `updateActiveTool`.

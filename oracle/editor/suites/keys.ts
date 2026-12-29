@@ -1,4 +1,5 @@
 import { moves, randomCases, randomDrag, randomScene, somewhere } from "../random";
+import type { Case } from "../recorder";
 import type { Move } from "../random";
 
 const { click, drag, box, escape, nudge, hover } = moves;
@@ -33,7 +34,40 @@ const repeated: Move = async (r, rng) => {
 };
 const hands = [toolKey, toolKey, toolKey, setting, setting, during, repeated, click, drag, box, escape, nudge, hover];
 
-export const cases = [
+export const cases: Case[] = [
   ...randomCases("keys", 30, 8, rng => ({ elements: randomScene(rng, { groups: rng.chance(0.3), frames: rng.chance(0.3) }) }), hands),
   ...randomCases("keys on the grid", 10, 8, rng => ({ elements: randomScene(rng), state: { gridModeEnabled: true, gridSize: 20 } }), hands),
+  {
+    name: "locking the eraser leaves the selection tool unlocked on Escape",
+    async script(r) {
+      await r.press("0");
+      await r.press("q");
+      await r.press("Escape");
+    },
+  },
+  {
+    name: "locking the hand leaves a rectangle active for one drag",
+    async script(r) {
+      for (const key of ["r", "h", "q", "h"]) await r.press(key);
+      await r.down(400, 270);
+      await r.move(640, 460, { wait: 16 });
+      await r.up(640, 460);
+    },
+  },
+  {
+    name: "return to a locked rectangle from an unlocked eraser",
+    async script(r) {
+      await r.tool("rectangle", { locked: true });
+      await r.tool("eraser", { locked: false });
+      await r.press("Escape");
+    },
+  },
+  {
+    name: "a temporary lasso is still temporary after panning",
+    async script(r) {
+      await r.setState({ activeTool: { ...r.h.state.activeTool, type: "lasso", fromSelection: true } });
+      await r.press("h");
+      await r.press("h");
+    },
+  },
 ];

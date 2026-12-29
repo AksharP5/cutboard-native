@@ -275,7 +275,7 @@ test "saved app state has upstream's keys, order and defaults" {
         s.current_item_start_arrowhead = .Some(.CircleOutline)
         s.current_item_font_family = .Custom("google:Roboto")
         s.current_item_opacity = 42.5
-        s.active_tool = ActiveTool { ty: .Eraser, locked: true, from_selection: true, last_active_tool: .Some(.Lasso) }
+        s.active_tool = ActiveTool { ty: .Eraser, locked: true, from_selection: true, last_active_tool: .Some(PreviousTool { ty: .Lasso }) }
         s.preferred_selection_tool = PreferredSelectionTool { lasso: true, initialized: true }
         s.name = .Some("Drawing \"1\"")
         s.open_menu = .Some(.Canvas)
@@ -320,12 +320,12 @@ test "tools and export scales follow upstream" {
             let c = item(tools, i)
             let ty = std.json.decode<ToolType>(item(c, 0).encode())?
             let k = item(c, 1).as_u64() ?? 0
-            let current = ActiveTool { ty: .Text, locked: k % 2 == 0, from_selection: true, last_active_tool: if k > 1 { .Some(.Line) } else { .None } }
+            let current = ActiveTool { ty: .Text, locked: k % 2 == 0, from_selection: true, last_active_tool: if k > 1 { .Some(PreviousTool { ty: .Line }) } else { .None } }
             let options = ToolOptions { locked: if k == 1 { .Some(true) } else { .None }, from_selection: k == 2, last_active_tool: if k == 3 { .Some(.None) } else { .None } }
             let next = update_active_tool(current, ty, options)
             assert next.ty == std.json.decode<ToolType>(item(c, 2).encode())?
             assert next.locked == flag_at(c, 3) && next.from_selection == flag_at(c, 4)
-            assert next.last_active_tool == (if item(c, 5).is_null() { .None } else { .Some(std.json.decode<ToolType>(item(c, 5).encode())?) })
+            assert next.last_active_tool == (if item(c, 5).is_null() { .None } else { .Some(PreviousTool { ty: std.json.decode<ToolType>(item(c, 5).encode())? }) })
             assert is_selection_like_tool(ty) == flag_at(c, 6)
         }
         let scales = field(all, "scales")
