@@ -5,6 +5,8 @@ namespace service
 pub struct DrawingFile {
     /// Where the drawing is saved. Without one it has never been.
     pub path: Option<str> = .None
+    /// An embedded drawing can be reloaded from its picture, but never saved over it as JSON.
+    priv picture: Option<str> = .None
     pub is_dirty: bool = false
     /// Saves by itself shortly after every change, as the untitled drawing does.
     pub saves_itself: bool = false
@@ -61,6 +63,10 @@ pub struct ReadDrawing {
     pub file: DrawingFile
 }
 
+fn DrawingFile.source(f: DrawingFile) -> Option<str> {
+    if f.path.is_some() { f.path.clone() } else { f.picture.clone() }
+}
+
 @overflow(wrap)
 priv fn hash_text(text: str) -> u64 {
     let hash: u64 = 14695981039346656037
@@ -112,8 +118,9 @@ pub fn read_drawing(places: Places, path: str, recovers: bool = true) -> ReadDra
     let full = whole_path(path) catch { e => fail failure("UNREADABLE", "$e") }
     let kind = extension_of(full)
     let is_picture = kind == "png" || kind == "svg"
-    let file = DrawingFile { path: if is_picture { .None } else { .Some(full.clone()) } }
-    if is_picture { file.is_dirty = true }
+    let file = if is_picture {
+        DrawingFile { picture: .Some(full.clone()), is_dirty: true }
+    } else { DrawingFile { path: .Some(full.clone()) } }
     let stamp: Option<(u64, i64)> = if is_picture { .None } else { stamp_of(full) }
     let found = try std.sys.Fs.read(full)
     match found {

@@ -52,6 +52,8 @@ cutboard --file plan.excalidraw export '{"format":"png","path":"plan.png"}'
 
 `cutboard commands` lists every command with its JSON schema, and `cutboard help create` shows one. Leave out `--file` for the untitled drawing. Parameters can also come from a file (`@edits.json`) or from stdin (`-`).
 
+For a drawing embedded in a PNG or SVG, save an editable copy before making one-off edits. For example, run `cutboard --file plan.png save '{"path":"plan.excalidraw"}'`, then use `--file plan.excalidraw`. Exporting over the open picture is blocked so its drawing stays intact.
+
 - `batch` runs several commands as one undo step. If one fails, none of them happen.
 - `expectedRevision` refuses an edit when the drawing changed since you read it.
 - `undo` works across calls as long as a window, `serve`, `rpc` or `mcp` has the drawing open.

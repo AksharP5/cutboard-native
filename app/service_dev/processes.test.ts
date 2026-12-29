@@ -149,6 +149,25 @@ describe.skipIf(!binary)("the program", () => {
     }
   });
 
+  test("a one-off edit needs a drawing file and exporting cannot flatten the source picture", async () => {
+    const at = await home();
+    const picture = join(at.directory, "plan.excalidraw.svg");
+    const data = Buffer.from(JSON.stringify({ type: "excalidraw", elements: [box("mine")] })).toString("base64");
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg"><metadata><!-- payload-type:application/vnd.excalidraw+json --><!-- payload-start -->${data}<!-- payload-end --></metadata></svg>`;
+    await writeFile(picture, svg);
+    const run = (method: string, params: Json = {}) => at.run(["--file", picture, "--json", "call", method, JSON.stringify(params)]);
+    expect((await run("get_scene")).stdout).toContain('"mine"');
+    expect((await run("create_elements", { elements: [box("lost")] })).stderr).toContain("NEEDS_PATH");
+    expect((await run("export_file", { format: "svg", path: picture })).stderr).toContain("FILE_CONFLICT");
+    expect(await readFile(picture, "utf8")).toBe(svg);
+    expect((await run("save", { path: at.file })).exitCode).toBe(0);
+    await at.ask("create_elements", { elements: [box("new")] });
+    expect(await at.live()).toEqual(["mine", "new"]);
+    const target = join(at.directory, "copy.svg");
+    expect((await run("export_file", { format: "svg", path: target })).exitCode).toBe(0);
+    expect(await readFile(target, "utf8")).toContain("<svg");
+  });
+
   test("discarding a recovered edit from the CLI leaves the original file untouched", async () => {
     const at = await home();
     const original = JSON.stringify({ type: "excalidraw", version: 2, elements: [box("saved")], appState: {}, files: {} });
