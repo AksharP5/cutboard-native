@@ -105,6 +105,15 @@ async function dial(where: string | number) {
 }
 
 describe.skipIf(!binary)("the program", () => {
+  test("fullscreen requires a window and a refused command leaves other modes alone", async () => {
+    const at = await home();
+    await at.ask("create_elements", { elements: [box("a")] });
+    await expect(at.ask("set_interface", { fullscreen: true })).rejects.toThrow("NO_WINDOW");
+    await serve(at);
+    await expect(at.ask("set_interface", { fullscreen: true, zenMode: true })).rejects.toThrow("NO_WINDOW");
+    expect((await at.ask("get_state")).ui).toMatchObject({ fullscreen: false, zenMode: false });
+  });
+
   test("changes a file by itself, saves it, and keeps two processes from overwriting each other", async () => {
     const at = await home();
     expect(await at.ask("create_elements", { elements: [box("first")] })).toMatchObject({ ids: ["first"] });
