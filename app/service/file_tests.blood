@@ -1,6 +1,22 @@
 /// Files: nothing is lost, and nobody's changes are overwritten.
 namespace service
 
+test "lines can be selected after opening another file with the same element versions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let line = drawing(r#"{"type":"line","id":"line","x":200,"y":150,"points":[[0,0],[300,0]],"version":1,"versionNonce":1,"index":"a0"}"#)
+            let path = "${r.home}/first.excalidraw"
+            let other = "${r.home}/second.excalidraw"
+            std.sys.Fs.write(path, std.bytes.of_str(line))?
+            std.sys.Fs.write(other, std.bytes.of_str(line.replace("\"y\":150", "\"y\":460")))?
+            r.show(.Some(path.clone()))?
+            assert r.e.get_element_at_position(geo.pt(350.0, 150.0)) == .Some(0)
+            r.show(.Some(other.clone()))?
+            assert r.e.get_element_at_position(geo.pt(350.0, 460.0)) == .Some(0)
+        })?
+    }
+}
+
 test "a drawing is saved whole, with what other programs keep in it" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         on_a_rig({ mut r =>
