@@ -112,13 +112,14 @@ def try_page(desk, site, shots):
     logged = lambda text: desk.wait_for(lambda: text in log(), text)
     size = site.wait("ready", seconds=20)
     assert size[0] > 480 and size[1:] == [320, "refused", "http://canvas.localhost/"], size
-    desk.wait_for(lambda: desk.pixel(*at(300, 180)) == (211, 249, 216), "page on the canvas")
+    background = (211, 249, 216)
+    desk.wait_for(lambda: desk.pixel(*at(300, 180)) == background, "page on the canvas")
     desk.shot(shots / "page.png")
 
     # Until it is active, the page gets nothing.
     hands.click(*at(100, 35))
     hands.type("no")
-    time.sleep(0.2)
+    logged("canvas key o")
     assert not [s for s in site.said if s[0] in ("down", "key", "input")], site.said
     assert "canvas key n" in log()
 
@@ -182,19 +183,25 @@ def try_page(desk, site, shots):
     hands.scroll(notches=1)
     desk.wait_for(lambda: any(w == "scroll" and d > top for w, d in site.said), "mouse wheel scroll", seconds=8)
 
-    hands.click(*at(190, 85))
-    time.sleep(0.5)
+    # The menu covers the green background just to the right of the scrolling box.
+    def choices_visible():
+        return desk.pixel(*at(229, 150)) != background
+
+    def open_choices():
+        hands.click(*at(190, 85))
+        desk.wait_for(choices_visible, "visible choices")
+
+    open_choices()
     desk.shot(shots / "options.png")
     hands.key("ArrowDown")
     hands.key("Enter")
     site.wait("select", "Two")
-    hands.click(*at(190, 85))
-    time.sleep(0.3)
+    desk.wait_for(lambda: not choices_visible(), "choices closed on Enter")
+    open_choices()
     hands.key("Escape")
-    time.sleep(0.2)
+    desk.wait_for(lambda: not choices_visible(), "choices closed on Escape")
     assert "canvas key Escape" not in log(), "Escape closes the choices first"
-    hands.click(*at(190, 85))
-    time.sleep(0.3)
+    open_choices()
     desk.shot(shots / "choices.png")
     hands.click(*at(190, 170))
     site.wait("select", "Three")
@@ -222,12 +229,11 @@ def try_page(desk, site, shots):
 
     hands.click(310, 280)
     hands.key("Escape")
-    time.sleep(0.2)
+    logged("canvas key Escape")
     before = len(site.said)
     hands.type("x")
-    time.sleep(0.2)
+    logged("canvas key x")
     assert not [s for s in site.said[before:] if s[0] == "key"], site.said
-    assert "canvas key x" in log()
     hands.key("q")
     program.wait(5)
     return log()
