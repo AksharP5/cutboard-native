@@ -109,7 +109,6 @@ Upstream is a web page that keeps one drawing in the browser. Cutboard's window 
 - If an imported drawing or an external edit reuses a file ID for a different picture, Cutboard gives the incoming picture a new ID. Undo can still bring back the old picture.
 - A zero-byte file can start a new drawing. `inspect_file` and `import_file` reject it. To import a blank drawing, use a valid file with an empty elements list. If another program truncates an open file or leaves it half written, Cutboard keeps showing the last drawing and checks again when the file changes. Saving over the external change still asks for confirmation.
 - On Linux, the wheel button pastes what was selected last, as a browser does, but only text. A picture or HTML that another program offers that way is not pasted.
-- Two presses are a double press by when Cutboard handles them, upstream by when they were made. That differs only when a frame between them takes long.
 - Agents and windows find each other through a folder under `HOME` alone, never `XDG_RUNTIME_DIR`. A home folder shared by several computers therefore shares that folder too; this has not been tried.
 
 ## Interface
