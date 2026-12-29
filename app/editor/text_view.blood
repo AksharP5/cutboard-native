@@ -280,17 +280,21 @@ priv fn follow_caret_from_under_panels(mut e: Editor) {
 pub fn Editor.accessible_text(e: Editor, name: str) -> Option<widget.Access> {
     if !e.text_editor.is_open { return .None }
     let b = e.text_editor.box
-    let bounds = geo.Bounds.of_points([e.on_canvas(geo.point_rotate_rads(p, b.center(), b.angle)) for p in [
-        geo.pt(b.x, b.y), geo.pt(b.x + b.width, b.y), geo.pt(b.x, b.y + b.height), geo.pt(b.x + b.width, b.y + b.height)
+    let origin = e.on_canvas(geo.pt(b.x, b.y))
+    let transform = geo.Affine.translation(origin.x + e.state.offset_left, origin.y + e.state.offset_top)
+        .then_inner(geo.Affine.scaling(e.state.zoom, e.state.zoom))
+        .then_inner(geo.Affine.rotation_about(b.angle, geo.pt(b.width / 2.0, b.height / 2.0)))
+    let bounds = geo.Bounds.of_points([transform.apply(p) for p in [
+        geo.Point.ZERO, geo.pt(b.width, 0.0), geo.pt(0.0, b.height), geo.pt(b.width, b.height)
     ]])
     let item = widget.Access {
         id: std.hash.wyhash(e.text_editor.id, e.text_editor.session)
         role: .TextField, name: name.clone(), value: ""
-        bounds: bounds.translate(e.state.offset_left, e.state.offset_top)
+        bounds
         parent: .None, is_focused: true, is_disabled: false, can_focus: false, can_press: false
         checked: .None, is_mixed: false, expanded: .None
     }
-    e.text_editor.field.describe_text(mut item)
+    e.text_editor.field.describe_text(mut item, transform, { _ => 0.0 })
     .Some(move item)
 }
 

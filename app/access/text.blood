@@ -8,6 +8,9 @@ priv const MULTILINE: u8 = 31
 priv struct Run {
     id: u64
     from: u64
+    line: u64
+    first: u64
+    rtl: bool
     continuation: bool
     lengths: Vec<u8>
 }
@@ -36,39 +39,90 @@ priv fn position(runs: [Run], byte: u64, ends_line: bool) -> (u64, u64) {
 
 priv fn split(item: widget.Access, text: widget.TextAccess) -> Vec<Run> {
     let value = item.value
-    let first = std.hash.wyhash("TextRun", item.id)
+    let base = std.hash.wyhash("TextRun", item.id)
     let runs: Vec<Run> = []
     let at: u64 = 0
-    for line in 0..std.num.max(1u64, text.lines.len()) {
-        let end = if line + 1 < text.lines.len() { text.lines[line + 1] } else { value.len() }
+    for line in 0..text.lines.len() {
+        let end = if line + 1 < text.lines.len() { text.lines[line + 1].from } else { value.len() }
+        let chars = text.lines[line].characters
+        let index: u64 = 0
         let beginning = at
         loop {
             let from = at
+            let first = index
+            let rtl = index < chars.len() && chars[index].is_rtl
             let lengths: Vec<u8> = []
             // Both a character's byte length and a word's start within a run have to fit in a byte.
             while at < end && lengths.len() < 256 {
-                let next = std.text.next_grapheme(value, at)
+                if index < chars.len() && chars[index].is_rtl != rtl { break }
+                let next = if index < chars.len() && chars[index].end > 0 {
+                    beginning + chars[index].end
+                } else { std.text.next_grapheme(value, at) }
                 if next - at > 255 {
                     next = at + 255
                     while value.byte(next) & 0xc0 == 0x80 { next -= 1 }
-                }
+                } else { index += 1 }
                 lengths.push((next - at).to_u8())
                 at = next
             }
-            runs.push(Run { id: first.wrapping_add(runs.len()), from, continuation: from > beginning, lengths: move lengths })
+            runs.push(Run { id: base.wrapping_add(runs.len()), from, line, first, rtl, continuation: from > beginning, lengths: move lengths })
             if at >= end { break }
         }
     }
     runs
 }
 
-priv fn add_text(api: Api, tree: u64, node: u64, item: widget.Access, text: widget.TextAccess) needs { Kit } {
+/// Keep glyph positions in the same axes as the layout. AccessKit transforms ranges to the screen.
+priv fn metrics(api: Api, run: u64, r: Run, text: widget.TextAccess, scale: f64) needs { Kit } {
+    let line = text.lines[r.line]
+    let positions = Vec.with_capacity<f32>(r.lengths.len())
+    let widths = Vec.with_capacity<f32>(r.lengths.len())
+    let left = std.f64.INFINITY
+    let right = -std.f64.INFINITY
+    let i = r.first
+    let byte = r.from - line.from
+    let edge = if i == 0 || i > line.characters.len() { 0.0 } else {
+        let previous = line.characters[i - 1]
+        if previous.is_rtl { previous.left } else { previous.right }
+    }
+    for length in r.lengths {
+        byte += length.to_u64()
+        let (x, end) = if i < line.characters.len() {
+            let g = line.characters[i]
+            if byte >= g.end { i += 1 }
+            edge = if r.rtl { g.left } else { g.right }
+            (g.left, g.right)
+        } else { (edge, edge) }
+        left = std.num.min(left, x)
+        right = std.num.max(right, end)
+        positions.push((if r.rtl { end } else { x }).to_f32())
+        widths.push((end - x).to_f32())
+    }
+    if positions.is_empty() {
+        left = if line.characters.is_empty() { 0.0 } else { line.characters[0].left }
+        right = left
+    }
+    for x in mut positions { x = if r.rtl { right.to_f32() - x } else { x - left.to_f32() } }
+    let y = r.line.to_f64() * text.line_height
+    Kit.bounds(api.bounds, run, Rect { x: line.lead + left, y, right: line.lead + right, bottom: y + text.line_height })
+    let m = text.transform
+    Kit.transform(api.transform, run, Transform { a: m.a * scale, b: m.b * scale, c: m.c * scale, d: m.d * scale, e: m.e * scale, f: m.f * scale })
+    Kit.enum_value(api.direction, run, if r.rtl { 1 } else { 0 })
+    if !positions.is_empty() {
+        Kit.coordinates(api.positions, run, positions.len(), positions)
+        Kit.coordinates(api.widths, run, widths.len(), widths)
+    }
+}
+
+priv fn add_text(api: Api, tree: u64, node: u64, item: widget.Access, text: widget.TextAccess, scale: f64) needs { Kit } {
     let runs = split(item, text)
+    if runs.is_empty() { return }
     let word: u64 = 0
     for i in 0..runs.len() {
         let r = runs[i]
         let end = if i + 1 < runs.len() { runs[i + 1].from } else { item.value.len() }
         let run = Kit.new_node(api.new_node, TEXT_RUN)
+        metrics(api, run, r, text, scale)
         Kit.related(api.push_child, node, r.id)
         Kit.text(api.value, run, item.value[r.from..end])
         if !r.lengths.is_empty() { Kit.lengths(api.lengths, run, r.lengths.len(), r.lengths) }
