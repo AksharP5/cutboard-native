@@ -1,8 +1,8 @@
 # Building Cutboard
 
-Cutboard is written in Blood and draws its own pixels. SDL 3.4 supplies windows, input, the clipboard and dialogs. A release needs nothing but the operating system: SDL is linked into the Linux program and sits beside the program on Windows and macOS.
+Cutboard is written in Blood and draws its own pixels. SDL 3.4 supplies windows, input, the clipboard and dialogs. The packages include SDL and [AccessKit](https://github.com/AccessKit/accesskit-c), which connects the controls to the operating system’s accessibility service. Neither library needs a separate installation.
 
-Everything a release is made of is pinned in [`packaging/release.env`](../packaging/release.env): the version, the application id, and each SDL download with its SHA-256. The scripts refuse a file with another hash.
+Everything a release is made of is pinned in [`packaging/release.env`](../packaging/release.env): the version, the application id, and each SDL and AccessKit download with its SHA-256. The scripts refuse a file with another hash.
 
 ## For development
 
@@ -13,6 +13,8 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood test app/platform
 blood build cutboard.main -o build/cutboard
 ```
+
+For screen reader support in a development build, put the matching AccessKit C library next to the executable. The file is `libaccesskit.so` on Linux, `libaccesskit.dylib` on macOS and `accesskit.dll` on Windows. A build without the library still runs.
 
 `platform.demo.main` is a small drawing pad that uses every window, input and clipboard feature and prints each event it gets. Build it the same way. `--for MS` makes it quit by itself and `--shot FILE` first saves what the window shows as a PAM image. With an SDL driver that has no screen it runs anywhere:
 
@@ -39,16 +41,18 @@ Fonts and other files read at run time are listed in `ASSETS` in `release.env`. 
 
 ### Linux
 
-Needs Blood, clang, and podman or docker.
+Needs Blood, clang, unzip and podman or docker.
 
 ```sh
 scripts/build/linux.sh x86_64
 scripts/build/linux.sh aarch64
 ```
 
-Blood and clang compile on your machine. SDL is built and everything is linked in a Debian 12 container, so the program runs with glibc 2.36 or newer; the script fails if that ever stops being true. SDL gets one change, `packaging/linux/sdl-file-drop.patch`: without it, files dragged from GTK programs such as GNOME Files never arrive. SDL loads Wayland, X11, EGL and D-Bus libraries when it starts and uses those it finds.
+Blood and clang compile on your machine. The pinned Debian 12 container builds SDL and AccessKit, using AccessKit’s Cargo.lock for both CPU architectures. The script checks that the executable and the shared library run with glibc 2.36. SDL gets one change, `packaging/linux/sdl-file-drop.patch`: without it, files dragged from GTK programs such as GNOME Files never arrive. SDL loads Wayland, X11, EGL and D-Bus libraries when it starts and uses those it finds.
 
 The archive runs in place with `./cutboard`. `./install.sh` adds the menu entry, the icon, the `.excalidraw` and `.excalidrawlib` file types and a `cutboard` command under `~/.local`, or under the folder you name. `~/.local/lib/cutboard/uninstall.sh` takes them away again and leaves drawings alone.
+
+`scripts/build/check-linux.sh` tests the installed archive, including the AT-SPI interface on a private X display and session bus. On Ubuntu the desktop test needs `at-spi2-core dbus-daemon libglib2.0-bin python3-pyatspi xvfb xauth`.
 
 ### Windows
 
@@ -118,6 +122,7 @@ python scripts/e2e/systems.py PROGRAM --shots shots [--only NAME]
 | Step | What it does |
 | --- | --- |
 | `draws` | Every tool, text outside ASCII, saving with the system's dialog, undo and redo, closing, opening again |
+| `accessibility` | Select Rectangle through Windows UI Automation or macOS Accessibility, draw with it and check the resulting shape |
 | `clipboard` | Text and a picture from another program, and back |
 | `keeps_work` | The question about unsaved work, and what comes back after the program is killed |
 | `agents` | An MCP client and the command line change the drawing in the open window |

@@ -46,6 +46,7 @@ assets() {
     done
     mkdir -p "$1/licenses"
     cp LICENSE THIRD_PARTY_NOTICES.md "$1/licenses/"
+    unzip -p "build/cache/$ACCESSKIT.zip" "$ACCESSKIT/LICENSE-MIT" > "$1/licenses/ACCESSKIT-LICENSE.txt"
     cp packaging/SDL-LICENSE.txt packaging/BLOOD-LICENSE.txt "$1/licenses/"
     for file in app/*/LICENSES.txt; do
         [ ! -f "$file" ] || cp "$file" "$1/licenses/$(basename "$(dirname "$file")").txt"

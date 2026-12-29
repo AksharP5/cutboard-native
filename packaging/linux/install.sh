@@ -27,7 +27,7 @@ cleanup() {
 }
 trap cleanup EXIT
 mkdir "$stage/new"
-for part in cutboard assets licenses uninstall.sh; do
+for part in cutboard libaccesskit.so assets licenses uninstall.sh; do
     cp -R "$here/$part" "$stage/new/"
 done
 escaped=$(printf '%s' "$prefix" | sed 's/[\\&|]/\\&/g')

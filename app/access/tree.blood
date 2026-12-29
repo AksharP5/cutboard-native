@@ -1,0 +1,82 @@
+/// Role numbers and tree ownership from accesskit-c 0.24.0, include/accesskit.h.
+namespace access
+
+// The toolkit reserves 1 for its root. It never exposes that box as a control.
+priv const WINDOW: u64 = 1
+
+priv fn role(r: widget.Role) -> u8 {
+    match r {
+        .None => 3
+        .Button => 18
+        .Checkbox => 15
+        .Switch => 29
+        .Radio => 16
+        .RadioGroup => 102
+        .Slider => 113
+        .SpinButton => 114
+        .TextField => 17
+        .Tab => 120
+        .TabList => 121
+        .TabPanel => 122
+        .Menu => 30
+        .MenuItem => 11
+        .MenuItemCheckbox => 94
+        .MenuItemRadio => 95
+        .List => 24
+        .ListItem => 7
+        .Dialog => 66
+        .Tooltip => 128
+        .Status => 116
+        .Alert => 44
+        .Heading => 80
+        .Separator => 115
+        .Image => 4
+        .Group => 78
+        .Toolbar => 127
+        .Link => 5
+        .Progress => 101
+        .Region => 103
+    }
+}
+
+priv fn build_tree(api: Api, nodes: [widget.Access], title: str, scale: f64) -> u64 needs { Kit } {
+    let root = Kit.new_node(api.new_node, 133)
+    Kit.text(api.label, root, title)
+    let focus = WINDOW
+    let handles = Vec.with_capacity<u64>(nodes.len())
+    for item in nodes {
+        if item.is_focused || focus == WINDOW && item.role is .Dialog { focus = item.id }
+        let parent = if item.parent is .Some(i) { handles[i] } else { root }
+        Kit.push_child(api.push_child, parent, item.id)
+        let node = Kit.new_node(api.new_node, role(item.role))
+        handles.push(node)
+        if !item.name.is_empty() {
+            // AccessKit reads static text from the label node's value.
+            Kit.text(if item.role is .None { api.value } else { api.label }, node, item.name)
+        }
+        if !item.value.is_empty() { Kit.text(api.value, node, item.value) }
+        let b = item.bounds
+        Kit.bounds(api.bounds, node, Rect { x: b.x1 * scale, y: b.y1 * scale, right: b.x2 * scale, bottom: b.y2 * scale })
+        if item.is_disabled {
+            Kit.disabled(api.disabled, node)
+        } else {
+            if item.can_press { Kit.add_action(api.action, node, 0) }
+            if item.can_focus { Kit.add_action(api.action, node, 1) }
+        }
+        if item.expanded is .Some(open) { Kit.flag(api.expanded, node, open) }
+        if item.is_mixed {
+            Kit.toggled(api.toggled, node, 2)
+        } else if item.checked is .Some(checked) {
+            if item.role is .Tab | .ListItem {
+                Kit.flag(api.selected, node, checked)
+            } else {
+                Kit.toggled(api.toggled, node, if checked { 1 } else { 0 })
+            }
+        }
+    }
+    let tree = Kit.new_tree(api.new_tree, nodes.len() + 1, focus)
+    Kit.set_info(api.set_info, tree, Kit.tree_info(api.tree_info, WINDOW))
+    Kit.push_node(api.push_node, tree, WINDOW, root)
+    for i in 0..nodes.len() { Kit.push_node(api.push_node, tree, nodes[i].id, handles[i]) }
+    tree
+}

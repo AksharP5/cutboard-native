@@ -28,7 +28,7 @@ if (($path -split ';') -contains $at) {
     $environment.SetValue('Path', (($path -split ';' | Where-Object { $_ -ne $at }) -join ';'), 'ExpandString')
 }
 $environment.Close()
-foreach ($part in 'cutboard.exe', 'cutboard.com', 'SDL3.dll', 'icon.ico', 'assets', 'licenses') {
+foreach ($part in 'cutboard.exe', 'cutboard.com', 'SDL3.dll', 'accesskit.dll', 'icon.ico', 'assets', 'licenses') {
     if (Test-Path -LiteralPath "$at\$part") { Remove-Item -LiteralPath "$at\$part" -Recurse -Force }
 }
 Remove-Item -LiteralPath "$at\uninstall.ps1" -Force

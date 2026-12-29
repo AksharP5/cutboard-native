@@ -3,6 +3,7 @@ namespace cutboard
 
 pub linear struct Desk {
     window: platform.Window
+    accessibility: access.Bridge
     editor: editor.Editor
     chrome: chrome.Chrome
     /// What the editor wants the cursor to be where the interface doesn't say.
@@ -74,8 +75,8 @@ priv fn Time.of(t: Time, ns: u64) -> f64 { t.started_at + (ns.to_f64() - t.ticks
 priv const NEXT_FRAME: u32 = 1
 
 /// `address` is where other programs reach this window.
-pub fn Desk.open(move window: platform.Window, move settings: Settings, places: service.Places, address: str) -> Desk
-    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Random, platform.Sdl, web.Native } fails { platform.Error }
+pub fn Desk.open(move window: platform.Window, waker: platform.Waker, move settings: Settings, places: service.Places, address: str) -> Desk
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Random, platform.Sdl, web.Native, access.Kit } fails { platform.Error }
 {
     let size = window.metrics()
     let view = View.new(mut window, size)?
@@ -103,6 +104,7 @@ pub fn Desk.open(move window: platform.Window, move settings: Settings, places: 
     let language = interface.parts.lang.code()
     let pages = web.Pages.new(page_options(places, interface.parts.lang))
     let desk = Desk {
+        accessibility: access.Bridge.open(window, waker)
         window: move window, editor: move e, chrome: move interface, cursor: .Auto, is_typing: false, images: render.ImageCache.new(), view: move view, pages: move pages, page_calls: []
         time, buttons: 0, title: "", dialogs: [], folder: platform.documents_dir() ?? "", cursors: Cursors {}, jobs: [], opening: 0
         settings: move settings, size: geo.Size { width: size.width, height: size.height }
@@ -138,7 +140,7 @@ fn entropy() -> u64 needs { std.sys.Random, std.sys.Clock } {
 pub enum Next { Wait, Frame, Quit }
 
 /// Handles every event that is waiting, starting with `first`, and shows the result.
-pub fn Desk.turn(mut d: Desk, mut app: platform.App, door: service.Door, move first: Option<platform.Event>) -> Next needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } fails { platform.Error } {
+pub fn Desk.turn(mut d: Desk, mut app: platform.App, door: service.Door, move first: Option<platform.Event>) -> Next needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native, access.Kit } fails { platform.Error } {
     let next = move first
     while move next is .Some(event) {
         d.handle(mut app, event)?
@@ -159,10 +161,11 @@ priv fn Desk.answer_eye_dropper(mut d: Desk, mut app: platform.App) needs { std.
     for request in move asked { d.fulfil(mut app, move request) }
 }
 
-pub fn Desk.close(move d: Desk) needs { std.sys.Fs, platform.Sdl, web.Native } {
+pub fn Desk.close(move d: Desk) needs { std.sys.Fs, platform.Sdl, web.Native, access.Kit } {
     d.settings.keep(d.current_settings())
     let now = d.time.now()
-    let Desk { window, editor, chrome, host, pages, .. } = move d
+    let Desk { window, editor, chrome, host, pages, accessibility, .. } = move d
+    accessibility.close()
     pages.close()
     host.close(mut editor, now)
     chrome.close().close()
@@ -184,7 +187,8 @@ pub fn Desk.fit_window(mut d: Desk, mut app: platform.App) needs { std.sys.Fs, s
     d.arrive_again()
 }
 
-pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Event) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } fails { platform.Error } {
+pub fn Desk.handle(mut d: Desk, mut app: platform.App, move event: platform.Event) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native, access.Kit } fails { platform.Error } {
+    if d.accessibility.handle(d.window, event, mut d.chrome.ui) { return }
     if d.pages.handle(mut app, mut d.window, event, d.time.now())? {
         // The pointer is no longer over the interface.
         if event is .Pointer(_) { d.send(mut app, .PointerLeave) }
@@ -294,7 +298,7 @@ priv fn Desk.serve_pages(mut d: Desk, mut app: platform.App) needs { platform.Sd
 }
 
 /// Paints and shows what changed. True while something moves by itself: come back at once then.
-pub fn Desk.show(mut d: Desk, mut app: platform.App) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native } fails { platform.Error } {
+pub fn Desk.show(mut d: Desk, mut app: platform.App) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, platform.Sdl, web.Native, access.Kit } fails { platform.Error } {
     // What fell due during a slow frame gets no timer of its own any more.
     if d.editor.is_animating() || (d.editor.next_deadline() ?? std.f64.INFINITY) <= d.time.now() { d.tick(mut app) }
     d.name_window()
@@ -302,6 +306,7 @@ pub fn Desk.show(mut d: Desk, mut app: platform.App) -> bool needs { std.sys.Fs,
     for request in move asked { d.fulfil(mut app, move request) }
     d.follow_pages(mut app)
     d.view.show(mut d.window, mut d.editor, mut d.chrome, mut d.images, d.time.now())?
+    d.accessibility.show(d.chrome.ui, d.title)
     let is_taking_color = d.chrome.wants_pixel().is_some()
     let cursor = if !is_taking_color && d.chrome.cursor() is .Some(c) { interface_cursor(c) } else if !is_taking_color && d.pages.cursor() is .Some(c) { c } else {
         d.cursors.get(mut app, if is_taking_color { .EyeDropper } else { d.cursor.clone() }, d.window.metrics().scale, mut d.editor.fonts)

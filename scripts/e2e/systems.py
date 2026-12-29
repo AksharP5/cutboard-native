@@ -235,6 +235,17 @@ def draws(start, folder):
     assert again.quit() == 0
 
 
+def accessibility(start, folder):
+    """Select a tool through the system accessibility API, then draw with it."""
+    a = start()
+    system.press_rectangle(a.window())
+    a.drag((360, 260), (560, 360))
+    items = [e for e in a.elements() if not e.get("isDeleted")]
+    assert len(items) == 1 and items[0]["type"] == "rectangle", items
+    assert near((items[0]["width"], items[0]["height"]), (200, 100)), items
+    a.shot("accessible-tool")
+
+
 def clipboard(start, folder):
     """Text and pictures to and from other programs."""
     a = start()
@@ -453,7 +464,7 @@ def main():
     parser.add_argument("--only", help="part of the name of the steps to run")
     options, failed = parser.parse_args(), []
     options.shots.mkdir(parents=True, exist_ok=True)
-    for do in (draws, clipboard, keeps_work, agents, web_page, looks, file_manager):
+    for do in (draws, accessibility, clipboard, keeps_work, agents, web_page, looks, file_manager):
         if options.only and options.only not in do.__name__:
             continue
         # The usual folder of a Mac has a name so long that no socket fits in it.

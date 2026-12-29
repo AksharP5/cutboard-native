@@ -9,7 +9,7 @@ $exe = "$To\cutboard.exe"
 
 if ((Test-Path -LiteralPath $To) -and -not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "$To exists and is not a Cutboard installation" }
 if (Get-Process cutboard,cutboard.com -ErrorAction SilentlyContinue | Where-Object { $_.Path -in $exe, "$To\cutboard.com" }) { throw 'Close Cutboard first, then run this again' }
-$parts = 'cutboard.exe', 'cutboard.com', 'SDL3.dll', 'icon.ico', 'assets', 'licenses', 'uninstall.ps1'
+$parts = 'cutboard.exe', 'cutboard.com', 'SDL3.dll', 'accesskit.dll', 'icon.ico', 'assets', 'licenses', 'uninstall.ps1'
 foreach ($part in $parts) {
     if (-not (Test-Path -LiteralPath "$here\$part")) { throw "Missing $part. Extract the complete Cutboard archive first." }
 }

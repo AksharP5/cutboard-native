@@ -196,6 +196,35 @@ test "a dialog holds the focus and hides the rest" { provide { std.sys.SystemFs 
     assert !g.is_dialog_open
 } }
 
+test "assistive actions follow the visible dialog and ignore stale or disabled buttons" { provide { std.sys.SystemFs } {
+    let fonts = test_fonts()?
+    defer fonts.close()
+    let ui = Ui.new()
+    let g = Gallery {}
+    g.settle(mut ui, mut fonts)
+    let zoom = ui.find(.Button, "Zoom") ?? fail NotFound {}
+    let undo = ui.find(.Button, "Undo") ?? fail NotFound {}
+    let redo = ui.find(.Button, "Redo") ?? fail NotFound {}
+    ui.assist(undo.id, false)
+    g.settle(mut ui, mut fonts)
+    assert focused(ui) == "Undo" && g.log.is_empty()
+    ui.assist(redo.id, true)
+    g.settle(mut ui, mut fonts)
+    assert focused(ui) == "Undo" && g.log.is_empty()
+    ui.assist(zoom.id, true)
+    g.settle(mut ui, mut fonts)
+    let confirm = ui.find(.Button, "Confirm") ?? fail NotFound {}
+    for a in ui.access(true) { assert a.id != undo.id && a.id != zoom.id }
+    ui.assist(undo.id, true)
+    g.settle(mut ui, mut fonts)
+    assert focused(ui) == "Confirm" && g.log.is_empty()
+    ui.assist(confirm.id, true)
+    g.settle(mut ui, mut fonts)
+    ui.assist(confirm.id, true)
+    g.settle(mut ui, mut fonts)
+    assert focused(ui) == "Zoom" && g.log == ["cleared"]
+} }
+
 test "a dialog shows the focus ring only when a key opened it" { provide { std.sys.SystemFs } {
     let fonts = test_fonts()?
     defer fonts.close()

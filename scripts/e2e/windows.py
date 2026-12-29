@@ -135,6 +135,29 @@ def place(window, x, y, width, height):
     user.MoveWindow(window.handle, x, y, width, height, True)
 
 
+def press_rectangle(window):
+    """UI Automation may initially expose just the window while Cutboard publishes its first controls."""
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", f"""
+        using namespace System.Windows.Automation
+        $ErrorActionPreference = "Stop"
+        Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+        $name = [PropertyCondition]::new([AutomationElement]::NameProperty, "Rectangle")
+        $until = (Get-Date).AddSeconds(10)
+        do {{
+            $window = [AutomationElement]::FromHandle([IntPtr]{window.handle})
+            $button = $window.FindFirst([TreeScope]::Descendants, $name)
+            if ($button) {{
+                $button.SetFocus()
+                $button.GetCurrentPattern([TogglePattern]::Pattern).Toggle()
+                exit 0
+            }}
+            Start-Sleep -Milliseconds 100
+        }} while ((Get-Date) -lt $until)
+        throw "Rectangle missing from the UI Automation tree"
+    """], capture_output=True, text=True, timeout=25)
+    assert result.returncode == 0, result.stderr
+
+
 def ask_to_close(window):
     user.PostMessageW(window.handle, 0x10, 0, 0)
 
