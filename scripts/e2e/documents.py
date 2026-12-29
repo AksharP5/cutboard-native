@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import signal
+import socket
 import sys
 import time
 from pathlib import Path
@@ -279,6 +280,29 @@ def commands(d, start):
     assert "ellipse" in [e["type"] for e in s.save()]
 
 
+def pipelined_commands(d, start):
+    """A request queued as earlier replies leave must finish even when the window is idle."""
+    path = write(d.home / "pipeline.excalidraw", box("a"))
+    channel = d.home / "ipc"
+    channel.mkdir(mode=0o700)
+    door = channel / "cutboard.sock"
+    start("--socket", door, path)
+    time.sleep(0.5)  # Let the last startup frame finish before the window waits for input.
+    # The server reads ahead by 64 requests. Parsing a longer filter gives the window time to drain them.
+    batch = [dict(id=i, method="ping") for i in range(64)]
+    batch.append(dict(id=64, method="get_scene", params={"ids": ["a"] * 16000}))
+    lines = "".join(json.dumps(request) + "\n" for request in batch).encode()
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(5)
+        client.connect(str(door))
+        with client.makefile("r") as replies:
+            for _ in range(32):
+                client.sendall(lines)
+                answers = [json.loads(replies.readline()) for _ in batch]
+                assert [reply["id"] for reply in answers] == list(range(len(batch)))
+                assert [e["id"] for e in answers[-1]["result"]["elements"]] == ["a"]
+
+
 def fullscreen(d, start):
     """Setting the same mode twice leaves the window in that mode."""
     path = write(d.home / "screen.excalidraw", box("a"))
@@ -504,6 +528,7 @@ def main():
     steps = Steps(__doc__)
     for name, do in [
         ("fullscreen", fullscreen),
+        ("pipelined commands", pipelined_commands),
         ("untitled keeps itself", keeps_itself), ("naming the untitled one", named), ("closing", closing), ("recovers", recovers), ("undone", undone),
         ("quits while saving", quits_while_saving), ("ended by the system", ended_by_system), ("conflict", conflict), ("changed outside", changed_outside), ("two windows", two_windows),
         ("opens another", opens_other), ("commands", commands), ("agent without variables", agent_without_variables), ("centred", centred), ("links", links), ("settings", settings), ("old drawings", old_drawings), ("unsaved work of the old version", old_unsaved_work),

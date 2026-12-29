@@ -229,7 +229,6 @@ priv fn Door.serve(door: Door) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, st
     let events: Vec<std.sys.PollEvent> = []
     while !door.is_closing.load(.Acquire) {
         if (try std.sys.Poll.wait(mut poller, mut events, .None)) is .Err(why) { if why.is_interrupted() { continue } else { break } }
-        let before = door.arrivals.len()
         for i in 0..events.len() {
             let event = events[i]
             if event.token.raw == WAKE { continue }
@@ -259,7 +258,8 @@ priv fn Door.serve(door: Door) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, st
             }
         }
         for at in 0..visitors.len() { settle(at, mut fds, mut visitors, mut poller, door) }
-        if door.arrivals.len() > before { Doorbell.ring() }
+        // The window can drain older requests while this thread reads new ones. The queue need not grow.
+        if door.arrivals.len() != 0 { Doorbell.ring() }
     }
     for at in 0..visitors.len() { if fds[at] is .Some(fd) { let _ = speak(mut visitors[at], fd) } }
     Vec.drain_with<Option<std.os.Fd>>(move fds) { move held => if move held is .Some(fd) { std.sys.Net.close_quiet(move fd) } }
