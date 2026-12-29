@@ -1,6 +1,8 @@
 # Links the Linux release against glibc 2.36, so it runs on systems older than the one that builds it.
-FROM docker.io/library/debian:bookworm-20261218-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+FROM docker.io/library/rust:1.99.1-slim-bookworm@sha256:f2c004e3d2d8b547e8cf7ffbc29205385f4e71d23e53e4e383065db5e9f822cd
 ARG ARCH
+ARG RUST_TARGET
+RUN if [ "$ARCH" != "$(dpkg --print-architecture)" ]; then rustup target add "$RUST_TARGET"; fi
 RUN dpkg --add-architecture $ARCH && apt-get update && apt-get install -y --no-install-recommends \
         cmake ninja-build patch pkg-config libwayland-bin \
         $(if [ "$ARCH" = "$(dpkg --print-architecture)" ]; then echo gcc g++; \

@@ -157,6 +157,22 @@ def place(window, x, y, width, height):
     of_process(window.pid, f"set size of window 1 to {{{width}, {height}}}")
 
 
+def press_rectangle(window):
+    """Ask System Events to press the accessible tool, without sending mouse or key input."""
+    script(f'''tell application "System Events" to tell (first process whose unix id is {window.pid})
+        repeat 50 times
+            repeat with el in (entire contents of window 1)
+                if name of el is "Rectangle" or description of el is "Rectangle" then
+                    perform action "AXPress" of el
+                    return
+                end if
+            end repeat
+            delay 0.1
+        end repeat
+        error "Rectangle missing from the accessibility tree"
+    end tell''')
+
+
 def ask_to_close(window):
     of_process(window.pid, "click button 1 of window 1")
 

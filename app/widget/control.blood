@@ -86,25 +86,43 @@ pub struct Access {
     pub parent: Option<u64>
     pub is_focused: bool
     pub is_disabled: bool
+    pub can_focus: bool
+    pub can_press: bool
     pub checked: Option<bool>
     pub is_mixed: bool
     pub expanded: Option<bool>
 }
 
-/// Every control, text and group on screen, parents before their children.
-pub fn Ui.access(ui: Ui) -> Vec<Access> {
+/// Every control, text and group on screen, parents before children. A screen reader follows
+/// keyboard focus into an open menu or dialog, leaving out the controls behind it.
+pub fn Ui.access(ui: Ui, active_only: bool = false) -> Vec<Access> {
     let out: Vec<Access> = []
+    if ui.nodes.is_empty() { return out }
     let at: Vec<u64> = Vec.filled(ui.nodes.len(), std.u64.MAX)
-    for i in 0..ui.nodes.len() {
+    let root = if active_only { ui.trap() ?? 0 } else { 0 }
+    for i in root..ui.nodes[root].end.to_u64() {
         let node = ui.nodes[i]
         let up = if i == 0 { std.u64.MAX } else { at[node.parent.to_u64()] }
         at[i] = up
-        let is_text = if node.what is .Text { .. } { !node.has(HIDDEN) && !ui.is_named_by(i) } else { false }
+        if node.has(HIDDEN) { continue }
+        let is_text = if node.what is .Text { .. } { !ui.is_named_by(i) } else { false }
         if node.role is .None && !is_text || i >= ui.places.len() { continue }
         at[i] = out.len()
         out.push(ui.access_of(i, if up == std.u64.MAX { .None } else { .Some(up) }))
     }
     out
+}
+
+/// Acts on a control named by assistive technology. It may have closed or become disabled
+/// since the system read the tree. Use the same focus and click as Tab and Enter.
+pub fn Ui.assist(mut ui: Ui, id: u64, press: bool) {
+    let i = ui.index(id) ?? return
+    if ui.trap() is .Some(root) { if !ui.is_within(i, root) { return } }
+    let node = ui.nodes[i]
+    if node.id != id || node.has(DISABLED | HIDDEN) { return }
+    if press && (!node.has(PRESSABLE) || node.role is .TextField) { return }
+    if node.has(FOCUSABLE) { ui.set_focus(id, true) }
+    if press { ui.signals.push(Signal { id, act: .Click { count: 1, mods: Mods {} } }) }
 }
 
 /// The parts of the screen that the interface keeps from the canvas, without those inside another.
@@ -136,6 +154,8 @@ fn Ui.access_of(ui: Ui, i: u64, parent: Option<u64>) -> Access {
         parent
         is_focused: ui.focus == node.id
         is_disabled: node.has(DISABLED)
+        can_focus: node.has(FOCUSABLE)
+        can_press: node.has(PRESSABLE) && !(node.role is .TextField)
         checked: if node.has(HAS_CHECK) { .Some(node.has(CHECKED)) } else { .None }
         is_mixed: node.has(MIXED)
         expanded: if node.has(HAS_POPUP) { .Some(node.has(EXPANDED)) } else { .None }

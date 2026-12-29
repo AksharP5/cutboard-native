@@ -11,6 +11,7 @@ APP=$IMAGE/Cutboard.app
 CONTENTS=$APP/Contents
 
 fetch "$SDL_MACOS" "$SDL_MACOS_SHA256"
+fetch "$ACCESSKIT.zip" "$ACCESSKIT_SHA256" "$ACCESSKIT_URL"
 compile macos-arm64 "$WORK"
 MINIMUM=$(sed -n 's/^cflags: .*--target=arm64-apple-macosx\([0-9.]*\).*/\1/p' "$WORK/ir/MANIFEST.txt")
 
@@ -34,6 +35,8 @@ sed "s/@VERSION@/$VERSION/g; s/@APP_ID@/$APP_ID/g; s/@MINIMUM@/$MINIMUM/g" packa
 plutil -lint "$CONTENTS/Info.plist"
 cp packaging/icon.icns "$CONTENTS/Resources/"
 assets "$CONTENTS/Resources"
+unzip -qjo "build/cache/$ACCESSKIT.zip" "$ACCESSKIT/lib/macos/arm64/shared/libaccesskit.dylib" -d "$CONTENTS/Frameworks"
+codesign --force --sign - "$CONTENTS/Frameworks/libaccesskit.dylib"
 codesign --force --sign - "$FRAMEWORK"
 codesign --force --sign - "$APP"
 codesign --verify --deep --strict "$APP"

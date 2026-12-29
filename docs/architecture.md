@@ -24,12 +24,13 @@ Each folder under `app/` is one Blood package. A package may only depend on pack
 | `editor` | headless editor: pointer, keyboard, wheel, tools, text editing, actions, commands | `components/App*.ts*`, `actions`, `snapping.ts`, `lasso`, `eraser`, `wysiwyg` |
 | `chrome` | toolbar, panels, menus, dialogs, sidebar, search, stats, help, command palette, i18n | `excalidraw/components` |
 | `platform` | window, input, clipboard, dialogs, cursors, IME, presentation, paths | SDL3 |
+| `access` | screen reader controls, keyboard focus and activation through AccessKit | |
 | `web` | live pages in embeds: where they go, their web views and input | `App.renderEmbeddables`; WebKitGTK |
 | `assets` | logos and pictures: the catalog, the logo index, research by Codex, downloads, checking and trimming | |
 | `service` | local socket, command protocol, CLI, MCP, saved assets | |
 | `cutboard` | `main`: wires everything together | |
 
-Everything below `platform` is pure: no FFI, no clock, no randomness, no files. Time, random numbers and measured text come in as arguments or services, so every behaviour can be tested headlessly and gives the same result on Linux, macOS and Windows.
+The editor and the packages above `platform` are pure: no FFI, no clock, no randomness, no files. Time, random numbers and measured text come in as arguments or services, so every behaviour can be tested headlessly and gives the same result on Linux, macOS and Windows.
 
 ## Port rules
 
@@ -224,7 +225,7 @@ state.is_menu_open = ui.menu(state.is_menu_open, anchor, name: "Main menu") { ui
 - **Identity.** A control is known from one frame to the next by its key, which is its name unless `key` is given, within the boxes around it. Wrap rows that share names in `scope(key)`.
 - **Repainting.** The new description is compared with the last. If it is the same, nothing is laid out. Otherwise only the rectangles of what looks different are damaged. Hover, press and focus are looks of one description, so a pointer passing over buttons describes nothing, unless the interface asked `is_hovered`.
 - **Time and motion.** Animations and delays follow the `now` that is passed in and end by themselves. `is_calm` is the reduced motion setting: things jump to where they end.
-- **Accessibility.** `access()` lists every control with role, name, value, state and bounds, parents first. Tests find controls with `find(role, name)` and work them through `event`.
+- **Accessibility.** `access()` lists every control with role, name, value, state and bounds, parents first. Tests find controls with `find(role, name)` and work them through `event`. When the system asks for the tree, `app/access` publishes the controls reachable in the current menu or dialog, or the full window when focus is unrestricted. A control keeps its widget ID. AccessKit sends focus and click requests through the SDL event queue so the window can check the ID and state again before acting. A canvas repaint alone does no work on the tree.
 - **Focus ring.** Drawn when a browser would match `:focus-visible`: after a key without Ctrl, Alt or Meta, or a press on the canvas, and not after a press on a control.
 - **Code.** A `text_area` with `FieldStyle.code` numbers its lines, paints the ranges in `inks`, marks the line that is `wrong` and keeps the indentation on Enter.
 

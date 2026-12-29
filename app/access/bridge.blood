@@ -1,0 +1,136 @@
+/// One AccessKit adapter per SDL window. Native callbacks may run on a system thread.
+/// They enqueue work and leave the widget tree entirely on the window's thread.
+namespace access
+
+priv const START: i32 = 0x6163_0001
+priv const STOP: i32 = 0x6163_0002
+priv const ACTION: i32 = 0x6163_0003
+
+@c_fn("access_activate")
+priv fn activate(user: u64) -> u64 needs { platform.Sdl } {
+    platform.Waker { event: user.to_u32() }.wake(START)
+    // Request the initial tree asynchronously.
+    0
+}
+
+@c_fn("access_deactivate")
+priv fn deactivate(user: u64) needs { platform.Sdl } {
+    platform.Waker { event: user.to_u32() }.wake(STOP)
+}
+
+@c_fn("access_action")
+priv fn action(request: u64, user: u64) needs { platform.Sdl } {
+    platform.Waker { event: user.to_u32() }.wake(ACTION, request)
+}
+
+/// AccessKit calls the factory synchronously and takes ownership only when active.
+@c_fn("access_send")
+priv fn supply(slot: u64) -> u64 {
+    provide { std.Unsafe } {
+        let ptr = std.ffi.MutPtr.from_raw<u64>(slot)
+        let update = ptr.read()
+        ptr.write(0)
+        update
+    }
+}
+
+pub struct Bridge {
+    priv api: Option<Api> = .None
+    priv adapter: u64 = 0
+    priv active: bool = false
+    priv revision: u64 = 0
+    priv scale: f64 = 0.0
+    priv title: str = ""
+    priv nodes: Vec<widget.Access> = []
+}
+
+/// Registers the window with the system. There is no tree to maintain until activation.
+pub fn Bridge.open(window: platform.Window, waker: platform.Waker) -> Bridge needs { platform.Sdl, Kit } {
+    let api = bindings() ?? return Bridge {}
+    let handle = window.native_handle()
+    let event = waker.event.to_u64()
+    let start = Kit.activate().raw()
+    let act = Kit.action().raw()
+    if api.forward_focus != 0 { Kit.forward_focus(api.forward_focus, c"SDL3Window") }
+    let adapter = if std.os.target() is .Linux {
+        Kit.for_unix(api.create, start, event, act, event, Kit.deactivate().raw(), event)
+    } else if handle != 0 {
+        Kit.for_window(api.create, handle, start, event, act, event)
+    } else { 0 }
+    if adapter == 0 { return Bridge {} }
+    Bridge { api: .Some(move api), adapter }
+}
+
+/// Releases the native hooks before SDL destroys the window.
+pub fn Bridge.close(move b: Bridge) needs { Kit } {
+    if b.api is .Some(api) { Kit.free(api.release, b.adapter) }
+}
+
+/// Handles a native request on the SDL thread. A stale request still belongs to us.
+pub fn Bridge.handle(mut b: Bridge, window: platform.Window, event: platform.Event, mut ui: widget.Ui) -> bool needs { platform.Sdl, Kit } {
+    let .Some(api) = b.api else { return false }
+    if event is .Wake { code, data } {
+        if code == START {
+            b.active = true
+            b.scale = 0.0
+            b.window_bounds(window, api)
+            b.focus(api, window.is_focused())
+        } else if code == STOP {
+            b.active = false
+            b.nodes.clear()
+        } else if code == ACTION {
+            // A byte action, 16-byte tree ID, then an aligned node ID in accesskit_action_request.
+            let request: [u64; 4] = [0; 4]
+            let _ = platform.Sdl.read_words(mut request, data, std.ffi.CSize.from_u64(32))
+            Kit.free(api.free_request, data)
+            let action = request[0] & 255
+            if b.active && action <= 1 { ui.assist(request[3], action == 0) }
+        } else { return false }
+        return true
+    }
+    if b.active {
+        if event is .Focus { gained, .. } { b.focus(api, gained) }
+        if event is .Moved { .. } | .Resize { .. } { b.window_bounds(window, api) }
+    }
+    false
+}
+
+priv fn Bridge.window_bounds(b: Bridge, window: platform.Window, api: Api) needs { platform.Sdl, Kit } {
+    if api.window_bounds != 0 {
+        let (outer, inner) = window.screen_bounds()
+        Kit.window_bounds(api.window_bounds, b.adapter, rect(outer), rect(inner))
+    }
+}
+
+priv fn Bridge.focus(b: Bridge, api: Api, focused: bool) needs { Kit } {
+    if api.focus == 0 { return }
+    if std.os.target() is .Linux {
+        Kit.flag(api.focus, b.adapter, focused)
+    } else {
+        raise_events(api, Kit.focus(api.focus, b.adapter, focused))
+    }
+}
+
+priv fn raise_events(api: Api, events: u64) needs { Kit } {
+    if events != 0 { Kit.raise_events(api.raise_events, events) }
+}
+
+/// Sends controls and their state only when the UI changes. Canvas repaints don't need them.
+pub fn Bridge.show(mut b: Bridge, ui: widget.Ui, title: str) needs { Kit } {
+    if !b.active || b.revision == ui.revision && b.title == title && b.scale > 0.0 { return }
+    let .Some(api) = b.api else { return }
+    b.revision = ui.revision
+    let scale = ui.screen().scale
+    let nodes = ui.access(true)
+    if b.scale == scale && b.title == title && b.nodes == nodes { return }
+    b.nodes = move nodes
+    b.scale = scale
+    b.title = title.clone()
+    let update = build_tree(api, b.nodes, title, scale)
+    if std.os.target() is .Linux {
+        Kit.update_unix(api.update, b.adapter, Kit.send().raw(), mut update)
+    } else {
+        raise_events(api, Kit.update(api.update, b.adapter, Kit.send().raw(), mut update))
+    }
+    if update != 0 { Kit.free(api.free_update, update) }
+}

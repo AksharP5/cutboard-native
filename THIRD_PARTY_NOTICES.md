@@ -37,6 +37,7 @@ SOFTWARE.
 - `app/typeface` has ports of parts of HarfBuzz (Old MIT), Chromium and Skia (BSD) and FreeType (FreeType License), and tables from the Unicode Character Database (Unicode License V3). See `app/typeface/LICENSES.txt`.
 - `assets/fonts/bundled.ttc` holds the fonts of Excalidraw and more, most of them under the SIL Open Font License. See `assets/fonts/LICENSES.txt`.
 - [fractional-indexing](https://github.com/rocicorp/fractional-indexing), ported in `app/model`, is in the public domain (CC0).
+- [AccessKit](https://github.com/AccessKit/accesskit-c) supplies the native accessibility adapters (MIT license). The release includes `licenses/ACCESSKIT-LICENSE.txt`.
 - [SDL](https://github.com/libsdl-org/SDL) is part of every release (zlib license). See `packaging/SDL-LICENSE.txt`.
 - [Blood](https://github.com/anomalyco/blood)'s standard library is compiled into the program. See `packaging/BLOOD-LICENSE.txt`.
 

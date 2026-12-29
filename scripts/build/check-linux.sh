@@ -20,6 +20,7 @@ desktop="$HOME/.local/share/applications/$APP_ID.desktop"
 grep -Fxq "Exec=\"$app\" %u" "$desktop"
 "$app" --file plan.excalidraw export '{"format":"png","path":"plan.png"}'
 test -s plan.png
+/usr/bin/python3 "$ROOT/scripts/e2e/atspi.py" "$app"
 "$HOME/.local/lib/cutboard/uninstall.sh"
 sha256sum -c saved.sha256
 test ! -e "$app"

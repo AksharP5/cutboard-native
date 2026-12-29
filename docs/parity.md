@@ -7,7 +7,7 @@ Cutboard is a port of Excalidraw at the commit pinned in `upstream/excalidraw` (
 - **The editor.** Upstream's real `App` runs through scripted and random sessions, and through its own tests. The Blood editor gets the same input and has to end every step with the same elements, state and undo history.
 - **Geometry, text, files and exports.** Upstream's functions and Chromium write down their answers for thousands of inputs. The Blood tests compare with those.
 - **Pictures.** The canvas is compared with Skia's, and the interface with captures of the real app, light and dark.
-- **The program.** `scripts/e2e` uses the real window with a mouse and a keyboard: at length on Linux, and in seven steps on Windows and macOS in CI.
+- **The program.** `scripts/e2e` uses the real window with a mouse and a keyboard: at length on Linux, and in eight steps on Windows and macOS in CI.
 
 [Architecture](architecture.md#replaying-upstream) says how to run and record these.
 
@@ -19,7 +19,7 @@ Cutboard is a port of Excalidraw at the commit pinned in `upstream/excalidraw` (
 ## Not checked yet
 
 - Windows and macOS have had much less use than Linux: see [Windows and macOS](#windows-and-macos).
-- Screen readers. The interface keeps a list of its controls with their names and roles, but no system can read it yet.
+- The packaged app exposes interface controls, labels, focus, state and button actions through AT-SPI, Windows UI Automation and macOS Accessibility. The tests use these APIs directly. Spoken output and navigation with a screen reader still need hands-on checks. Shapes on the canvas and caret positions inside text are not exposed.
 - Real pens, tablets and touchscreens. Their input is tested with recorded events only.
 - Uploads to and downloads from a web page in a drawing with WebKit's own sandbox on. They were tried on a Linux where the sandbox can't start.
 - `playing` of `browser_audio` with a page that makes a sound: the computer it was tried on has no sound output.

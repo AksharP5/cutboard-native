@@ -40,6 +40,16 @@ pub struct DialogStyle {
     pub starts_empty: bool = false
 }
 
+/// The area outside a dialog. It doubles as the accessible close button when the
+/// dialog accepts a click outside and has no separate close button.
+pub fn Ui.backdrop(mut ui: Ui, close_name: str) -> bool {
+    let veil = Style { base: Look { fill: ui.theme.overlay_bg }, enter: .Fade(220.0) }
+    let box = Box { key: "around", name: close_name.clone(), w: .Fill, h: .Fill, pin: .Some(Pin { l: 0.0, t: 0.0, r: 0.0, b: 0.0 }), style: .Some(veil), cursor: .Default }
+    let at = ui.begin_control(box, Control { focus: false })
+    if close_name.is_empty() { ui.nodes[at.to_u64()].flags |= HIDDEN }
+    ui.end_control(at)
+}
+
 /// A dialog over everything, with nothing behind it in reach. Returns whether it is still open.
 pub fn Ui.dialog(mut ui: Ui, open: bool, title: str, d: DialogStyle, body: (mut Ui) -> ()) -> bool {
     let t = ui.theme
@@ -58,10 +68,8 @@ pub fn Ui.dialog(mut ui: Ui, open: bool, title: str, d: DialogStyle, body: (mut 
     let is_left = false
     let edge = if is_full { 0.0 } else { 40.0 }
     let stays = ui.float(open, f, Box { key: "dialog ${title}", w: .Fill, h: .Fill, pad: Pad.all(edge), align: .Center, justify: .Center }) { ui =>
-        let veil = Style { base: Look { fill: t.overlay_bg }, enter: .Fade(220.0) }
-        if ui.control(Box { w: .Fill, h: .Fill, pin: .Some(Pin { l: 0.0, t: 0.0, r: 0.0, b: 0.0 }), style: .Some(veil), role: .Region, cursor: .Default }, Control { focus: false }, { _ui => () }) {
-            is_left = d.is_closable
-        }
+        let close = if d.is_closable && !has_close { d.close_name.clone() } else { "" }
+        if ui.backdrop(close) { is_left = d.is_closable }
         let look = Style { base: Look { fill: t.island_bg, border: t.dialog_border, ink: t.on_surface }, border_width: 1.0, radii: raster.Radii.all(12.0), shadow: .Modal, enter: .Pop }
         if is_full {
             look.border_width = 0.0

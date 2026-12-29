@@ -1,0 +1,133 @@
+/// AccessKit's C ABI. The signed bundle or extracted package supplies the library, beside
+/// the other resources. Development builds without it still use SDL on its own.
+namespace access
+
+@repr(C) @derive(Copy)
+pub struct Rect { x: f64, y: f64, right: f64, bottom: f64 }
+
+pub shareable extern service Kit {
+    fn load(file: std.ffi.CStr) -> u64 = "SDL_LoadObject";
+    fn find(library: u64, name: std.ffi.CStr) -> u64 = "SDL_LoadFunction";
+
+    @indirect fn for_window(at: u64, window: u64, start: u64, start_user: u64, action: u64, action_user: u64) -> u64;
+    @indirect fn for_unix(at: u64, start: u64, start_user: u64, action: u64, action_user: u64, stop: u64, stop_user: u64) -> u64;
+    @indirect fn forward_focus(at: u64, class_name: std.ffi.CStr);
+    @indirect fn window_bounds(at: u64, adapter: u64, move outer: Rect, move inner: Rect);
+    @indirect fn focus(at: u64, adapter: u64, focused: bool) -> u64;
+    @indirect fn update(at: u64, adapter: u64, factory: u64, mut update: u64) -> u64;
+    @indirect fn update_unix(at: u64, adapter: u64, factory: u64, mut update: u64);
+    @indirect fn raise_events(at: u64, events: u64);
+    @indirect fn free(at: u64, object: u64);
+
+    @indirect fn new_node(at: u64, role: u8) -> u64;
+    @indirect fn text(at: u64, node: u64, value: [u8]);
+    @indirect fn bounds(at: u64, node: u64, move rect: Rect);
+    @indirect fn disabled(at: u64, node: u64);
+    @indirect fn flag(at: u64, node: u64, value: bool);
+    @indirect fn toggled(at: u64, node: u64, state: u8);
+    @indirect fn add_action(at: u64, node: u64, action: u8);
+    @indirect fn push_child(at: u64, node: u64, child: u64);
+    @indirect fn new_tree(at: u64, capacity: u64, focus: u64) -> u64;
+    @indirect fn tree_info(at: u64, root: u64) -> u64;
+    @indirect fn set_info(at: u64, tree: u64, info: u64);
+    @indirect fn push_node(at: u64, tree: u64, id: u64, node: u64);
+
+    @c_symbol("access_activate")
+    fn activate() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("access_deactivate")
+    fn deactivate() -> std.ffi.CFn<fn(u64) -> ()>;
+    @c_symbol("access_action")
+    fn action() -> std.ffi.CFn<fn(u64, u64) -> ()>;
+    @c_symbol("access_send")
+    fn send() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+priv fn rect(r: platform.Rect) -> Rect {
+    Rect { x: r.x.to_f64(), y: r.y.to_f64(), right: (r.x + r.w).to_f64(), bottom: (r.y + r.h).to_f64() }
+}
+
+priv struct Api {
+    create: u64
+    release: u64
+    update: u64
+    focus: u64
+    raise_events: u64
+    forward_focus: u64
+    new_node: u64
+    label: u64
+    value: u64
+    window_bounds: u64
+    bounds: u64
+    disabled: u64
+    expanded: u64
+    selected: u64
+    toggled: u64
+    action: u64
+    free_request: u64
+    push_child: u64
+    new_tree: u64
+    tree_info: u64
+    set_info: u64
+    push_node: u64
+    free_update: u64
+}
+
+priv fn symbol(lib: u64, name: std.ffi.CStr) -> Option<u64> needs { Kit } {
+    let at = Kit.find(lib, name)
+    if at == 0 { .None } else { .Some(at) }
+}
+
+priv fn bindings() -> Option<Api> needs { platform.Sdl, Kit } {
+    let base = platform.resource_dir()
+    if base.is_empty() { return .None }
+    let os = std.os.target()
+    let file = match os {
+        .Windows => "accesskit.dll"
+        .MacOs => if base.ends_with("/Contents/Resources/") { "../Frameworks/libaccesskit.dylib" } else { "libaccesskit.dylib" }
+        _ => "libaccesskit.so"
+    }
+    let lib = provide { std.mem.Arena } { Kit.load(std.ffi.CStr.from_str("$base/$file") ?? c"") }
+    if lib == 0 { return .None }
+    let (create, release, update, focus, raise_events, forward_focus) = match os {
+        .MacOs => (
+            symbol(lib, c"accesskit_macos_subclassing_adapter_for_window")?,
+            symbol(lib, c"accesskit_macos_subclassing_adapter_free")?,
+            symbol(lib, c"accesskit_macos_subclassing_adapter_update_if_active")?,
+            symbol(lib, c"accesskit_macos_subclassing_adapter_update_view_focus_state")?,
+            symbol(lib, c"accesskit_macos_queued_events_raise")?,
+            symbol(lib, c"accesskit_macos_add_focus_forwarder_to_window_class")?
+        )
+        .Windows => (
+            symbol(lib, c"accesskit_windows_subclassing_adapter_new")?,
+            symbol(lib, c"accesskit_windows_subclassing_adapter_free")?,
+            symbol(lib, c"accesskit_windows_subclassing_adapter_update_if_active")?,
+            0u64, symbol(lib, c"accesskit_windows_queued_events_raise")?, 0u64
+        )
+        _ => (
+            symbol(lib, c"accesskit_unix_adapter_new")?,
+            symbol(lib, c"accesskit_unix_adapter_free")?,
+            symbol(lib, c"accesskit_unix_adapter_update_if_active")?,
+            symbol(lib, c"accesskit_unix_adapter_update_window_focus_state")?, 0u64, 0u64
+        )
+    }
+    .Some(Api {
+        create, release, update, focus, raise_events, forward_focus
+        new_node: symbol(lib, c"accesskit_node_new")?
+        label: symbol(lib, c"accesskit_node_set_label_with_length")?
+        value: symbol(lib, c"accesskit_node_set_value_with_length")?
+        window_bounds: if os is .Linux { symbol(lib, c"accesskit_unix_adapter_set_root_window_bounds")? } else { 0 }
+        bounds: symbol(lib, c"accesskit_node_set_bounds")?
+        disabled: symbol(lib, c"accesskit_node_set_disabled")?
+        expanded: symbol(lib, c"accesskit_node_set_expanded")?
+        selected: symbol(lib, c"accesskit_node_set_selected")?
+        toggled: symbol(lib, c"accesskit_node_set_toggled")?
+        action: symbol(lib, c"accesskit_node_add_action")?
+        free_request: symbol(lib, c"accesskit_action_request_free")?
+        push_child: symbol(lib, c"accesskit_node_push_child")?
+        new_tree: symbol(lib, c"accesskit_tree_update_with_capacity_and_focus")?
+        tree_info: symbol(lib, c"accesskit_tree_info_new")?
+        set_info: symbol(lib, c"accesskit_tree_update_set_tree_info")?
+        push_node: symbol(lib, c"accesskit_tree_update_push_node")?
+        free_update: symbol(lib, c"accesskit_tree_update_free")?
+    })
+}

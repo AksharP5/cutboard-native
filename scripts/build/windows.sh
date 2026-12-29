@@ -9,6 +9,7 @@ KIT=$WORK/kit
 APP=$KIT/cutboard-$VERSION-windows-x86_64
 
 fetch "$SDL_WINDOWS" "$SDL_WINDOWS_SHA256"
+fetch "$ACCESSKIT.zip" "$ACCESSKIT_SHA256" "$ACCESSKIT_URL"
 compile windows-x64 "$WORK"
 
 say "resources"
@@ -24,6 +25,9 @@ for object in "$WORK"/objects/*.o; do
     name=$(basename "$object")
     cp "$object" "$KIT/objects/${name%.ll.o}.obj"
 done
+# The MinGW DLL uses only Windows components. The MSVC build needs the VC++ redistributable.
+unzip -qjo "build/cache/$ACCESSKIT.zip" "$ACCESSKIT/lib/windows/x86_64/mingw/shared/accesskit.dll" -d "$APP"
+if command -v llvm-strip >/dev/null; then llvm-strip --strip-all "$APP/accesskit.dll"; fi
 unzip -qjo "build/cache/$SDL_WINDOWS" "SDL3-$SDL_VERSION/lib/x64/SDL3.dll" -d "$APP"
 unzip -qjo "build/cache/$SDL_WINDOWS" "SDL3-$SDL_VERSION/lib/x64/SDL3.lib" -d "$KIT"
 cp "$WORK/cutboard.res" scripts/build/link.ps1 "$KIT/"
