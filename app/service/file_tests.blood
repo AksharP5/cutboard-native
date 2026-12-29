@@ -355,6 +355,39 @@ test "undoing an import restores a frame that shared its id with a web page" {
     }
 }
 
+priv fn cover(color: str) -> str {
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"><rect width=\"10\" height=\"10\" fill=\"$color\"/></svg>"
+    let file = model.data_url(data.MIME_SVG, std.bytes.of_str(svg))
+    let scene = drawing(r#"{"type":"image","id":"photo","fileId":"cover","width":100,"height":100,"status":"saved","versionNonce":1,"index":"a0"}"#)
+    scene.replace("\"files\":{}", "\"files\":{\"cover\":{\"id\":\"cover\",\"mimeType\":\"image/svg+xml\",\"dataURL\":\"$file\",\"credit\":\"team\"}}")
+}
+
+test "importing a different picture with the same file id preserves both sides of undo" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let path = "${r.home}/red.excalidraw"
+            let other = "${r.home}/blue.excalidraw"
+            std.sys.Fs.write(path, std.bytes.of_str(cover("red")))?
+            std.sys.Fs.write(other, std.bytes.of_str(cover("blue")))?
+            r.show(.Some(path.clone()))?
+            let _ = r.ask("import_file", "{\"path\":\"$other\"}")?
+            let blue = r.field("photo", "fileId")
+            assert blue != "cover"
+            let _ = r.ask("import_file", "{\"path\":\"$other\"}")?
+            assert r.field("photo", "fileId") == blue
+            let _ = r.ask("undo")?
+            assert r.field("photo", "fileId") == "cover"
+            let _ = r.ask("redo")?
+            let _ = r.ask("save")?
+            let saved = std.json.Value.parse(read(path))?
+            assert at(saved, "elements.0.fileId") == blue
+            assert at(saved, "files.$blue.credit") == "team"
+            let source = std.json.Value.parse(cover("blue"))?
+            assert at(saved, "files.$blue.dataURL") == at(source, "files.cover.dataURL")
+        })?
+    }
+}
+
 test "a file is imported as one step, and broken ones change nothing" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         on_a_rig({ mut r =>
