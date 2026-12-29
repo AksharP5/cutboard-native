@@ -81,6 +81,16 @@ const menus: Case[] = [
     await rightClick(r, 640, 240);
   } },
   { name: "menu of an empty canvas", script: async r => { await rightClick(r, 600, 400); } },
+  { name: "canvas menu after deleting the last element and undoing", setup: () => ({
+    elements: [API.createElement({ type: "rectangle", id: "last", x: 100, y: 100, width: 100, height: 80 })],
+    state: { selectedElementIds: picked("last") },
+  }), script: async r => {
+    await r.action("deleteSelectedElements");
+    await rightClick(r, 600, 400);
+    await r.setState({ contextMenu: null });
+    await r.action("undo");
+    await rightClick(r, 600, 400);
+  } },
   { name: "menu of an element", setup: () => ({ elements: grouped() }), script: async r => {
     for (const [x, y] of [[240, 240], [640, 240], [840, 240], [310, 490], [350, 400], [740, 462], [740, 562], [930, 450]] as const) {
       await rightClick(r, x, y);
