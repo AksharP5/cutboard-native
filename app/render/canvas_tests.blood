@@ -196,6 +196,33 @@ test "a second edit between drag frames also reaches the screen" {
     }
 }
 
+test "zoom keeps a still preview and shows an edit before the gesture ends" {
+    provide { std.tasks.PoolTasks } {
+        let fonts = typeface.Fonts.none()
+        defer fonts.close()
+        let images = ImageCache.new()
+        let scene = model.Scene.new([model.Element {
+            id: "box-$i", x: (i % 30).to_f64() * 10.0, y: (i / 30).to_f64() * 10.0
+            width: 8.0, height: 8.0, roughness: 0.0
+        } for i in 0..630u64])
+        let state = model.AppState { width: 300.0, height: 210.0 }
+        let canvas = Canvas.new()
+        let _ = canvas.paint_scene(scene, state, SceneInput {}, mut fonts, mut images)
+        state.should_cache_ignore_zoom = true
+        state.zoom = 1.1
+        let first = canvas.paint_scene(scene, state, SceneInput {}, mut fonts, mut images)
+        assert !first.rects.is_empty()
+        let still = canvas.paint_scene(scene, state, SceneInput {}, mut fonts, mut images)
+        assert still.rects.is_empty()
+        let _ = scene.mutate(310, model.ElementUpdate { width: .Some(40.0) })
+        let changed = canvas.paint_scene(scene, state, SceneInput {}, mut fonts, mut images)
+        assert !changed.rects.is_empty()
+        let fresh = Canvas.new()
+        let _ = fresh.paint_scene(scene, state, SceneInput {}, mut fonts, mut images)
+        assert canvas.picture.data == fresh.picture.data
+    }
+}
+
 test "a repaired picture is the picture drawn from scratch" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let fonts = typeface.Fonts.open("assets/fonts/bundled.ttc")?
