@@ -167,13 +167,18 @@ fn Session.replace_drawing(mut s: Session, mut e: editor.Editor, move document: 
     let env = std.mem.replace(mut e.scene.env, model.Env.for_tests(1))
     let elements = shape.restore_elements(std.mem.take(mut document.elements), model.Scene.new([]), RESTORING, mut env, mut e.fonts)
     e.scene.env = move env
-    let versions: Map<str, u64> = Map.new()
-    for x in e.scene.elements { versions.insert(x.id.clone(), x.version) }
     let incoming: Set<str> = Set.new()
     for i in 0..elements.len() {
         incoming.insert(elements[i].id.clone())
-        // An element that is in both drawings has to look newer than the one it replaces.
-        if versions.lookup(elements[i].id) is .Some(v) { if elements[i].version <= v { elements[i].version = v + 1 } }
+        let .Some(old) = e.scene.get_any(elements[i].id) else { continue }
+        // History identifies a change by nonce. Files edited outside Cutboard can reuse both version fields.
+        if elements[i].version_nonce == old.version_nonce {
+            if history.diff_keys(old, elements[i]) == 0 { continue }
+            let version = std.num.max(old.version, elements[i].version)
+            model.bump_version(mut elements[i], mut e.scene.env, .Some(version))
+        } else if elements[i].version <= old.version {
+            elements[i].version = old.version + 1
+        }
     }
     let count = elements.len()
     let all: Vec<model.Element> = []
