@@ -10,6 +10,7 @@ pub struct HitIndex {
     grouped: Vec<u64> = []
     /// Link icons can fall outside the element's box.
     linked: Vec<u64> = []
+    widest_stroke: f64 = 0.0
     nonce: u64 = 0
     structure: u64 = 0
 }
@@ -28,9 +29,11 @@ priv fn sync_hit_index(mut e: Editor) {
     e.near.nonce = e.scene.nonce
     e.near.grouped.clear()
     e.near.linked.clear()
+    e.near.widest_stroke = 0.0
     for i in 0..n {
         let x = e.scene.elements[i]
         if !x.is_deleted {
+            e.near.widest_stroke = geo.js.max(e.near.widest_stroke, x.stroke_width)
             if !x.group_ids.is_empty() { e.near.grouped.push(i) }
             if x.link.is_some() { e.near.linked.push(i) }
         }
@@ -48,13 +51,17 @@ priv fn sync_hit_index(mut e: Editor) {
 /// The elements whose box comes as close as `reach` to `area`, in z-order.
 pub fn Editor.elements_near(mut e: Editor, area: geo.Bounds, reach: f64) -> Vec<u64> {
     sync_hit_index(mut e)
+    e.near.query(area, reach)
+}
+
+fn HitIndex.query(index: HitIndex, area: geo.Bounds, reach: f64) -> Vec<u64> {
     let x1 = area.x1 - reach
     let y1 = area.y1 - reach
     let x2 = area.x2 + reach
     let y2 = area.y2 + reach
     let out: Vec<u64> = []
-    for i in 0..e.near.boxes.len() {
-        let b = e.near.boxes[i]
+    for i in 0..index.boxes.len() {
+        let b = index.boxes[i]
         if b.x1 <= x2 && b.x2 >= x1 && b.y1 <= y2 && b.y2 >= y1 { out.push(i) }
     }
     out
