@@ -26,6 +26,8 @@ priv struct TextBox {
     height: f64 = 0.0
     angle: f64 = 0.0
     line: f64 = 20.0
+    editor_width: f64 = 0.0
+    anchor_ratio: f64 = 0.0
 }
 
 priv fn TextBox.center(b: TextBox) -> geo.Point { geo.pt(b.x + b.width / 2.0, b.y + b.height / 2.0) }
@@ -87,7 +89,8 @@ priv fn set_text_lines(mut e: Editor, i: u64) {
     }
     let width = x.width
     let is_rtl = typeface.is_rtl(x.text)
-    e.text_editor.box = TextBox { x: x.x, y: x.y, width, height: x.height, angle, line }
+    let editor_width = if container.is_some() { width + 0.5 } else if x.auto_resize { width.ceil() } else { width }
+    e.text_editor.box = TextBox { x: x.x, y: x.y, width, height: x.height, angle, line, editor_width, anchor_ratio: ratio }
     let font = e.fonts.font(e.scene.elements[i].font_family, e.scene.elements[i].font_size)
 
     let (text, _, _) = e.text_editor.field.shown()
@@ -123,24 +126,18 @@ priv fn text_point(e: Editor, p: geo.Point) -> Option<widget.Aim> {
     .Some(e.text_editor.field.aim_at(at.x, at.y))
 }
 
-/// The point is on the text being edited, or on the room its caret needs around it.
-priv fn is_over_edited_text(e: Editor, p: geo.Point) -> bool {
+/// `getEditorPlacement` positions the text area's alignment anchor in the window. Its width may
+/// include room for the caret, and its height includes the same 5% buffer as the browser's.
+priv fn is_over_edited_text(e: Editor, window: geo.Point) -> bool {
     if !e.text_editor.is_open { return false }
     let b = e.text_editor.box
-    let at = b.inside(p)
-    // Upstream's text area is a whole number of pixels wide and 5% higher than the text.
-    let slack = b.width.ceil() - b.width
-    let before = if e.text_editor.field.lines.is_empty() { 0.0 } else { slack * lead_ratio(e) }
-    at.x >= -before && at.x <= b.width + slack - before && at.y >= 0.0 && at.y <= b.height * 1.05
-}
-
-priv fn lead_ratio(e: Editor) -> f64 {
-    let i = edited_text(e) ?? return 0.0
-    match e.scene.elements[i].text_align {
-        .Left => 0.0
-        .Center => 0.5
-        .Right => 1.0
-    }
+    let anchor = geo.point_rotate_rads(geo.pt(b.x + b.width * b.anchor_ratio, b.y), b.center(), b.angle)
+    let at = e.on_canvas(anchor)
+    let delta = geo.pt(window.x - e.state.offset_left - at.x, window.y - e.state.offset_top - at.y)
+    let p = geo.point_rotate_rads(delta, geo.Point.ZERO, -b.angle)
+    let x = p.x / e.state.zoom + b.editor_width * b.anchor_ratio
+    let y = p.y / e.state.zoom
+    x >= 0.0 && x <= b.editor_width && y >= 0.0 && y <= b.height * 1.05
 }
 
 /// The caret in the axes of the text, as high as its line.

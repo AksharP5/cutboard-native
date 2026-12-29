@@ -53,7 +53,7 @@ priv fn text_editor_down(mut e: Editor, event: Pointer, at: geo.Point) -> bool {
     }
     e.pointers.position = geo.pt(event.x, event.y)
     if !(event.device is .Mouse) { e.ui.is_touch_screen = true }
-    let is_over = is_over_edited_text(e, at)
+    let is_over = is_over_edited_text(e, e.pointers.position)
     // Panning does not end the edit.
     if event.button is .Middle { return is_over && pan_start(mut e, event) }
     if is_over {
@@ -107,7 +107,7 @@ priv fn text_editor_move(mut e: Editor, event: Pointer, at: geo.Point) -> bool {
             return true
         }
     }
-    if e.pan.is_active() || e.press.is_some() || event.target != .Canvas || !is_over_edited_text(e, at) { return false }
+    if e.pan.is_active() || e.press.is_some() || event.target != .Canvas || !is_over_edited_text(e, geo.pt(event.x, event.y)) { return false }
     if event.id != 0 { e.pointers.moved = .Some(event.clone()) }
     e.pointers.position = geo.pt(event.x, event.y)
     e.sync_modifiers(event.mods)
@@ -133,8 +133,7 @@ priv fn prime_cursor_around_edited_text(mut e: Editor, p: geo.Point) {
 
 /// What the pointer looks like: over the text being edited it is always the one for text.
 pub fn Editor.visible_cursor(e: Editor) -> Cursor {
-    let p = e.pointers.position
-    if is_over_edited_text(e, e.state.to_scene(p.x, p.y)) { .Text } else { e.cursor.shown.clone() }
+    if is_over_edited_text(e, e.pointers.position) { .Text } else { e.cursor.shown.clone() }
 }
 
 priv fn text_editor_up(mut e: Editor, event: Pointer, is_release: bool) -> bool {
