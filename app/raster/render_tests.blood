@@ -56,6 +56,25 @@ test "redrawing a part gives the pixels of the whole and leaves the rest alone" 
     }
 }
 
+test "a pen curve at 2x keeps its edge when just the tip is repainted" {
+    provide { std.tasks.PoolTasks } {
+        let tip = geo.Path.new()
+        tip.move_to(45.6, -79.52)
+        tip.quad_to(47.28, -81.3, 49.44, -82.44)
+        tip.line_to(49.44, -76.0)
+        tip.close()
+        let list = List.new()
+        list.fill(tip, .NonZero, Color.BLACK)
+        let view = geo.Affine { a: 2.0, d: 2.0, e: 320.0, f: 280.0 }
+        let whole = drawn(list, view, 480, 192, ListStore.new(), ImageStore.new())
+        let part = whole.clone()
+        let r = Renderer.new()
+        let area = IntRect.new(384, 96, 96, 96)
+        r.render(list, view, mut part, [area], .Some(Color.WHITE), ImageStore.new(), ListStore.new(), NoGlyphs {})
+        assert whole.data == part.data
+    }
+}
+
 test "appended and referenced lists draw what drawing their content in place draws" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let images = test_images()
