@@ -286,4 +286,35 @@ const withoutPanels = (kase: Case): Case => ({ ...kase, script: async r => {
   await kase.script(r);
 } });
 
-export const cases = [...starts, ...indents, ...zooms, ...widths.map(withoutPanels), ...wraps, ...outside];
+const edges: Case[] = [
+  {
+    name: "click just outside a text box with a fractional width",
+    setup: () => ({ elements: [{ ...textAt("a", 410.25, 300, "two\nlines"), textAlign: "center", autoResize: false, width: 84.5 }] }),
+    async script(r) {
+      await toolClick(r, 495, 325);
+      await r.move(494, 325);
+      await r.move(495, 325);
+      await finish(r);
+    },
+  },
+  {
+    name: "the right edge of a label includes room for its caret",
+    setup: () => ({ elements: labelled({ type: "rectangle", id: "box", x: 399.95, y: 300, width: 140, height: 100 }, "Yes") }),
+    async script(r) {
+      await toolClick(r, 470, 350);
+      await r.move(486, 350);
+      await r.move(487, 350);
+      await finish(r);
+    },
+  },
+  {
+    name: "zoom while the pointer is on the start of an empty text",
+    async script(r) {
+      await r.doubleClick(862, 584);
+      await r.press("=", { mods: "ctrl" });
+      await finish(r);
+    },
+  },
+];
+
+export const cases = [...starts, ...indents, ...zooms, ...widths.map(withoutPanels), ...wraps, ...outside, ...edges];
