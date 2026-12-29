@@ -277,7 +277,7 @@ fn DrawingFile.save(mut f: DrawingFile, places: Places, e: editor.Editor, force:
 /// A standalone edit already has the exact text it compared and needs no undo history after writing it.
 fn DrawingFile.save_text(mut f: DrawingFile, places: Places, text: str, force: bool) needs { std.sys.Fs } fails { Failure } {
     let path = f.path.clone() ?? fail failure("NEEDS_PATH", "This drawing has no file yet. Save it with a path that ends in .excalidraw.")
-    let previous = if (force && f.is_backed_up) || (!force && f.has_conflict) {
+    let previous = if !force && f.has_conflict {
         DiskCopy {}
     } else {
         read_copy(path) catch { why => fail failure("UNREADABLE", "$why") }
@@ -297,10 +297,11 @@ fn DrawingFile.save_text(mut f: DrawingFile, places: Places, text: str, force: b
 
 fn DrawingFile.write(mut f: DrawingFile, places: Places, path: str, text: str, previous: DiskCopy) needs { std.sys.Fs } fails { std.sys.IoError } {
     if folder_of(path) is .Some(folder) { if !std.sys.Fs.exists(folder)? { std.sys.Fs.make_dir_all(folder)? } }
-    if !f.is_backed_up && previous.hash.is_some() {
+    // Keep the first backup when replacing a later edit from another program.
+    if previous.hash.is_some() && (!f.is_backed_up || previous.hash != f.disk) {
         make_private_folder(places.state)?
         make_private_folder(join(places.state, "backups"))?
-        std.sys.Fs.write(places.backup(path), previous.bytes)?
+        std.sys.Fs.write(places.backup(path, f.is_backed_up), previous.bytes)?
         f.is_backed_up = true
     }
     std.sys.Fs.write(path, std.bytes.of_str(text))?

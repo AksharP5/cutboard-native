@@ -187,10 +187,15 @@ def ended_by_system(d, start):
 def conflict(d, start):
     """Another program writes the file while there is unsaved work here: neither is lost without asking."""
     path = write(d.home / "shared.excalidraw", box("a"))
+    original = path.read_bytes()
     s = start(path)
+    s.path = path
     draw(s)
+    s.save()
+    draw(s, x=750)
     time.sleep(1.1)
     write(path, box("theirs"), box("other", 300))
+    external = path.read_bytes()
     s.hands.key("ctrl+s")
     s.wait_for_question()
     s.shot("file-changed")
@@ -202,9 +207,9 @@ def conflict(d, start):
     s.wait_for_question()
     s.hands.key("Tab")
     s.hands.key("Enter")
-    d.wait_for(lambda: len(ids(path)) == 2 and "a" in ids(path), "our drawing in the file")
-    kept = [ids(p) for p in (d.home / "state").rglob("*.excalidraw")]
-    assert ["theirs", "other"] in kept, kept
+    d.wait_for(lambda: len(ids(path)) == 3 and "a" in ids(path), "our drawing in the file")
+    kept = [p.read_bytes() for p in (d.home / "state").rglob("*.excalidraw")]
+    assert original in kept and external in kept, "missing original or outside edit"
 
 
 def changed_outside(d, start):
