@@ -1,4 +1,5 @@
 /** Random hands at texts and labels: the text tool, typing, ending the edit, wrapping, binding and freeing. */
+import { API } from "../../helpers/api";
 import { inView, moves, randomCases, randomDrag, randomScene, somewhere, textAt } from "../random";
 import { arrow, inOrder } from "../scenes";
 
@@ -118,6 +119,23 @@ const scene = (options: SceneOptions, more: (rng: Rng) => ExcalidrawElement[] = 
 const { tool, aim, write, indent, finish, zoom, resize, enter, double, wrapKey, hover, drag, handle, undo, redo } = hands;
 
 export const cases: Case[] = [
+  {
+    name: "text targets under a rotated fill and at overlapping arrow tips",
+    setup: () => ({ elements: inOrder([
+      API.createElement({ type: "rectangle", id: "under", x: 250, y: 250, width: 100, height: 100 }),
+      API.createElement({ type: "rectangle", id: "turned", x: 200, y: 285, width: 500, height: 30, angle: Math.PI / 2, backgroundColor: "#ffc9c9" }),
+      arrow("lower", 700, 500, [[0, 0], [100, 0]]),
+      arrow("upper", 700, 400, [[0, 0], [200, 0]], { angle: Math.PI / 2, roughness: 0 }),
+    ]) }),
+    async script(r) {
+      await r.tool("text");
+      await r.move(450, 300);
+      await r.move(300, 300);
+      await r.move(800, 300);
+      await r.move(810.5, 500);
+      await r.move(812, 500);
+    },
+  },
   ...randomCases("text tool", 30, 9, scene({ labels: true, rotated: true }, looseTexts), [tool, aim, aim, aim, write, write, finish, finish, hover, undo, redo]),
   ...randomCases("labels", 30, 9, scene({ labels: true, rotated: true, notes: true }), [enter, enter, double, write, write, write, finish, handle, undo, redo]),
   ...randomCases("notes", 20, 9, scene({ notes: true, count: 3 }), [enter, enter, write, write, write, finish, handle, handle, undo]),
