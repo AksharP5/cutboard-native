@@ -252,6 +252,8 @@ Do not write `sort(() => r.next() - 0.5)` in a suite: engines sort differently, 
 
 On Linux, `blood build web.demo.main -o build/web-demo` and `python3 scripts/e2e/web.py build/web-shots` exercise a page served on loopback. SDL opens the file dialogs and a stand-in for Zenity chooses files from the temporary home or cancels. The test checks the uploaded names and contents and reads the download back.
 
+`python3 scripts/e2e/audio.py build/cutboard` checks playback and mute on Linux. It needs `pulseaudio`, `pactl`, `parec` and the GStreamer PulseAudio plugin. The test starts a private server with a single null sink so no sound reaches the speakers.
+
 ## Commands
 
 `blood check`, `blood lint`, `blood test app/<package>`, `blood build cutboard.main -o build/cutboard`.

@@ -8,6 +8,7 @@ Cutboard is a port of Excalidraw at the commit pinned in `upstream/excalidraw` (
 - **Geometry, text, files and exports.** Upstream's functions and Chromium write down their answers for thousands of inputs. The Blood tests compare with those.
 - **Pictures.** The canvas is compared with Skia's, and the interface with captures of the real app, light and dark.
 - **The program.** `scripts/e2e` uses the real window with a mouse and a keyboard: at length on Linux, and in eight steps on Windows and macOS in CI.
+- **Sound.** On Linux x86-64 and ARM64, `scripts/e2e/audio.py` checks the page IDs in `browser_audio` against samples recorded from a private PulseAudio sink during playback, mute, unmute and stop.
 - **Files in web pages.** On Debian 13 x86-64 with the WebKitGTK 2.52.6 sandbox active, the web demo uploaded two files, cancelled a download and saved another at the chosen path. The test uses SDL with a stand-in for Zenity. Where the kernel blocks the sandbox at startup, Cutboard retries without it.
 
 [Architecture](architecture.md#replaying-upstream) says how to run and record these.
@@ -22,7 +23,6 @@ Cutboard is a port of Excalidraw at the commit pinned in `upstream/excalidraw` (
 - Windows and macOS have had much less use than Linux: see [Windows and macOS](#windows-and-macos).
 - The packaged app exposes interface controls, labels, focus, state and button actions through AT-SPI, Windows UI Automation and macOS Accessibility. The tests use these APIs directly. Spoken output and navigation with a screen reader still need hands-on checks. Shapes on the canvas and caret positions inside text are not exposed.
 - Real pens, tablets and touchscreens. Their input is tested with recorded events only.
-- `playing` of `browser_audio` with a page that makes a sound: the computer it was tried on has no sound output.
 
 ## Windows and macOS
 
