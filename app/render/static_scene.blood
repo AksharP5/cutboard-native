@@ -94,7 +94,7 @@ pub struct StaticScene {
     priv live: LiveStroke = LiveStroke {}
     /// `new_element` of the app state.
     priv new_element: Option<str> = .None
-    /// Whether an element with a link was in view. Selected ones hide their icon.
+    /// A link has appeared since the last rebuild. Selection can hide its icon even on a reused element.
     priv has_links: bool = false
 }
 
@@ -263,6 +263,7 @@ priv fn StaticScene.find_visible(mut s: StaticScene, scene: model.Scene, state: 
         let is_same_order = if s.boxes_key is .Some((_, structure, count, _)) { structure == scene.structure && count == n } else { false }
         s.boxes_key = .Some(key)
         if is_same_order { s.look_for_changes(scene) } else {
+            s.has_links = false
             s.boxes.clear()
             s.known.clear()
             for i in 0..n {
@@ -308,6 +309,7 @@ priv fn StaticScene.look_for_changes(mut s: StaticScene, scene: model.Scene) {
 
 priv fn StaticScene.look_again(mut s: StaticScene, scene: model.Scene, i: u64) {
     let e = scene.elements[i]
+    if !e.is_deleted && e.link.is_some() { s.has_links = true }
     s.boxes[i] = if e.is_deleted { NOWHERE } else { s.bounds.bounds(scene, i) }
     s.known[i].version = e.version
     s.known[i].nonce = e.version_nonce
@@ -345,7 +347,6 @@ priv fn StaticScene.collect(
     mut s: StaticScene, scene: model.Scene, state: model.AppState, input: SceneInput, mut fonts: typeface.Fonts, mut images: ImageCache,
     keeps_same: bool
 ) needs { std.tasks.Tasks } {
-    s.has_links = false
     // The element being drawn comes last, unless it is in a frame.
     let new_at: Option<u64> = .None
     if state.editing_text_element.is_some() || state.new_element.is_some() {
