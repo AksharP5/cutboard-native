@@ -76,6 +76,8 @@ The release is `kit\cutboard-VERSION-windows-x86_64.zip`. It holds the same prog
 
 The folder runs in place. `install.cmd` installs it for the current user without administrator rights: Start menu, file types, `cutboard` in new terminals, and an entry in Settings > Apps that removes it. The program is not signed, so SmartScreen warns the first time: **More info**, **Run anyway**.
 
+To update, close Cutboard, extract the whole archive and run `install.cmd` again. If you already extracted it into the installation folder, the installer registers that copy in place.
+
 ### macOS
 
 Needs macOS 15 or newer on Apple silicon, Blood and the Xcode Command Line Tools (`xcode-select --install`). If the build stops because the Xcode licence is not accepted, either accept it or put `DEVELOPER_DIR=/Library/Developer/CommandLineTools` in front of the command.
