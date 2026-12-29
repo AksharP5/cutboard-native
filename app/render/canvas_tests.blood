@@ -88,6 +88,33 @@ priv fn change(mut random: model.SeededRandom, mut scene: model.Scene, mut state
     }
 }
 
+test "loaded pictures replace their placeholders without another edit" {
+    provide { std.tasks.PoolTasks } {
+        let fonts = typeface.Fonts.none()
+        defer fonts.close()
+        let scene = model.Scene.new([
+            model.Element { id: "left", ty: .Image, file_id: .Some("a"), width: 100.0, height: 80.0, status: .Saved }
+            model.Element { id: "right", ty: .Image, file_id: .Some("b"), x: 120.0, width: 100.0, height: 80.0, status: .Saved }
+        ])
+        for theme in [model.Theme.Light, model.Theme.Dark] {
+            let state = model.AppState { width: 240.0, height: 100.0, theme }
+            let images = ImageCache.new()
+            let canvas = Canvas.new()
+            let screen = raster.Pixels {}
+            let initial = canvas.paint_scene(scene, state, SceneInput {}, mut fonts, mut images)
+            update_screen(initial, canvas, mut screen)
+            for id in ["a", "b"] {
+                images.insert(id.clone(), DecodedImage { width: 4.0, height: 4.0, look: .Photo(raster.Pixels.new(4, 4)) })
+                let changes = canvas.paint_scene(scene, state, SceneInput {}, mut fonts, mut images)
+                update_screen(changes, canvas, mut screen)
+            }
+            let fresh = Canvas.new()
+            let _ = fresh.paint_scene(scene, state, SceneInput {}, mut fonts, mut images)
+            assert unlike(screen, fresh.updates()).0 == 0
+        }
+    }
+}
+
 test "selecting a linked shape hides its icon after an unrelated edit" {
     provide { std.tasks.PoolTasks } {
         let fonts = typeface.Fonts.none()
