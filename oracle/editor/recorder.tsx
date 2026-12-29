@@ -104,6 +104,7 @@ export class Recorder {
   private last: Snapshot = { elements: {}, order: [], state: {}, undo: 0, redo: 0 };
   /** How rough lines look, and so where they are hit, hangs on a random seed: the replayer gives its elements these. */
   private seeded = new Set<string>();
+  private lastPreview: readonly ExcalidrawElement[] | null = null;
   private buttons = new Map<number, number>();
   private clicks = 1;
   private pointerAt = { x: 0, y: 0 };
@@ -259,6 +260,11 @@ export class Recorder {
       return [this.named(element.id)!, element.seed];
     });
     if (seeds.length) entry.seeds = Object.fromEntries(seeds);
+    const preview = h.app.flowchart.pendingNodes;
+    if (preview?.length && preview !== this.lastPreview) {
+      entry.previewSeeds = preview.map(element => element.seed);
+    }
+    this.lastPreview = preview;
     const state = diff(this.last.state, now.state);
     if (Object.keys(state).length) entry.state = state;
     if (now.undo !== this.last.undo) entry.undo = now.undo;

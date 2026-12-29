@@ -1,5 +1,6 @@
 import { drawLine, keyedCases } from "../lines";
 import { moves, randomScene } from "../random";
+import { shape } from "../texts";
 import type { Case } from "../recorder";
 import type { Move } from "../random";
 
@@ -28,4 +29,18 @@ export const cases: Case[] = [
   ...keyedCases("grow in frames", 8, 9, rng => ({ elements: randomScene(rng, { count: 3, frames: true }) }), hands),
   ...keyedCases("walk labelled shapes", 10, 9, rng => ({ elements: randomScene(rng, { count: 4, labels: true }) }), hands),
   ...keyedCases("grow out of view", 8, 9, rng => ({ elements: randomScene(rng, { count: 2 }), state: { zoom: { value: 2.5 as never } } }), hands),
+  {
+    name: "pan to the preview of three branches past a connected node",
+    setup: () => ({
+      elements: [shape({ id: "start", type: "rectangle", x: 729, y: 369, width: 138, height: 110, roughness: 1 })],
+      state: { selectedElementIds: { start: true } },
+    }),
+    async script(r) {
+      for (const [key, count] of [["ArrowLeft", 2], ["ArrowRight", 3]] as const) {
+        await r.key("Control", { mods: "ctrl" });
+        for (let i = 0; i < count; i++) await r.press(key, { mods: "ctrl" });
+        await r.key("Control", { up: true, wait: 400 });
+      }
+    },
+  },
 ];
