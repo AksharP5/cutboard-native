@@ -63,7 +63,7 @@ const faces = ${JSON.stringify(faces)};
 })().catch(e => { out.textContent = JSON.stringify({ error: String(e.stack) }); });
 </script>`);
     const { stdout: dom } = await promisify(execFile)(executable, ["--headless=new", "--enable-blink-features=ExtendedTextMetrics", "--no-sandbox", "--disable-gpu", "--allow-file-access-from-files",
-      "--force-device-scale-factor=2", `--user-data-dir=${join(directory, "profile")}`, "--virtual-time-budget=60000", "--dump-dom", ...flags,
+      "--font-render-hinting=none", "--force-device-scale-factor=2", `--user-data-dir=${join(directory, "profile")}`, "--virtual-time-budget=60000", "--dump-dom", ...flags,
       `file://${join(directory, "page.html")}`], { maxBuffer: 2 ** 30, env: { ...process.env, ...onlyFonts(directory, systemFonts) } });
     const text = dom.match(/<pre id="out">([\s\S]*?)<\/pre>/)?.[1]?.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&nbsp;", "\u00a0").replaceAll("&amp;", "&");
     if (!text) throw new Error(`Chromium returned no result: ${dom.slice(0, 500)}`);
