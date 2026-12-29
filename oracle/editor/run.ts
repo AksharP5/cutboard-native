@@ -35,7 +35,7 @@ try {
   rmSync(join(copy, "run.ts"));
   rmSync(join(copy, isUpstream ? "replay.test.tsx" : "upstream.test.tsx"));
   // Kept between runs, so that most need no second round.
-  const known = join(tmpdir(), "cutboard-replay-widths.json");
+  const known = join(tmpdir(), "cutboard-replay-widths-unhinted.json");
   const widths: Record<string, number> = existsSync(known) ? JSON.parse(readFileSync(known, "utf8")) : {};
   // Upstream asks for widths while it runs and Chromium answers later, so it runs again until nothing is missing.
   for (let round = 1; round < 6; round++) {
