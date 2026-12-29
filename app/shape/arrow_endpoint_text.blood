@@ -6,12 +6,13 @@ namespace shape
 @derive(Copy, Eq, Show)
 pub struct ArrowEndpoint { pub arrow: u64, pub end: model.ArrowEnd }
 
+pub const ARROW_ENDPOINT_RADIUS: f64 = POINT_HANDLE_SIZE + 1.0
+
 /// `getUnboundArrowEndpointAtPoint`: the topmost arrow end under the pointer that isn't bound to anything, for the
 /// text tool to offer a label at.
-pub fn get_unbound_arrow_endpoint_at_point(p: geo.Point, scene: model.Scene, zoom: f64) -> Option<ArrowEndpoint> {
-    let i = scene.elements.len()
-    while i > 0 {
-        i -= 1
+pub fn get_unbound_arrow_endpoint_at_point(p: geo.Point, scene: model.Scene, zoom: f64, near: [u64]) -> Option<ArrowEndpoint> {
+    for k in 0..near.len() {
+        let i = near[near.len() - 1 - k]
         let e = scene.elements[i]
         let n = e.points.len()
         if e.is_deleted || !(e.ty is .Arrow) || e.locked || n < 2 { continue }
@@ -21,9 +22,7 @@ pub fn get_unbound_arrow_endpoint_at_point(p: geo.Point, scene: model.Scene, zoo
             // Without a direction there is no side to put the text on.
             let (tip, before) = if end is .Start { (e.points[0], e.points[1]) } else { (e.points[n - 1], e.points[n - 2]) }
             if geo.points_equal(tip, before) { continue }
-            // Where a point of a turned arrow is takes its whole outline. This is asked of every arrow on every move.
-            if e.angle == 0.0 && (e.x + tip.x - p.x).abs() * zoom > POINT_HANDLE_SIZE + 2.0 { continue }
-            if geo.point_distance(p, get_point_global_coordinates(e, tip)) * zoom < POINT_HANDLE_SIZE + 1.0 { return .Some(ArrowEndpoint { arrow: i, end }) }
+            if geo.point_distance(p, get_point_global_coordinates(e, tip)) * zoom < ARROW_ENDPOINT_RADIUS { return .Some(ArrowEndpoint { arrow: i, end }) }
         }
     }
     .None

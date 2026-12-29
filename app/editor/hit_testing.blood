@@ -37,9 +37,14 @@ pub fn Editor.pick_hit(mut e: Editor, p: geo.Point, hits: [u64], prefer_selected
 
 /// `getElementsAtPosition`, lowest first. Embedded pages count as above everything else.
 pub fn Editor.get_elements_at_position(mut e: Editor, p: geo.Point, options: HitOptions = HitOptions {}) -> Vec<u64> {
+    let near = e.hit_candidates(p)
+    e.hits_among(p, near, options)
+}
+
+fn Editor.hits_among(mut e: Editor, p: geo.Point, near: [u64], options: HitOptions) -> Vec<u64> {
     let hits: Vec<u64> = []
     let embeds: Vec<u64> = []
-    for i in e.hit_candidates(p) {
+    for i in near {
         let x = e.scene.elements[i]
         if x.is_deleted || (x.locked && !options.include_locked) { continue }
         if !options.include_bound_text && x.is_bound_to_container() { continue }
@@ -52,9 +57,9 @@ pub fn Editor.get_elements_at_position(mut e: Editor, p: geo.Point, options: Hit
 
 /// The elements that can be hit at a point, lowest first: those near it, those whose label is, and the frames, which
 /// have a name outside of their box.
-priv fn Editor.hit_candidates(mut e: Editor, p: geo.Point) -> Vec<u64> {
+fn Editor.hit_candidates(mut e: Editor, p: geo.Point, min_reach: f64 = 0.0) -> Vec<u64> {
     sync_hit_index(mut e)
-    let reach = 1.5 * hit_threshold(e, e.near.widest_stroke)
+    let reach = geo.js.max(min_reach, 1.5 * hit_threshold(e, e.near.widest_stroke))
     let near = e.near.query(geo.Bounds { x1: p.x, y1: p.y, x2: p.x, y2: p.y }, reach)
     let count = near.len()
     for k in 0..count {

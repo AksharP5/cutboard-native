@@ -8,7 +8,8 @@ pub fn get_selected_text_editing_container_at(mut e: Editor, hit: Option<str>, p
     let x = e.scene.elements[selected[0]]
     if !is_id(hit, x.id) || x.ty is .Text || !shape.is_valid_text_container(x.ty) { return .None }
     let label = e.label_position(selected[0])?
-    let found = text_element_at(mut e, p)?
+    let near = e.hit_candidates(p)
+    let found = text_element_at(mut e, p, near)?
     if found == label { .Some(e.scene.elements[selected[0]].id.clone()) } else { .None }
 }
 
@@ -19,11 +20,11 @@ priv struct ContainerHit { at: u64, area: f64 }
 /// `getTextBindableContainerAtPosition`: the shape or arrow that a new text at the point would label. Whatever is
 /// filled hides what lies below. Of the others the innermost one that has its middle here wins, an arrow before any
 /// shape, and otherwise the topmost.
-pub fn get_text_bindable_container_at(mut e: Editor, p: geo.Point) -> Option<u64> {
+pub fn get_text_bindable_container_at(mut e: Editor, p: geo.Point, near: [u64]) -> Option<u64> {
     let top: Option<u64> = .None
     let innermost: Option<ContainerHit> = .None
-    for n in 0..e.scene.elements.len() {
-        let i = e.scene.elements.len() - 1 - n
+    for n in 0..near.len() {
+        let i = near[near.len() - 1 - n]
         let x = e.scene.elements[i]
         if x.is_deleted || x.is_frame_like() { continue }
         let is_arrow = x.ty is .Arrow
