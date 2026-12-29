@@ -65,7 +65,7 @@ export const cases: Case[] = [
   {
     name: "a temporary lasso is still temporary after panning",
     async script(r) {
-      await r.setState({ activeTool: { ...r.h.state.activeTool, type: "lasso", fromSelection: true } });
+      await r.setState({ activeTool: { ...r.h.state.activeTool, type: "lasso", customType: null, fromSelection: true } });
       await r.press("h");
       await r.press("h");
     },

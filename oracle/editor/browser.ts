@@ -42,7 +42,7 @@ const chunk = (type: string, data: Uint8Array) => {
 };
 
 /** A grey picture. `shade` tells files of the same size apart. */
-export const png = (width: number, height: number, shade = 128): Buffer => {
+export const png = (width: number, height: number, shade = 128) => {
   const header = Buffer.alloc(13);
   header.writeUInt32BE(width, 0);
   header.writeUInt32BE(height, 4);

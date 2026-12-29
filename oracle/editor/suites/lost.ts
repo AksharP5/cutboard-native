@@ -8,7 +8,7 @@ const at = (r: Recorder, rng: Rng): [number, number] => {
 };
 
 /** A drag that is let go outside of the window, or while another window has the keyboard. */
-const unfinished = (press: { button?: number } = {}, before?: Move): Move => async (r, rng) => {
+const unfinished = (press: Parameters<Recorder["down"]>[2] = {}, before?: Move): Move => async (r, rng) => {
   await before?.(r, rng);
   let [x, y] = at(r, rng);
   await r.move(x, y, { wait: 700 });

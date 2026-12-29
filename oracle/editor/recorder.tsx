@@ -96,7 +96,7 @@ const collect = (part: object, path: string) => {
 collect(english, "");
 
 export class Recorder {
-  constructor(private watch: Case["watch"]) {}
+  constructor(private watch?: Case["watch"]) {}
 
   readonly steps: Step[] = [];
   readonly after: object[] = [];

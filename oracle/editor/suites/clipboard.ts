@@ -1,5 +1,6 @@
 /** Copying and pasting: `tests/clipboard.test.tsx` of upstream, the branches it leaves out, and random hands. */
 
+import { getNonDeletedElements } from "@excalidraw/element";
 import { serializeAsClipboardJSON } from "../../../clipboard";
 import { box, frame, inWorld, one, outside, pngFile, scene, textFile } from "../outside";
 import { moves, randomCases, randomScene, somewhere } from "../random";
@@ -10,7 +11,7 @@ import type { Outside, Part } from "../outside";
 import type { Move } from "../random";
 import type { Case, Recorder } from "../recorder";
 
-const json = (elements: ExcalidrawElement[]) => serializeAsClipboardJSON({ elements, files: null });
+const json = (elements: ExcalidrawElement[]) => serializeAsClipboardJSON({ elements: getNonDeletedElements(elements), files: null });
 
 const LONG = "Excalidraw is an opensource virtual collaborative whiteboard for sketching hand-drawn like diagrams!";
 const zoomed = { zoom: { value: 8 } } as Partial<AppState>;

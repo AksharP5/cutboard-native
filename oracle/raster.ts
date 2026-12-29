@@ -314,7 +314,10 @@ const doubled = (out: Outline, x1: number, y1: number, x2: number, y2: number, r
 };
 for (const rough of [0, 0.4, 1.2, 2]) for (const width of [1, 2.5]) scene(`sketched box ${rough} ${width}`, (s) => {
   const out = path(), at = [[12, 16], [84, 10], [78, 82], [15, 70]] as const;
-  for (let i = 0; i < 4; i++) doubled(out, ...at[i]!, ...at[(i + 1) % 4]!, rough);
+  for (const [i, [x, y]] of at.entries()) {
+    const [toX, toY] = at[(i + 1) % at.length]!;
+    doubled(out, x, y, toX, toY, rough);
+  }
   for (let i = 0; i < 9; i++) doubled(out, 20 + i * 6, 65 - i * 1.3, 32 + i * 6, 20 + i * 0.7, rough);
   s.stroke(out, { width }, BLACK);
 }, WHITE, 8);

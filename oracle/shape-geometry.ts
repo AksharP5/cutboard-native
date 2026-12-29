@@ -8,7 +8,7 @@ import { ShapeCache } from "@excalidraw/element/shape";
 import { getCurvePathOps } from "@excalidraw/element/geometricShapes";
 
 import { rng, writeFixture } from "./fixture";
-import { cut, elementMaker, short, slim, TYPES, type AnyElement } from "./shape-scene";
+import { corners, cut, elementMaker, short, slim, TYPES, type AnyElement } from "./shape-scene";
 
 const r = rng(9041);
 const make = elementMaker(r);
@@ -68,7 +68,7 @@ elements.forEach((e, i) => {
   add("getElementBoundsNonRotated", i, [], bounds.getElementBounds(e, map, true));
   add("getElementVisibleBounds", i, [], bounds.getElementVisibleBounds(e, map));
   add("elementCenterPoint", i, [], bounds.elementCenterPoint(e, map));
-  add("getSelectionBoxShape", i, 7, bounds.getSelectionBoxShape(e, map, 7).data.slice(0, 4));
+  add("getSelectionBoxShape", i, 7, corners(bounds.getSelectionBoxShape(e, map, 7)));
   add("aabbForElement", i, [1, 2, 3, 4], bounds.aabbForElement(e, map, [1, 2, 3, 4]));
   const [w, h] = [cut(r.range(5, 300)), cut(r.range(5, 300))];
   for (const normalize of [false, true]) add("getResizedElementAbsoluteCoords", i, [w, h, normalize], bounds.getResizedElementAbsoluteCoords(e, w, h, normalize));

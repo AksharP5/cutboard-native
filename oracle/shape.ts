@@ -9,7 +9,7 @@ import * as utils from "@excalidraw/element/utils";
 import { getDiamondPoints } from "@excalidraw/element/bounds";
 
 import { rng, writeFixture } from "./fixture";
-import { cut, elementMaker, short, slim, TYPES, type AnyElement } from "./shape-scene";
+import { corners, cut, elementMaker, short, slim, TYPES, type AnyElement } from "./shape-scene";
 
 const r = rng(20261223);
 const make = elementMaker(r);
@@ -56,12 +56,12 @@ elements.forEach((e, i) => {
       if (offset && i % 11) continue;
       add("deconstructRectanguloidElement", i, offset, utils.deconstructRectanguloidElement(e, offset));
     }
-    add("getPolygonShape", i, [], geometric.getPolygonShape(e).data.slice(0, 4));
+    add("getPolygonShape", i, [], corners(geometric.getPolygonShape(e)));
   }
   if (e.type === "diamond") {
     for (const offset of i % 3 ? [0] : [0, 7]) add("deconstructDiamondElement", i, offset, utils.deconstructDiamondElement(e, offset));
     add("getDiamondPoints", i, [], getDiamondPoints(e));
-    add("getPolygonShape", i, [], geometric.getPolygonShape(e).data.slice(0, 4));
+    add("getPolygonShape", i, [], corners(geometric.getPolygonShape(e)));
   }
   const s: any = [near(), near()];
   add("segmentIntersectRectangleElement", i, [s, 3], geometric.segmentIntersectRectangleElement(e, s, 3));

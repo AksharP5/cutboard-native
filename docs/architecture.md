@@ -237,6 +237,8 @@ state.is_menu_open = ui.menu(state.is_menu_open, anchor, name: "Main menu") { ui
 
 ## Oracle
 
+After `bun install`, run `bun run typecheck` to check the recorders, scripts and service tests against the pinned Excalidraw source. The editor scripts run inside upstream's test folder. TypeScript uses `rootDirs` to resolve those same imports in this checkout.
+
 `bun --tsconfig-override=oracle/tsconfig.json oracle/<suite>.ts` writes `app/<package>/fixtures/<suite>.json` through `oracle/fixture.ts`. Use its seeded `rng`; cover ordinary cases, edge cases, and a few hundred random ones. Keep each fixture under about 1 MB. Compare floats with a relative tolerance of 1e-9 unless upstream's result is exact, and say why when a looser one is needed.
 
 The last digit of `Math.sin` and its like is the engine's own, and a number a digit off can turn a corner or a bound arrow another way. Chrome is the reference: since V8 15.1 its `sin`, `cos` and `tan` are the nearest doubles, which `app/geo/trig.blood` computes too. Node 26 and older, and Bun, give other digits. So record whatever depends on angles, lengths or curves with Node 27 or later:

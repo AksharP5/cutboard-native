@@ -1,4 +1,10 @@
+import type { getPolygonShape } from "@excalidraw/element/geometricShapes";
 import type { rng } from "./fixture";
+
+export function corners(shape: ReturnType<typeof getPolygonShape>) {
+  if (shape.type !== "polygon") throw new Error("Expected a polygon, got " + shape.type);
+  return shape.data.slice(0, 4);
+}
 
 type Rng = ReturnType<typeof rng>;
 /** Loose on purpose: the literals below are complete documents, and cases tweak single properties. */
