@@ -140,6 +140,26 @@ test "seeing an incomplete external write doesn't give permission to replace it"
     }
 }
 
+test "a recovery copy from a newer editor cannot be replaced by editing the older file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let path = "${r.home}/plan.excalidraw"
+            let original = drawing(box_at("a"))
+            std.sys.Fs.write(path, std.bytes.of_str(original))?
+            r.show(.Some(path.clone()))?
+            r.add("mine")?
+            r.wait(3000.0)
+            r.show(.None)?
+            let journal = r.s.places.journal(path)
+            let future = read(journal).replace("rectangle", "futureWidget")
+            std.sys.Fs.write(journal, std.bytes.of_str(future))?
+            let opened = try r.show(.Some(path.clone()))
+            assert opened is .Err(why) && why.code == "INVALID_FILE" && why.message.contains(journal)
+            assert read(path) == original && read(journal) == future
+        })?
+    }
+}
+
 test "unsaved work comes back after the process ended" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         on_a_rig({ mut r =>

@@ -67,6 +67,7 @@ The recorded suites in `app/editor/fixtures` compare the headless Blood editor w
 - Text dropped onto the text being edited, and a selection dragged within it, go nowhere, in upstream as here: its `App` cancels every `dragover` and `drop`. Pressing on the selection keeps it until the button is let go, as in Chrome. Upstream makes a page of a dropped address there; for one dragged out of the text itself, Cutboard doesn't.
 - The selection in the text being edited is a translucent box in the selection colour of the theme, not in the browser's own colours.
 - Saving goes to the file that was opened without asking again. Upstream loses the handle of an opened `.excalidraw` file in `normalizeFile` and asks for a place.
+- Cutboard refuses to open or import a file if restoring it would discard an unknown element type or an element with unreadable data. In-memory drawings without a path keep upstream’s best-effort recovery. Extra properties on known shapes survive a save.
 - A "save as" that fails says why. Upstream only writes it to the console.
 - A dropped PNG or SVG with a drawing in it that can't be read shows `alerts.couldNotLoadInvalidFile`. Upstream throws that error where nothing catches it. A library file that is no JSON shows "Invalid library" rather than the words of JavaScript's parser.
 - Pictures too large for a drawing become smaller PNG files, apart from JPEG and WebP, which keep their type. Upstream leaves the type to what the browser can write.

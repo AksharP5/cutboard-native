@@ -5,6 +5,9 @@ namespace model
 /// Valid JSON (or not even that) which is neither a document nor a library.
 @derive(Copy, Show) pub struct InvalidFile {}
 
+/// Restoring this file would silently discard an element.
+@derive(Copy, Show) pub struct UnsupportedElement {}
+
 /// A parsed `.excalidraw` file, before restore.
 pub struct Document {
     pub elements: Vec<Element> = []
@@ -29,6 +32,23 @@ pub fn read_file_contents(text: [u8], default_status: LibraryStatus) -> Loaded f
     try { read_top_level(if bom { text[3..text.len()] } else { text }, default_status)? } catch {
         std.json.Bad { .. } | InvalidFile { .. } => fail InvalidFile {}
     }
+}
+
+/// A native edit can overwrite the source file. Check before restore drops unrecognized or broken elements.
+pub fn read_editable_file(text: [u8]) -> Loaded fails { InvalidFile, UnsupportedElement } {
+    let loaded = read_file_contents(text, .Unpublished)?
+    if loaded is .Scene(document) {
+        for e in document.elements {
+            if e.ty is .Selection && !is_legacy_draw(e) {
+                if !e.keys.contains(KEY_TYPE) || e.raw_field(KEY_TYPE).is_some() { fail UnsupportedElement {} }
+                continue
+            }
+            if (!e.raw_fields.is_empty() || !e.extra.is_empty()) && is_beyond_repair(e, present_keys(e)) {
+                fail UnsupportedElement {}
+            }
+        }
+    }
+    move loaded
 }
 
 /// Reads a `.excalidraw` document (`loadFromBlob`).
@@ -95,7 +115,7 @@ priv fn read_top_level(text: [u8], default_status: LibraryStatus) -> Loaded fail
                 document.elements.clear()
                 if kind is .Array {
                     elements = .List
-                    document.elements = read_elements(mut reader, text, mut p)?
+                    document.elements = read_elements(mut reader, text, mut p, true)?
                 } else if kind is .Object {
                     elements = .Other
                     p.skip_value()?
