@@ -135,27 +135,41 @@ def place(window, x, y, width, height):
     user.MoveWindow(window.handle, x, y, width, height, True)
 
 
-def press_rectangle(window):
-    """UI Automation may initially expose just the window while Cutboard publishes its first controls."""
+def automation(window, condition, action):
+    """Initially only the window may be visible to UI Automation."""
     result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", f"""
         using namespace System.Windows.Automation
         $ErrorActionPreference = "Stop"
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
         Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-        $name = [PropertyCondition]::new([AutomationElement]::NameProperty, "Rectangle")
+        $condition = [PropertyCondition]::new({condition})
         $until = (Get-Date).AddSeconds(10)
         do {{
             $window = [AutomationElement]::FromHandle([IntPtr]{window.handle})
-            $button = $window.FindFirst([TreeScope]::Descendants, $name)
-            if ($button) {{
-                $button.SetFocus()
-                $button.GetCurrentPattern([TogglePattern]::Pattern).Toggle()
+            $control = $window.FindFirst([TreeScope]::Descendants, $condition)
+            if ($control) {{
+                {action}
                 exit 0
             }}
             Start-Sleep -Milliseconds 100
         }} while ((Get-Date) -lt $until)
-        throw "Rectangle missing from the UI Automation tree"
-    """], capture_output=True, text=True, timeout=25)
+        throw "Control missing from the UI Automation tree"
+    """], capture_output=True, encoding="utf-8", timeout=25)
     assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+def press_rectangle(window):
+    automation(window, '[AutomationElement]::NameProperty, "Rectangle"', """
+        $control.SetFocus()
+        $control.GetCurrentPattern([TogglePattern]::Pattern).Toggle()
+    """)
+
+
+def selected_text(window):
+    return automation(window, "[AutomationElement]::ControlTypeProperty, [ControlType]::Edit", """
+        $control.GetCurrentPattern([TextPattern]::Pattern).GetSelection()[0].GetText(-1)
+    """)
 
 
 def ask_to_close(window):

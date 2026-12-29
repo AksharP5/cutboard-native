@@ -287,6 +287,8 @@ def word_selection(start, folder):
     h.key("shift+alt+Left" if sys.platform == "darwin" else "shift+ctrl+Left")
     h.key("cmd+c")
     wait_for(lambda: system.copied("text") == words[-1], "last word on the clipboard")
+    selected = system.selected_text(a.window())
+    assert selected == words[-1], selected
     a.shot("word-selection")
 
 

@@ -54,7 +54,7 @@ Blood and clang compile on your machine. The pinned Debian 12 container builds S
 
 The archive runs in place with `./cutboard`. `./install.sh` adds the menu entry, the icon, the `.excalidraw` and `.excalidrawlib` file types and a `cutboard` command under `~/.local`, or under the folder you name. `~/.local/lib/cutboard/uninstall.sh` takes them away again and leaves drawings alone.
 
-`scripts/build/check-linux.sh` tests the installed archive, including the AT-SPI interface on a private X display and session bus. On Ubuntu the desktop test needs `at-spi2-core dbus-daemon libglib2.0-bin python3-pyatspi xvfb xauth`.
+`scripts/build/check-linux.sh` tests the installed archive, including the AT-SPI interface on a private X display and session bus. On Ubuntu the desktop test needs `at-spi2-core dbus-daemon libglib2.0-bin python3-pyatspi xvfb xauth xdotool`.
 
 ### Windows
 
@@ -111,7 +111,7 @@ After building a Linux archive for the current machine, run the same check as CI
 scripts/build/check-linux.sh
 ```
 
-The check installs the archive in a temporary home, draws a labelled rectangle through the installed command, reopens the drawing to export a PNG and checks that uninstalling leaves the drawing intact. To test the window on a private Wayland desktop, use `python3 scripts/e2e/draw.py PROGRAM --only 'draw everything'`.
+The check installs the archive in a temporary home, draws a labelled rectangle through the installed command, reopens the drawing to export a PNG, checks text selection and caret movement through AT-SPI and checks that uninstalling leaves the drawing intact. To test the window on a private Wayland desktop, use `python3 scripts/e2e/draw.py PROGRAM --only 'draw everything'`.
 
 ### On a real desktop
 
@@ -126,7 +126,7 @@ python scripts/e2e/systems.py PROGRAM --shots shots [--only NAME]
 | `draws` | Every tool, text outside ASCII, saving with the system's dialog, undo and redo, closing, opening again |
 | `accessibility` | Select Rectangle through Windows UI Automation or macOS Accessibility, draw with it and check the resulting shape |
 | `clipboard` | Text and a picture from another program, and back |
-| `word_selection` | Select the last word of a Chinese phrase by keyboard and copy it to the system clipboard |
+| `word_selection` | Select the last word of a Chinese phrase by keyboard and read it through both the clipboard and the system accessibility API |
 | `keeps_work` | The question about unsaved work, and what comes back after the program is killed |
 | `agents` | An MCP client and the command line change the drawing in the open window |
 | `web_page` | A page in the drawing: a click activates it, and it gets the keyboard. An agent looks at it, shows it on the whole window, silences it and loads it again |

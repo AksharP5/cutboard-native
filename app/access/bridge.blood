@@ -37,7 +37,8 @@ priv fn supply(slot: u64) -> u64 {
 pub struct Bridge {
     priv api: Option<Api> = .None
     priv adapter: u64 = 0
-    priv active: bool = false
+    pub active: bool = false
+    priv canvas: Option<u64> = .None
     priv revision: u64 = 0
     priv scale: f64 = 0.0
     priv title: str = ""
@@ -66,9 +67,11 @@ pub fn Bridge.close(move b: Bridge) needs { Kit } {
     if b.api is .Some(api) { Kit.free(api.release, b.adapter) }
 }
 
+pub enum Reply { Pass, Handled, CanvasSelection(widget.TextSelection) }
+
 /// Handles a native request on the SDL thread. A stale request still belongs to us.
-pub fn Bridge.handle(mut b: Bridge, window: platform.Window, event: platform.Event, mut ui: widget.Ui) -> bool needs { platform.Sdl, Kit } {
-    let .Some(api) = b.api else { return false }
+pub fn Bridge.handle(mut b: Bridge, window: platform.Window, event: platform.Event, mut ui: widget.Ui) -> Reply needs { platform.Sdl, Kit } {
+    let .Some(api) = b.api else { return .Pass }
     if event is .Wake { code, data } {
         if code == START {
             b.active = true
@@ -80,19 +83,23 @@ pub fn Bridge.handle(mut b: Bridge, window: platform.Window, event: platform.Eve
             b.nodes.clear()
         } else if code == ACTION {
             // A byte action, 16-byte tree ID, then an aligned node ID in accesskit_action_request.
-            let request: [u64; 4] = [0; 4]
-            let _ = platform.Sdl.read_words(mut request, data, std.ffi.CSize.from_u64(32))
+            let request: [u64; 10] = [0; 10]
+            let _ = platform.Sdl.read_words(mut request, data, std.ffi.CSize.from_u64(80))
             Kit.free(api.free_request, data)
             let action = request[0] & 255
             if b.active && action <= 1 { ui.assist(request[3], action == 0) }
-        } else { return false }
-        return true
+            if b.active && action == SET_TEXT_SELECTION.to_u64() && move selection(b.nodes, request) is .Some(s) {
+                if b.canvas == .Some(s.id) { return .CanvasSelection(move s) }
+                ui.apply_selection(s)
+            }
+        } else { return .Pass }
+        return .Handled
     }
     if b.active {
         if event is .Focus { gained, .. } { b.focus(api, gained) }
         if event is .Moved { .. } | .Resize { .. } { b.window_bounds(window, api) }
     }
-    false
+    .Pass
 }
 
 priv fn Bridge.window_bounds(b: Bridge, window: platform.Window, api: Api) needs { platform.Sdl, Kit } {
@@ -116,12 +123,15 @@ priv fn raise_events(api: Api, events: u64) needs { Kit } {
 }
 
 /// Sends controls and their state only when the UI changes. Canvas repaints don't need them.
-pub fn Bridge.show(mut b: Bridge, ui: widget.Ui, title: str) needs { Kit } {
-    if !b.active || b.revision == ui.revision && b.title == title && b.scale > 0.0 { return }
+pub fn Bridge.show(mut b: Bridge, ui: widget.Ui, title: str, move canvas: Option<widget.Access>) needs { Kit } {
+    let same_ui = b.revision == ui.revision && b.title == title && b.scale > 0.0
+    if !b.active || same_ui && b.canvas.is_none() && canvas.is_none() && !ui.is_typing() { return }
     let .Some(api) = b.api else { return }
     b.revision = ui.revision
     let scale = ui.screen().scale
     let nodes = ui.access(true)
+    b.canvas = if canvas is .Some(item) { .Some(item.id) } else { .None }
+    if move canvas is .Some(item) { nodes.push(move item) }
     if b.scale == scale && b.title == title && b.nodes == nodes { return }
     b.nodes = move nodes
     b.scale = scale
