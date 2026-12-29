@@ -24,6 +24,8 @@ priv struct Flags {
     shot: Option<str> = .None
 }
 
+priv enum FileFor { Upload(u32), Download(u32) }
+
 priv struct Board {
     window: platform.Window
     pages: web.Pages
@@ -33,6 +35,7 @@ priv struct Board {
     panel: platform.Layer
     paper: platform.Layer
     is_loud: bool
+    dialogs: Vec<(u32, FileFor)> = []
     cursor: Option<platform.Cursor> = .None
     /// Where the pointer went down, for a click.
     down: Option<geo.Point> = .None
@@ -181,6 +184,15 @@ priv fn handle(mut app: platform.App, mut b: Board, event: platform.Event) -> bo
     match event {
         .Quit | .CloseRequest { .. } => return false
         .Timer { id } => return id != QUIT
+        .Dialog(answer) => {
+            let .Some(i) = b.dialogs.find_index({ item => item.0 == answer.id }) else { return true }
+            let .Ok((_, asked)) = try b.dialogs.swap_remove(i) else { return true }
+            if answer.error is .Some(reason) { say(reason) } else if answer.paths.is_empty() { say("file dialog cancelled") }
+            match asked {
+                .Upload(page) => b.pages.choose(page, if answer.paths.is_empty() { .Nothing } else { .Files(answer.paths.clone()) })
+                .Download(page) => b.pages.choose(page, if answer.paths.is_empty() { .Nothing } else { .Path(answer.paths[0].clone()) })
+            }
+        }
         .Pointer(p) => click(mut b, p)
         .Wheel(w) => {
             if w.mods.ctrl {
@@ -233,6 +245,14 @@ priv fn update(mut app: platform.App, mut b: Board) needs { std.sys.Stdio, platf
         say("$request")
         if request is .Activate(id) { b.state.active_embeddable = .Some(model.ActiveEmbeddable { element_id: id.clone(), state: .Active }) }
         if request is .Deactivate { b.state.active_embeddable = .None }
+        if request is .PickFiles { page, many, .. } {
+            let id = app.open_files(b.window, platform.FileDialog { many })
+            b.dialogs.push((id, .Upload(page)))
+        }
+        if request is .PickPath { page, name } {
+            let id = app.save_file(b.window, platform.FileDialog { location: name.clone() })
+            b.dialogs.push((id, .Download(page)))
+        }
     }
     let cursor = b.pages.cursor()
     if cursor != b.cursor {

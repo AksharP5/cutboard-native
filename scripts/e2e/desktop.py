@@ -286,7 +286,12 @@ class Desktop:
         tools = self.folder / "bin"
         tools.mkdir()
         # Stands in for the file dialog, which is a window of another program: gives the path in `answer`.
-        (tools / "zenity").write_text(f'#!/bin/sh\n[ "$1" = --version ] && {{ echo 4.0.0; exit 0; }}\necho "$@" >> {self.dialogs}\ncat {self.answer} 2>/dev/null\n')
+        (tools / "zenity").write_text(f"""#!/bin/sh
+[ "$1" = --version ] && {{ echo 4.0.0; exit 0; }}
+echo "$@" >> "{self.dialogs}"
+[ -s "{self.answer}" ] || exit 1
+cat "{self.answer}"
+""")
         os.chmod(tools / "zenity", 0o755)
         self.env["PATH"] = f"{tools}:{self.env['PATH']}"
         try:
