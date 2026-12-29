@@ -1,23 +1,33 @@
 # Removes what install.ps1 installed. Drawings and settings stay.
 $ErrorActionPreference = 'Stop'
-$at = $PSScriptRoot
+$at = [IO.Path]::GetFullPath($PSScriptRoot)
 if ([IO.Path]::GetFileName($at) -ne 'Cutboard' -and -not (Test-Path -LiteralPath "$at\cutboard.exe" -PathType Leaf)) { throw "$at is not a Cutboard installation" }
 Get-Process cutboard,cutboard.com -ErrorAction SilentlyContinue | Where-Object { $_.Path -in "$at\cutboard.exe", "$at\cutboard.com" } | ForEach-Object { throw 'Close Cutboard first' }
 
-$classes = 'HKCU:\Software\Classes'
-foreach ($type in @('.excalidraw', 'Cutboard.Drawing'), @('.excalidrawlib', 'Cutboard.Library')) {
-    $extension, $id = $type
-    Remove-Item -Recurse -Force "$classes\$id" -ErrorAction SilentlyContinue
-    if (Test-Path "$classes\$extension\OpenWithProgids") { Remove-ItemProperty "$classes\$extension\OpenWithProgids" $id -ErrorAction SilentlyContinue }
-    if ((Get-ItemProperty "$classes\$extension" -ErrorAction SilentlyContinue).'(default)' -eq $id) { Set-ItemProperty "$classes\$extension" '(default)' '' }
+$entry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Cutboard'
+# An older installation may still be on disk after the user chose another folder.
+if ((Get-ItemProperty -LiteralPath $entry -ErrorAction SilentlyContinue).InstallLocation -eq $at) {
+    $classes = 'HKCU:\Software\Classes'
+    foreach ($type in @('.excalidraw', 'Cutboard.Drawing'), @('.excalidrawlib', 'Cutboard.Library')) {
+        $extension, $id = $type
+        Remove-Item -Recurse -Force "$classes\$id" -ErrorAction SilentlyContinue
+        if (Test-Path "$classes\$extension\OpenWithProgids") { Remove-ItemProperty "$classes\$extension\OpenWithProgids" $id -ErrorAction SilentlyContinue }
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Software\Classes\$extension", $true)
+        if ($key) {
+            if ($key.GetValue('') -eq $id) { $key.DeleteValue('') }
+            $key.Close()
+        }
+    }
+    if ((Get-ItemProperty "$classes\cutboard-native\shell\open\command" -ErrorAction SilentlyContinue).'(default)' -eq "`"$at\cutboard.exe`" `"%1`"") { Remove-Item -Recurse -Force "$classes\cutboard-native" }
+    Remove-Item -LiteralPath "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Cutboard.lnk" -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $entry -Recurse -Force
 }
-if ((Get-ItemProperty "$classes\cutboard-native\shell\open\command" -ErrorAction SilentlyContinue).'(default)' -eq "`"$at\cutboard.exe`" `"%1`"") { Remove-Item -Recurse -Force "$classes\cutboard-native" }
-Remove-Item -LiteralPath "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Cutboard.lnk" -ErrorAction SilentlyContinue
 $environment = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
 $path = $environment.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
-$environment.SetValue('Path', (($path -split ';' | Where-Object { $_ -and $_ -ne $at }) -join ';'), 'ExpandString')
+if (($path -split ';') -contains $at) {
+    $environment.SetValue('Path', (($path -split ';' | Where-Object { $_ -ne $at }) -join ';'), 'ExpandString')
+}
 $environment.Close()
-Remove-Item -Recurse -Force 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Cutboard' -ErrorAction SilentlyContinue
 foreach ($part in 'cutboard.exe', 'cutboard.com', 'SDL3.dll', 'icon.ico', 'assets', 'licenses') {
     if (Test-Path -LiteralPath "$at\$part") { Remove-Item -LiteralPath "$at\$part" -Recurse -Force }
 }
