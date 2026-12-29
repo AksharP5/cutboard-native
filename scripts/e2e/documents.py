@@ -279,6 +279,24 @@ def commands(d, start):
     assert "ellipse" in [e["type"] for e in s.save()]
 
 
+def fullscreen(d, start):
+    """Setting the same mode twice leaves the window in that mode."""
+    path = write(d.home / "screen.excalidraw", box("a"))
+    s = start(path)
+
+    def call(name, **params):
+        return json.loads(cli(d, s.program.args[0], "--file", path, "--json", name, json.dumps(params)))
+
+    def in_fullscreen():
+        return next(w for w in d.windows() if w["pid"] == s.program.pid)["fullscreen_mode"] != 0
+
+    assert not in_fullscreen()
+    for on in [False, True, True, False]:
+        assert call("set_interface", fullscreen=on)["interface"]["fullscreen"] is on
+        d.wait_for(lambda: in_fullscreen() is on, f"fullscreen={on}")
+        assert call("get_state")["ui"]["fullscreen"] is on
+
+
 def agent_without_variables(d, start):
     """An MCP server that got only HOME and PATH, as many clients start them, works in the window and not beside it."""
     path = write(d.home / "agent.excalidraw", box("a"))
@@ -485,6 +503,7 @@ def library_link(d, start):
 def main():
     steps = Steps(__doc__)
     for name, do in [
+        ("fullscreen", fullscreen),
         ("untitled keeps itself", keeps_itself), ("naming the untitled one", named), ("closing", closing), ("recovers", recovers), ("undone", undone),
         ("quits while saving", quits_while_saving), ("ended by the system", ended_by_system), ("conflict", conflict), ("changed outside", changed_outside), ("two windows", two_windows),
         ("opens another", opens_other), ("commands", commands), ("agent without variables", agent_without_variables), ("centred", centred), ("links", links), ("settings", settings), ("old drawings", old_drawings), ("unsaved work of the old version", old_unsaved_work),

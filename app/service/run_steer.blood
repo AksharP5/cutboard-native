@@ -41,7 +41,7 @@ priv fn run_steer(mut s: Session, mut e: editor.Editor, client: u64, method: str
             w.field_bool("locked", e.state.active_tool.locked)
         }
         "set_interface" => {
-            set_interface(mut s, mut e, p, now)
+            set_interface(mut s, mut e, p, now)?
             put_interface(mut w, "interface", e)
         }
         "set_viewport" => {
@@ -139,7 +139,12 @@ fn Session.step_history(mut s: Session, mut e: editor.Editor, undoes: bool, now:
     done.ok() ?? false
 }
 
-priv fn set_interface(mut s: Session, mut e: editor.Editor, p: std.json.Value, now: f64) {
+priv fn set_interface(mut s: Session, mut e: editor.Editor, p: std.json.Value, now: f64) fails { Failure } {
+    if flag_if(p, "fullscreen") is .Some(on) {
+        if !s.has_window { fail failure("NO_WINDOW", "Open the drawing in a window to change fullscreen mode.") }
+        e.ui.fullscreen = on
+        s.requests.push(.SetFullScreen(on))
+    }
     if flag_if(p, "zenMode") is .Some(on) { e.state.zen_mode_enabled = on }
     if flag_if(p, "viewMode") is .Some(on) {
         if on { s.finish_interaction(mut e, now) }
@@ -153,7 +158,6 @@ priv fn set_interface(mut s: Session, mut e: editor.Editor, p: std.json.Value, n
     if flag_if(p, "commandPaletteOpen") is .Some(on) { show_dialog(mut e, .CommandPalette, on) }
     if flag_if(p, "hyperlinkOpen") is .Some(on) { e.state.show_hyperlink_popup = if on { .Editor } else { .Hidden } }
     if flag_if(p, "shapeSwitchOpen") is .Some(on) { e.ui.shape_switch = on }
-    if flag_if(p, "fullscreen").is_some() { s.requests.push(.ToggleFullScreen) }
     s.settle(mut e, now)
 }
 
