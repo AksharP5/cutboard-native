@@ -442,6 +442,15 @@ def picture_with_scene(d, start):
     before = path.read_bytes()
     s = start(path)
     draw(s)
+    on_picture = (s.program.args[0], "--no-start", "--json", "--file", path)
+    link = d.home / "copy.png"
+    link.symlink_to(path)
+    exporting = d.run(*on_picture, "export", json.dumps({"format": "png", "path": str(link)}))
+    assert exporting.returncode and "FILE_CONFLICT" in exporting.stderr, exporting
+    assert path.read_bytes() == before
+    cli(d, *on_picture, "discard_changes")
+    assert [e["id"] for e in json.loads(cli(d, *on_picture, "scene"))["elements"]] == ["a"]
+    draw(s)
     s.shot("picture-with-scene")
     s.path = d.home / "from picture.excalidraw"
     d.choose(s.path)
