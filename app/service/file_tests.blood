@@ -317,6 +317,28 @@ test "undo and redo an import whose shape has the same id and version nonce" {
     }
 }
 
+test "undoing an import restores a frame that shared its id with a web page" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_a_rig({ mut r =>
+            let path = "${r.home}/frame.excalidraw"
+            let other = "${r.home}/page.excalidraw"
+            let frame = drawing(r#"{"type":"frame","id":"a","width":200,"height":100,"versionNonce":1,"index":"a0"}"#)
+            let page = drawing(r#"{"type":"iframe","id":"a","width":200,"height":100,"versionNonce":2,"index":"a0"}"#)
+            std.sys.Fs.write(path, std.bytes.of_str(frame))?
+            std.sys.Fs.write(other, std.bytes.of_str(page))?
+            r.show(.Some(path.clone()))?
+            let _ = r.ask("import_file", "{\"path\":\"$other\"}")?
+            assert at(r.ask("get_embeds")?, "embeds.0.id") == "a"
+            let _ = r.ask("undo")?
+            assert r.e.scene.get_non_deleted_frames_likes() == [0u64]
+            assert at(r.ask("get_embeds")?, "embeds") == "[]"
+            let _ = r.ask("redo")?
+            assert r.e.scene.get_non_deleted_frames_likes().is_empty()
+            assert at(r.ask("get_embeds")?, "embeds.0.id") == "a"
+        })?
+    }
+}
+
 test "a file is imported as one step, and broken ones change nothing" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         on_a_rig({ mut r =>
