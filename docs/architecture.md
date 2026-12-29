@@ -125,7 +125,9 @@ The proof is the real `App`, driven in upstream's own vitest setup, against `Edi
 }
 ```
 
-`elements` and `state` start the case. `wait` is how many milliseconds pass before the step, 0 if left out, and timers that fall due run first. `after` has one entry for each step, and each holds only what is different from the entry before it: changed properties by element id, `null` for one that was removed, the order of the elements, the watched state, and the lengths of the two stacks. It also has the `seeds` of new elements, since how rough a line looks decides where it is hit. An id in the state that never was in the scene, like that of a preview, is `unseen`.
+`elements` and `state` start the case. `wait` is how many milliseconds pass before the step, 0 if left out, and timers that fall due run first. `after` has one entry for each step, and each holds only what is different from the entry before it: changed properties by element id, `null` for one that was removed, the order of the elements, the watched state, and the lengths of the two stacks.
+
+The recorder saves the `seeds` of new elements because a hand-drawn stroke affects hit testing. It also saves `previewSeeds` in order when the pending flowchart nodes change. Their arrows can move the viewport before the nodes enter the scene. An id in the state that never was in the scene, like that of a preview, is `unseen`.
 
 | `do` | Fields |
 |---|---|

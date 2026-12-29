@@ -200,6 +200,17 @@ fn take_seeds(mut e: Editor, names: Names, entry: std.json.Cursor) {
     }
 }
 
+fn take_preview_seeds(mut e: Editor, move preview: std.json.Cursor) -> str {
+    for node in mut e.flowchart.creator.pending_nodes {
+        let .Some(seed) = preview.next_elem() ?? .None else { return "extra flowchart preview element" }
+        node.seed = json_u32(seed)
+    }
+    if (preview.next_elem() ?? .None).is_some() { return "missing flowchart preview element" }
+    // The animation has not advanced yet. Aim it at the bounds of the recorded strokes.
+    reveal_flowchart_preview(mut e)
+    ""
+}
+
 fn json_u32(c: std.json.Cursor) -> u32 { (c.as_u64() ?? 1).to_u32() }
 
 /// Equal up to rounding, with our ids renamed. What is missing on one side has to be null on the other.
@@ -417,6 +428,10 @@ fn replay_case(case: std.json.Cursor, words: std.json.Value, move fonts: typefac
         if (after.next_elem() ?? .None) is .Some(entry) {
             expect(mut want, entry)
             take_seeds(mut e, names, entry)
+            if json_part(entry, "previewSeeds") is .Some(preview) {
+                let mismatch = take_preview_seeds(mut e, preview)
+                if mismatch != "" { return ("step $n: $mismatch", (move e).close()) }
+            }
             if json_part(entry, "out") is .Some(list) { want_out = raw_text(list) }
         }
         // A popover closes itself when its panel goes, which is not up to the editor.
