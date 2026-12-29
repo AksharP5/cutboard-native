@@ -1,6 +1,6 @@
 # What differs from Excalidraw
 
-Cutboard is a port of Excalidraw at the commit pinned in `upstream/excalidraw` ([c2afe49b0](https://github.com/excalidraw/excalidraw/commit/c2afe49b0c37eef1983e65fc6a4a15d873a1fd0c) of 2026-12-22). It should do the same with the same input. If it does something else and that is not listed here, it is a bug.
+Cutboard is a port of Excalidraw at the commit pinned in `upstream/excalidraw` ([65d0ecd90](https://github.com/excalidraw/excalidraw/commit/65d0ecd9010eb5aaba3e504ca7c5bf851e36489e) of 2026-12-27). It should do the same with the same input. If it does something else and that is not listed here, it is a bug.
 
 ## How this is checked
 
@@ -126,6 +126,6 @@ The tests compare the dialogs, the sidebar and the overlays with captures of the
 - Code for a Mermaid diagram is set in Cascadia, reads from left to right in every language, and has undo, indentation and colors, but not the other keys of CodeMirror, such as those for comments.
 - The arrow for Enter is not in the fonts, so shortcuts say "Enter".
 - The arrows in the line of hints come from another font than upstream's, which takes them from the system.
-- "Enter fullscreen" beside a generated page has no shortcut, as upstream. Until the page has been laid out for the larger window, its old picture is shown enlarged.
+- The translated "Full screen" button beside a generated page activates it once the web view accepts. Until the page has been laid out for the larger window, its old picture is shown enlarged.
 
 Not compared with upstream: the dialogs, the sidebar and the phone layout from right to left. There are captures only of the menus and the styles panel.

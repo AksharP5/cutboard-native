@@ -13,7 +13,11 @@ html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background:
 #content { width: 100%; height: 100%; transform-origin: top left }
 #content, #content > * { border-radius: var(--embeddable-radius) }
 iframe { width: 100%; height: 100%; border: 0 }
-#hint { pointer-events: none; position: absolute; z-index: 1; background: rgba(0, 0, 0, 0.5); padding: 1rem 1.6rem; border-radius: 12px; color: #fff; font-weight: 700; letter-spacing: 0.6px; font-family: "Assistant" }
+#hint { pointer-events: none; position: absolute; z-index: 2; background: rgba(0, 0, 0, 0.5); padding: 1rem 1.6rem; border-radius: 12px; color: #fff; font-weight: 700; letter-spacing: 0.6px; font-family: "Assistant" }
+#error { position: absolute; z-index: 1; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: safe center; gap: 0.5rem; padding: 1rem 2rem; box-sizing: border-box; overflow: auto; border-radius: var(--embeddable-radius); background: #fff; color: #db6965; font: 1rem "Assistant"; text-align: center; overflow-wrap: anywhere }
+#error.dark { background: #232329; color: #ffa8a5 }
+#error strong { font-size: 1.5rem }
+#message { white-space: pre-wrap }
 #generating { position: absolute; z-index: 1; bottom: 1rem; right: 1rem; display: flex; align-items: center; gap: 0.5rem; padding: 0.375rem 0.75rem; border-radius: 12px; background: rgba(0, 0, 0, 0.5); color: #fff; font-size: 0.875rem; font-family: "Assistant"; pointer-events: none }
 .Spinner { display: flex; align-items: center; justify-content: center; flex: 0 0 auto }
 .Spinner svg { width: 1em; height: 1em; animation: rotate 1.6s linear infinite; transform-origin: center center }
@@ -30,7 +34,8 @@ iframe { width: 100%; height: 100%; border: 0 }
 "#
 
 priv const BODY: str = r#"
-<div id="container"><div id="inner"><div id="hint" hidden></div><div id="outer"><div id="content"><iframe scrolling="no" referrerpolicy="no-referrer-when-downgrade" title="Excalidraw Embedded Content" allowfullscreen></iframe></div></div><div id="generating" hidden><div class="Spinner"><svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="46" stroke-width="8" fill="none" stroke-miterlimit="10"></circle></svg></div>Generating…</div></div></div>
+<div id="container"><div id="inner"><div id="hint" hidden></div><div id="outer"><div id="content"></div></div><div id="generating" hidden><div class="Spinner"><svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="46" stroke-width="8" fill="none" stroke-miterlimit="10"></circle></svg></div>Generating…</div>
+<div id="error" hidden><strong>Error!</strong><div id="message"></div></div></div></div>
 <div id="cover" hidden></div>
 <div id="menu" hidden></div>
 "#
@@ -40,7 +45,8 @@ priv const BODY: str = r#"
 priv const SCRIPT: str = r#"
 (() => {
   const at = (id) => document.getElementById(id);
-  const frame = document.querySelector("iframe"), menu = at("menu");
+  const menu = at("menu");
+  let frame;
   const webkit = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.say;
   const say = (...words) => { const text = words.join(" "); webkit ? webkit.postMessage(text) : window.chrome.webview.postMessage(text); };
   // The script of `INSPECTOR` in the page, once there is one, and those who wait for it.
@@ -51,7 +57,11 @@ priv const SCRIPT: str = r#"
   // Two frames, or a while where none are drawn.
   const drawn = () => new Promise((done) => { requestAnimationFrame(() => requestAnimationFrame(done)); setTimeout(done, 200); });
   // The empty document before a page has an event too, so without the script of a page this waits for it a little.
-  frame.addEventListener("load", () => { if (port) loaded(); else if (loading) { clearTimeout(loading); loading = setTimeout(loaded, 1000); } });
+  function onLoad() {
+    if (this !== frame) return;
+    if (port || !at("error").hidden) loaded();
+    else if (loading) { clearTimeout(loading); loading = setTimeout(loaded, 1000); }
+  }
   let turn = 0, playing = null, autoplayed = false, unhinted = 0, written = "";
   const settled = (n, width, height) => {
     if (n !== turn) return;
@@ -70,14 +80,15 @@ priv const SCRIPT: str = r#"
     row.scrollIntoView({ block: "nearest" });
   };
   window.addEventListener("message", (event) => {
-    if (event.source === frame.contentWindow && event.data === "cutboard" && event.ports.length === 1) {
+    if (!frame || event.source !== frame.contentWindow) return;
+    if (event.data === "cutboard" && event.ports.length === 1) {
       port = event.ports[0];
       port.onmessage = (said) => answer(said.data.call, said.data.page);
       stream();
       loaded();
       return;
     }
-    if (event.source !== frame.contentWindow || (event.origin !== "https://player.vimeo.com" && event.origin !== "https://www.youtube.com")) return;
+    if (event.origin !== "https://player.vimeo.com" && event.origin !== "https://www.youtube.com") return;
     let data = null;
     try { data = JSON.parse(event.data); } catch {}
     if (!data) return;
@@ -93,8 +104,18 @@ priv const SCRIPT: str = r#"
   menu.addEventListener("click", (event) => { const row = event.target.closest("[data-index]"); if (row) pick(row.dataset.index); });
   globalThis.cutboard = {
     load(page) {
+      // Replacing the browsing context keeps old previews out of the back stack.
+      frame = document.createElement("iframe");
+      frame.addEventListener("load", onLoad);
+      frame.scrolling = "no";
+      frame.title = "Excalidraw Embedded Content";
+      frame.referrerPolicy = page.referrerPolicy;
+      frame.allowFullscreen = page.allowFullScreen;
+      if (page.csp) frame.setAttribute("csp", page.csp);
       frame.setAttribute("allow", page.allow);
       frame.setAttribute("sandbox", page.sandbox);
+      at("message").textContent = page.error || "";
+      at("error").hidden = !page.error;
       playing = null;
       autoplayed = false;
       port = null;
@@ -102,7 +123,9 @@ priv const SCRIPT: str = r#"
       clearTimeout(loading);
       loading = setTimeout(loaded, 10000);
       closeMenu();
-      if (page.srcdoc === undefined) { frame.removeAttribute("srcdoc"); frame.src = page.src; } else { frame.removeAttribute("src"); frame.srcdoc = page.srcdoc; }
+      if (page.srcdoc === undefined) frame.src = page.src;
+      else frame.srcdoc = page.srcdoc;
+      at("content").replaceChildren(frame);
     },
     place(p) {
       turn = p.n;
@@ -122,6 +145,7 @@ priv const SCRIPT: str = r#"
       at("hint").textContent = p.hint;
       at("hint").hidden = !p.hint;
       at("generating").hidden = !p.generating;
+      at("error").classList.toggle("dark", p.dark);
       if (!p.active) { closeMenu(); frame.blur(); }
     },
     play(id) {
@@ -143,12 +167,22 @@ priv const SCRIPT: str = r#"
     // A picture must not have the hint any more, which takes a slow computer a while on a large page.
     drawn(call) { drawn().then(() => setTimeout(() => say("drawn", call), Math.max(80, unhinted ? unhinted + 500 - performance.now() : 0))); },
     inspect(call) {
-      waiting.set(call, setTimeout(() => answer(call, { address: frame.src, title: "", text: "", controls: [], unreadable: true }), port ? 3000 : 0));
+      const address = frame.src.startsWith("data:") ? "data:text/html" : frame.src;
+      waiting.set(call, setTimeout(() => answer(call, { address, title: "", text: "", controls: [], unreadable: true }), port ? 3000 : 0));
+      if (!at("error").hidden) {
+        const text = at("error").innerText;
+        return answer(call, { address, title: "", text: text.slice(0, 20000), controls: [], truncated: text.length > 20000 });
+      }
       if (port) port.postMessage(call);
     },
     partial(html) { written = html; stream(); },
     closeMenu,
-    fullscreen() { frame.requestFullscreen().catch(() => say("fullscreen", 0)); },
+    async fullscreen() {
+      try {
+        if (!at("error").hidden) return say("fullscreen", 0);
+        await frame.requestFullscreen();
+      } catch { say("fullscreen", 0); }
+    },
     leaveFullscreen() { if (document.fullscreenElement) document.exitFullscreen(); },
     menu(p) {
       menu.textContent = "";
@@ -221,7 +255,7 @@ priv const INSPECTOR: str = r#"
     const text = document.body ? document.body.innerText : "", root = document.scrollingElement || document.documentElement;
     const controls = [...document.querySelectorAll(CONTROLS)].map(describe).filter(Boolean);
     const page = {
-      address: location.href, title: document.title, width: innerWidth, height: innerHeight,
+      address: location.protocol === "data:" ? "data:text/html" : location.href, title: document.title, width: innerWidth, height: innerHeight,
       scrollX: Math.round(scrollX), scrollY: Math.round(scrollY), scrollWidth: root.scrollWidth, scrollHeight: root.scrollHeight,
       text: text.slice(0, 20000), controls: controls.slice(0, 200),
     };
@@ -263,11 +297,26 @@ priv fn number(x: f64) -> str { model.js_number_str(x) }
 priv fn load_script(c: Content) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("cutboard.load({\"v\":0")
-    push_text(mut out, "allow", ALLOW)
-    push_text(mut out, "sandbox", sandbox_of(c.allow_same_origin))
-    match c.source {
-        .Address(address) => push_text(mut out, "src", address)
-        .Document(html) => push_text(mut out, "srcdoc", html)
+    if c.source is .Generated { html, error } {
+        push_text(mut out, "allow", IFRAME_PERMISSIONS)
+        push_text(mut out, "sandbox", "allow-scripts allow-forms")
+        push_text(mut out, "referrerPolicy", "no-referrer")
+        push_text(mut out, "csp", IFRAME_CSP)
+        out.push_str(",\"allowFullScreen\":false")
+        if iframe_src(html) is .Some(url) {
+            push_text(mut out, "src", url)
+            if error != "" { push_text(mut out, "error", error) }
+        } else {
+            push_text(mut out, "src", "about:blank")
+            push_text(mut out, "error", "Too large to preview")
+        }
+    } else {
+        push_text(mut out, "allow", ALLOW)
+        push_text(mut out, "sandbox", sandbox_of(c.allow_same_origin))
+        push_text(mut out, "referrerPolicy", "no-referrer-when-downgrade")
+        out.push_str(",\"allowFullScreen\":true")
+        if c.source is .Address(address) { push_text(mut out, "src", address) }
+        if c.source is .Document(html) { push_text(mut out, "srcdoc", html) }
     }
     out.push_str("})")
     out.to_str() ?? ""
@@ -279,9 +328,9 @@ priv fn place_script(n: u32, p: Place, angle: f64, opacity: f64, scale: f64, x: 
     "cutboard.place({n:$n,x:${number(x)},y:${number(y)},zoom:${number(p.zoom)},width:${number(p.width)},height:${number(p.height)},radius:${number(p.radius)},padding:${number(p.padding)},scale:${number(scale)},angle:${number(angle)},opacity:${number(opacity)},viewWidth:${number(view_width)},viewHeight:${number(view_height)}})"
 }
 
-priv fn look_script(is_active: bool, hint: str, is_generating: bool) -> str {
+priv fn look_script(look: Look, hint: str) -> str {
     let out = std.bytes.Bytes.new()
-    out.push_str("cutboard.look({active:$is_active,generating:$is_generating")
+    out.push_str("cutboard.look({active:${look.active},generating:${look.generating},dark:${look.dark}")
     push_text(mut out, "hint", hint)
     out.push_str("})")
     out.to_str() ?? ""
